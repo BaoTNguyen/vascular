@@ -1,0 +1,14 @@
+{
+  "name": "spike-durable-kill-pg",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@earendil-works/chord": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/pi-durable": "1.6.0",
+    "@earendil-works/pi-schema": "1.6.0",
+    "@gscode1/pi-durable-postgres": "0.4.0",
+    "pg": "8.13.3"
+  }
+}
