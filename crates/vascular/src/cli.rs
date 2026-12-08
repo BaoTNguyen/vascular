@@ -7,6 +7,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 use vascular_config::{load_factory_toml, load_project_toml};
 use vascular_pulse::{EmitOutcome, PulseStore, SchemaName, SeatRecord};
+use vascular_quality::{analyze_diff, analyze_paths, format_text_report};
 
 use crate::error::{CliError, Result};
 use crate::lints::check_project_lints;
@@ -90,6 +91,16 @@ pub enum Cmd {
     Lint {
         root: PathBuf,
     },
+    Quality {
+        root: PathBuf,
+        paths: Vec<PathBuf>,
+        show_files: bool,
+        show_functions: bool,
+        diff_base: Option<String>,
+        json_out: bool,
+        emit_pulse: bool,
+        project: String,
+    },
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
@@ -113,6 +124,7 @@ pub fn parse_args(args: &[String]) -> Result<Cmd> {
         "config" => parse_config(&args[1..]),
         "structure" => parse_structure(&args[1..]),
         "lint" => parse_lint(&args[1..]),
+        "quality" => parse_quality(&args[1..]),
         other => Err(CliError::Usage(format!("unknown subcommand: {other}"))),
     }
 }
@@ -293,6 +305,42 @@ fn parse_lint(args: &[String]) -> Result<Cmd> {
     Ok(Cmd::Lint { root })
 }
 
+fn parse_quality(args: &[String]) -> Result<Cmd> {
+    let mut root = PathBuf::from(".");
+    let mut paths = Vec::new();
+    let mut show_files = false;
+    let mut show_functions = false;
+    let mut diff_base = None;
+    let mut json_out = false;
+    let mut emit_pulse = false;
+    let mut project = String::from("vascular");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => root = PathBuf::from(next_arg(args, &mut i, "--root")?),
+            "--files" => show_files = true,
+            "--functions" => show_functions = true,
+            "--diff" => diff_base = Some(next_arg(args, &mut i, "--diff")?),
+            "--json" => json_out = true,
+            "--emit-pulse" => emit_pulse = true,
+            "--project" => project = next_arg(args, &mut i, "--project")?,
+            arg if !arg.starts_with('-') => paths.push(PathBuf::from(arg)),
+            other => return Err(CliError::Usage(format!("unexpected quality arg: {other}"))),
+        }
+        i += 1;
+    }
+    Ok(Cmd::Quality {
+        root,
+        paths,
+        show_files,
+        show_functions,
+        diff_base,
+        json_out,
+        emit_pulse,
+        project,
+    })
+}
+
 async fn connect_pulse(env: &RuntimeEnv) -> Result<PulseStore> {
     let schema = SchemaName::parse(&env.pulse_schema)?;
     Ok(PulseStore::connect(&env.pg_dsn, schema, &env.home).await?)
@@ -380,6 +428,31 @@ pub async fn execute(cmd: Cmd, env: &RuntimeEnv) -> Result<String> {
                 "ok": true,
                 "findings": 0,
             }))?)
+        }
+        Cmd::Quality {
+            root,
+            paths,
+            show_files,
+            show_functions,
+            diff_base,
+            json_out,
+            emit_pulse,
+            project,
+        } => {
+            exec_quality(
+                env,
+                &QualityOpts {
+                    root: &root,
+                    paths: &paths,
+                    show_files,
+                    show_functions,
+                    diff_base: diff_base.as_deref(),
+                    json_out,
+                    emit_pulse,
+                    project: &project,
+                },
+            )
+            .await
         }
     }
 }
@@ -572,4 +645,57 @@ async fn exec_run(env: &RuntimeEnv, args: &RunArgs) -> Result<String> {
         }));
     }
     Ok(out_text.trim().to_owned())
+}
+
+struct QualityOpts<'a> {
+    root: &'a Path,
+    paths: &'a [PathBuf],
+    show_files: bool,
+    show_functions: bool,
+    diff_base: Option<&'a str>,
+    json_out: bool,
+    emit_pulse: bool,
+    project: &'a str,
+}
+
+async fn exec_quality(env: &RuntimeEnv, opts: &QualityOpts<'_>) -> Result<String> {
+    let project_toml = opts.root.join("vascular.toml");
+    let excludes = if project_toml.exists() {
+        load_project_toml(&project_toml)?.quality.exclude
+    } else {
+        Vec::new()
+    };
+
+    if let Some(base) = opts.diff_base {
+        let diff = analyze_diff(opts.root, base, &excludes)?;
+        return Ok(serde_json::to_string_pretty(&diff)?);
+    }
+
+    let report = analyze_paths(opts.root, opts.paths, &excludes)?;
+    if opts.emit_pulse {
+        let schema = SchemaName::parse(&env.pulse_schema)?;
+        let store = match PulseStore::connect(&env.pg_dsn, schema.clone(), &env.home).await {
+            Ok(s) => s,
+            Err(_) => PulseStore::spool_only(schema, &env.home),
+        };
+        let event = json!({
+            "ts": chrono::Utc::now().to_rfc3339(),
+            "source": "vascular-quality",
+            "kind": "quality.snapshot",
+            "project": opts.project,
+            "payload": {
+                "summary": report.summary,
+            }
+        });
+        let _ = store.emit_json(&event.to_string()).await?;
+    }
+
+    if opts.json_out {
+        return Ok(serde_json::to_string_pretty(&report)?);
+    }
+    Ok(format_text_report(
+        &report,
+        opts.show_files,
+        opts.show_functions,
+    ))
 }

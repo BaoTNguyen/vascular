@@ -12,6 +12,8 @@ pub enum CliError {
     Config(#[from] vascular_config::ConfigError),
     #[error("pulse error: {0}")]
     Pulse(#[from] vascular_pulse::PulseError),
+    #[error("quality error: {0}")]
+    Quality(#[from] vascular_quality::QualityError),
     #[error("workflow failed: {0}")]
     Workflow(String),
     #[error("check failed: {0}")]

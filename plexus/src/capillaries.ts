@@ -28,6 +28,14 @@ const CORE_SKILL_MD = `# Vascular Builder Skill
 - Write a concise summary of changes and test outcomes to \`/vascular/out/report.md\`.
 `;
 
+const QUALITY_SKILL_MD = `# Vascular Code Quality Skill
+
+- Check code quality as you go, not just at the end: run \`vascular quality --functions\` after finishing a function or feature slice.
+- Look for anything that stands out — a function far more complex, more nested, or longer than the rest — and simplify it while context is fresh and tests stay green.
+- Prefer expressive domain ADTs/enums over stringly-typed primitives, early returns over nested \`if\`/\`else\` pyramids, and functional container transforms (\`.filter()\`, \`.map()\`, \`.flat_map()\`) over nested mutating loops.
+- Do NOT hill-climb the numbers or fragment a clear function into tiny single-caller wrappers: metrics are pointers for a second look, never a score to game.
+`;
+
 function canonicalJson(value: unknown): string {
 	if (Array.isArray(value)) {
 		return `[${value.map(canonicalJson).join(",")}]`;
@@ -78,10 +86,12 @@ function renderFiles(input: EquipInput): Record<string, string> {
 		return {
 			".claude/managed-settings.json": `${JSON.stringify(managedSettings, null, 2)}\n`,
 			".claude/skills/vascular-core/SKILL.md": CORE_SKILL_MD,
+			".claude/skills/vascular-quality/SKILL.md": QUALITY_SKILL_MD,
 		};
 	}
 	return {
 		".codex/skills/vascular-core/SKILL.md": CORE_SKILL_MD,
+		".codex/skills/vascular-quality/SKILL.md": QUALITY_SKILL_MD,
 	};
 }
 

@@ -27,6 +27,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         default_mirror_dir: std::env::var("VASCULAR_MIRROR_DIR").ok().map(PathBuf::from),
         seats_dir: Some(home.join("seats")),
         claude_bin: std::env::var("VASCULAR_CLAUDE_BIN").ok().map(PathBuf::from),
+        vascular_bin: std::env::var("VASCULAR_CLI_BIN")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| {
+                let sandbox_bin = PathBuf::from("target/sandbox/vascular");
+                if sandbox_bin.exists() {
+                    return Some(sandbox_bin);
+                }
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("vascular")))
+                    .filter(|p| p.exists())
+            }),
     };
 
     let daemon = HeartdDaemon::start(cfg).await?;

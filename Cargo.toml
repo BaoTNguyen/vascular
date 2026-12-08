@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["contracts/rust", "crates/pulse", "crates/policy", "crates/config", "crates/heartd", "crates/vascular"]
+members = ["contracts/rust", "crates/pulse", "crates/policy", "crates/config", "crates/quality", "crates/heartd", "crates/vascular"]
 
 [workspace.package]
 edition = "2024"

@@ -31,6 +31,7 @@ pub struct HeartdConfig {
     pub default_mirror_dir: Option<PathBuf>,
     pub seats_dir: Option<PathBuf>,
     pub claude_bin: Option<PathBuf>,
+    pub vascular_bin: Option<PathBuf>,
 }
 
 pub struct HeartdDaemon {
@@ -302,6 +303,7 @@ impl HeartdDaemon {
             mirror_dir: self.cfg.default_mirror_dir.clone(),
             seat_cred_file,
             claude_bin: self.cfg.claude_bin.clone(),
+            vascular_bin: self.cfg.vascular_bin.clone(),
             command: req.command,
             scratch_root: self.cfg.home.join("scratch"),
         };

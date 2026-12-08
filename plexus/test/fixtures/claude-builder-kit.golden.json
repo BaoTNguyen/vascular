@@ -1,8 +1,9 @@
 {
-  "lock_hash": "sha256:014dd518c3d1445a5a9389d112de754a4dd3de7719f3f661b1c9e4685ccc1709",
+  "lock_hash": "sha256:afb55058f2a2c8c40b73372d78ac7e131497bfce800c8a1915fe917c46c12876",
   "files": {
     ".claude/managed-settings.json": "{\n  \"permissions\": {\n    \"allow\": [\n      \"Read\",\n      \"Edit\",\n      \"Write\",\n      \"Glob\",\n      \"Grep\",\n      \"Bash\"\n    ],\n    \"deny\": [\n      \"Read(/home/**)\",\n      \"Write(/vascular/brief/**)\",\n      \"Write(.git/**)\"\n    ]\n  },\n  \"allowManagedPermissionRulesOnly\": true,\n  \"vascular\": {\n    \"project\": \"vascular\",\n    \"role\": \"builder\"\n  }\n}\n",
-    ".claude/skills/vascular-core/SKILL.md": "# Vascular Builder Skill\n\n- Read `/vascular/brief/task.md` before editing anything.\n- Write idiomatic, strongly-typed code; prefer early returns and small cohesive functions.\n- Run the project's test and check commands before finishing; never weaken acceptance tests.\n- Write a concise summary of changes and test outcomes to `/vascular/out/report.md`.\n"
+    ".claude/skills/vascular-core/SKILL.md": "# Vascular Builder Skill\n\n- Read `/vascular/brief/task.md` before editing anything.\n- Write idiomatic, strongly-typed code; prefer early returns and small cohesive functions.\n- Run the project's test and check commands before finishing; never weaken acceptance tests.\n- Write a concise summary of changes and test outcomes to `/vascular/out/report.md`.\n",
+    ".claude/skills/vascular-quality/SKILL.md": "# Vascular Code Quality Skill\n\n- Check code quality as you go, not just at the end: run `vascular quality --functions` after finishing a function or feature slice.\n- Look for anything that stands out — a function far more complex, more nested, or longer than the rest — and simplify it while context is fresh and tests stay green.\n- Prefer expressive domain ADTs/enums over stringly-typed primitives, early returns over nested `if`/`else` pyramids, and functional container transforms (`.filter()`, `.map()`, `.flat_map()`) over nested mutating loops.\n- Do NOT hill-climb the numbers or fragment a clear function into tiny single-caller wrappers: metrics are pointers for a second look, never a score to game.\n"
   },
   "requested_grants": {
     "network_allow": [

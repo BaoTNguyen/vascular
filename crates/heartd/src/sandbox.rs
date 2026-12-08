@@ -58,6 +58,7 @@ pub struct SandboxLaunch {
     pub mirror_dir: Option<PathBuf>,
     pub seat_cred_file: Option<PathBuf>,
     pub claude_bin: Option<PathBuf>,
+    pub vascular_bin: Option<PathBuf>,
     pub command: Vec<String>,
     pub scratch_root: PathBuf,
 }
@@ -252,6 +253,12 @@ pub(crate) fn build_phase2_run_args(
         args.extend([
             "-v".into(),
             format!("{}:/usr/local/bin/claude:ro", bin.display()),
+        ]);
+    }
+    if let Some(bin) = &launch.vascular_bin {
+        args.extend([
+            "-v".into(),
+            format!("{}:/usr/local/bin/vascular:ro", bin.display()),
         ]);
     }
 

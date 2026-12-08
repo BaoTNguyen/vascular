@@ -188,6 +188,7 @@ async fn heartd_double_start_hard_floor_timeout_and_reattach() {
         default_mirror_dir: Some(mirror),
         seats_dir: None,
         claude_bin: None,
+        vascular_bin: None,
     };
 
     let daemon = HeartdDaemon::start(cfg.clone()).await.unwrap();

@@ -141,12 +141,16 @@ async function waitForCheckCompletion(
 	heartd: HeartdClient,
 	idempotencyKey: string,
 	timeoutMs: number,
-): Promise<{ status: string; exit_code: number | null }> {
+): Promise<{ status: string; exit_code: number | null; artifact_hashes?: Record<string, string> }> {
 	const deadline = Date.now() + timeoutMs;
 	for (;;) {
 		const rep = await heartd.call({ v: 1, op: "get_status", idempotency_key: idempotencyKey });
 		if (rep.op === "ok" && rep.status && ["completed", "failed", "timeout", "killed", "crashed"].includes(rep.status)) {
-			return { status: rep.status, exit_code: rep.exit_code ?? null };
+			return {
+				status: rep.status,
+				exit_code: rep.exit_code ?? null,
+				artifact_hashes: rep.artifact_hashes as Record<string, string> | undefined,
+			};
 		}
 		if (Date.now() >= deadline) {
 			throw new Error(`lymph check timed out waiting for ${idempotencyKey}`);
@@ -213,22 +217,54 @@ export async function runLymphChecks(opts: LymphRunOptions): Promise<LymphVerdic
 
 		const done = await waitForCheckCompletion(opts.heartd, key, timeoutMs);
 		const passed = done.status === "completed" && done.exit_code === 0;
-		const status: "pass" | "fail" | "info" = check.blocking ? (passed ? "pass" : "fail") : "info";
-		if (check.blocking && !passed) allBlockingPassed = false;
+		// Quality checks are strictly advisory (`info`) and never hard-block landing.
+		const effectiveBlocking = check.parser === "quality_json" ? false : check.blocking;
+		const status: "pass" | "fail" | "info" = effectiveBlocking ? (passed ? "pass" : "fail") : "info";
+		if (effectiveBlocking && !passed) allBlockingPassed = false;
+
+		let qualitySummary: Record<string, unknown> | null = null;
+		if (check.parser === "quality_json" && done.artifact_hashes?.transcript) {
+			try {
+				const parsed = JSON.parse(opts.pulse.readArtifactBytes(done.artifact_hashes.transcript).toString("utf8"));
+				if (parsed && typeof parsed === "object" && "summary" in parsed) {
+					qualitySummary = parsed.summary as Record<string, unknown>;
+				}
+			} catch {
+				// Non-blocking advisory parse failure does not fail the run.
+			}
+			await opts.pulse.emit({
+				ts: new Date().toISOString(),
+				source: "lymph",
+				kind: "quality.snapshot",
+				project: opts.project,
+				run_id: opts.parentRunId,
+				vascular_commit: opts.vascularCommit,
+				payload: {
+					check_name: check.name,
+					base_commit: opts.baseCommit,
+					summary: qualitySummary,
+				},
+			});
+		}
 
 		await opts.pulse.recordVerdict({
 			run_id: opts.parentRunId,
 			project: opts.project,
 			check_name: check.name,
 			status,
-			blocking: check.blocking,
-			summary: { check_run_id: runId, exit_code: done.exit_code, run_status: done.status },
+			blocking: effectiveBlocking,
+			summary: {
+				check_run_id: runId,
+				exit_code: done.exit_code,
+				run_status: done.status,
+				...(qualitySummary ? { quality: qualitySummary } : {}),
+			},
 		});
 
 		verdicts.push({
 			name: check.name,
 			status,
-			blocking: check.blocking,
+			blocking: effectiveBlocking,
 			exit_code: done.exit_code,
 			run_id: runId,
 		});

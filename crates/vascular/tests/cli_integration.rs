@@ -154,6 +154,30 @@ async fn cli_status_seat_login_and_pulse_emit_work_synchronously_against_postgre
     assert_eq!(cfg_val["ok"], true);
     assert_eq!(cfg_val["project"], "vascular");
 
+    // 6. Verify `vascular quality --functions --json --emit-pulse` emits `quality.snapshot` to Postgres.
+    let qual_out = execute(
+        parse_args(&[
+            "quality".into(),
+            "--root".into(),
+            root.to_string_lossy().into_owned(),
+            "--functions".into(),
+            "--json".into(),
+            "--emit-pulse".into(),
+            "--project".into(),
+            "vascular".into(),
+            root.join("crates/policy/src")
+                .to_string_lossy()
+                .into_owned(),
+        ])
+        .unwrap(),
+        &env,
+    )
+    .await
+    .unwrap();
+    let qual_val: Value = serde_json::from_str(&qual_out).unwrap();
+    assert!(qual_val["summary"]["functions"].as_u64().unwrap() > 0);
+    assert!(qual_val["summary"]["worst_npath_str"].is_string());
+
     drop_schema(&dsn, &schema).await;
     let _ = fs::remove_dir_all(&home);
 }

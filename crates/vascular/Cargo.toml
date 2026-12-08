@@ -18,6 +18,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "process"] }
 vascular-config = { path = "../config" }
 vascular-contracts = { path = "../../contracts/rust" }
 vascular-pulse = { path = "../pulse" }
+vascular-quality = { path = "../quality" }
 
 [dev-dependencies]
 tokio-postgres = "0.7"
