@@ -1,11 +1,13 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{Value, json};
 use vascular_config::{load_factory_toml, load_project_toml};
+use vascular_contracts::parse_heartd_rpc;
 use vascular_pulse::{EmitOutcome, PulseStore, SchemaName, SeatRecord};
 use vascular_quality::{analyze_diff, analyze_paths, format_text_report};
 
@@ -117,6 +119,10 @@ pub enum Cmd {
         emit_pulse: bool,
         project: String,
     },
+    Attach {
+        run_id: String,
+        steer: Option<String>,
+    },
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
@@ -143,6 +149,7 @@ pub fn parse_args(args: &[String]) -> Result<Cmd> {
         "quality" => parse_quality(&args[1..]),
         "pins" => parse_pins(&args[1..]),
         "scan" => parse_scan(&args[1..]),
+        "attach" => parse_attach(&args[1..]),
         other => Err(CliError::Usage(format!("unknown subcommand: {other}"))),
     }
 }
@@ -423,6 +430,24 @@ fn parse_scan(args: &[String]) -> Result<Cmd> {
     })
 }
 
+fn parse_attach(args: &[String]) -> Result<Cmd> {
+    let run_id = args
+        .first()
+        .filter(|a| !a.starts_with('-'))
+        .cloned()
+        .ok_or_else(|| CliError::Usage("vascular attach <run_id> [--steer <message>]".into()))?;
+    let mut steer = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--steer" => steer = Some(next_arg(args, &mut i, "--steer")?),
+            other => return Err(CliError::Usage(format!("unexpected attach arg: {other}"))),
+        }
+        i += 1;
+    }
+    Ok(Cmd::Attach { run_id, steer })
+}
+
 async fn connect_pulse(env: &RuntimeEnv) -> Result<PulseStore> {
     let schema = SchemaName::parse(&env.pulse_schema)?;
     Ok(PulseStore::connect(&env.pg_dsn, schema, &env.home).await?)
@@ -558,6 +583,7 @@ pub async fn execute(cmd: Cmd, env: &RuntimeEnv) -> Result<String> {
             emit_pulse,
             project,
         } => exec_scan(env, &root, advisories.as_deref(), emit_pulse, &project).await,
+        Cmd::Attach { run_id, steer } => exec_attach(env, &run_id, steer.as_deref()),
     }
 }
 
@@ -689,6 +715,33 @@ async fn exec_scan(
         "mutated_files": 0,
         "proposals": proposals,
     }))?)
+}
+
+fn exec_attach(env: &RuntimeEnv, run_id: &str, steer: Option<&str>) -> Result<String> {
+    let mut req = json!({
+        "v": 1,
+        "op": "resume_run",
+        "run_id": run_id,
+        "mode": if steer.is_some() { "headless" } else { "pty" },
+    });
+    if let Some(msg) = steer {
+        req["message"] = Value::String(msg.to_owned());
+    }
+    let raw_req = serde_json::to_string(&req)?;
+    let _ = parse_heartd_rpc(&raw_req)
+        .map_err(|e| CliError::Usage(format!("invalid attach request: {e}")))?;
+
+    let mut stream = UnixStream::connect(&env.heartd_socket)?;
+    stream.write_all(raw_req.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut line)?;
+    let _ = parse_heartd_rpc(line.trim())
+        .map_err(|e| CliError::Workflow(format!("invalid heartd reply: {e}")))?;
+    Ok(line.trim().to_owned())
 }
 
 async fn exec_seat_login(

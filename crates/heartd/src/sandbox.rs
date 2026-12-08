@@ -13,7 +13,7 @@ use vascular_contracts::sandbox_profile::{
 use vascular_policy::{PROTECTED_READONLY_PATHS, assert_hard_floor};
 use vascular_pulse::{PulseStore, RunRecord};
 
-use crate::adapters::{ClaudeAdapter, CommandAdapter, MapOutcome};
+use crate::adapters::{ClaudeAdapter, CodexAdapter, CommandAdapter, MapOutcome};
 use crate::docker::DockerRunner;
 use crate::error::{HeartdError, Result};
 
@@ -69,7 +69,7 @@ pub struct SandboxOutcome {
     pub artifact_hashes: Value,
 }
 
-pub(crate) struct SandboxNames {
+pub struct SandboxNames {
     container: String,
     prep: String,
     proxy: String,
@@ -81,7 +81,7 @@ pub(crate) struct SandboxNames {
 }
 
 impl SandboxNames {
-    fn new(instance: &str, run_id: &str, scratch_root: &Path) -> Self {
+    pub fn new(instance: &str, run_id: &str, scratch_root: &Path) -> Self {
         let tag = format!(
             "vsc-{}-{}",
             instance.replace('_', "-"),
@@ -176,7 +176,7 @@ fn image_ref_for_docker(image: &str) -> String {
     image.to_owned()
 }
 
-pub(crate) fn build_phase2_run_args(
+pub fn build_phase2_run_args(
     names: &SandboxNames,
     launch: &SandboxLaunch,
     network_name: Option<&str>,
@@ -459,14 +459,14 @@ async fn setup_proxy_if_needed(
     Ok(Some(names.network.clone()))
 }
 
-async fn emit_claude_line(
-    adapter: &mut ClaudeAdapter,
+async fn emit_mapped_outcome(
+    outcome: std::result::Result<MapOutcome, String>,
     line: &str,
     pulse: &PulseStore,
     manifest: &RunManifest,
     manifest_hash: &str,
 ) {
-    match adapter.map_line(line) {
+    match outcome {
         Ok(MapOutcome::Events(evs)) => {
             for ev in evs {
                 let val = serde_json::to_value(ev).unwrap_or(Value::Null);
@@ -504,9 +504,10 @@ async fn stream_and_wait(
     container_name: &str,
 ) -> Result<(String, Option<i32>, String)> {
     let timeout_dur = Duration::from_secs(launch.profile.limits.timeout_s.get());
-    let is_claude = matches!(
-        launch.manifest.runner.vendor,
-        RunManifestRunnerVendor::ClaudeCode
+    let vendor = &launch.manifest.runner.vendor;
+    let is_structured = matches!(
+        vendor,
+        RunManifestRunnerVendor::ClaudeCode | RunManifestRunnerVendor::Codex
     );
     let mut logs_child = docker
         .command()
@@ -520,8 +521,9 @@ async fn stream_and_wait(
     let stream_fut = async {
         let mut transcript = String::new();
         let mut claude = ClaudeAdapter::new();
+        let mut codex = CodexAdapter::new();
         let mut cmd = CommandAdapter::new(launch.manifest.run_id.as_str());
-        if !is_claude && let Ok(ev) = cmd.started() {
+        if !is_structured && let Ok(ev) = cmd.started() {
             let val = serde_json::to_value(ev).unwrap_or(Value::Null);
             emit_pulse_event(
                 pulse,
@@ -537,25 +539,40 @@ async fn stream_and_wait(
             while let Ok(Some(line)) = lines.next_line().await {
                 transcript.push_str(&line);
                 transcript.push('\n');
-                if is_claude {
-                    emit_claude_line(
-                        &mut claude,
-                        &line,
-                        pulse,
-                        &launch.manifest,
-                        &launch.manifest_hash,
-                    )
-                    .await;
-                } else if let Ok(ev) = cmd.output_chunk(&format!("{line}\n")) {
-                    let val = serde_json::to_value(ev).unwrap_or(Value::Null);
-                    emit_pulse_event(
-                        pulse,
-                        &launch.manifest,
-                        &launch.manifest_hash,
-                        "runner.event",
-                        val,
-                    )
-                    .await;
+                match vendor {
+                    RunManifestRunnerVendor::ClaudeCode => {
+                        emit_mapped_outcome(
+                            claude.map_line(&line),
+                            &line,
+                            pulse,
+                            &launch.manifest,
+                            &launch.manifest_hash,
+                        )
+                        .await;
+                    }
+                    RunManifestRunnerVendor::Codex => {
+                        emit_mapped_outcome(
+                            codex.map_line(&line),
+                            &line,
+                            pulse,
+                            &launch.manifest,
+                            &launch.manifest_hash,
+                        )
+                        .await;
+                    }
+                    _ => {
+                        if let Ok(ev) = cmd.output_chunk(&format!("{line}\n")) {
+                            let val = serde_json::to_value(ev).unwrap_or(Value::Null);
+                            emit_pulse_event(
+                                pulse,
+                                &launch.manifest,
+                                &launch.manifest_hash,
+                                "runner.event",
+                                val,
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
         }

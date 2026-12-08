@@ -1,0 +1,142 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type pg from "pg";
+import { DEFAULT_LANDER_TOKEN } from "./forge.ts";
+import type { PulseClient } from "./pulse.ts";
+
+export interface LandRequest {
+	project: string;
+	runId: string;
+	remoteUrl: string;
+	branch: string;
+	landerToken?: string;
+	vascularCommit?: string;
+	/** Optional pre-land check hook (runs on the rebased candidate tree before pushing main). */
+	preLandCheck?: (workDir: string, candidateSha: string) => Promise<{ ok: boolean; reason?: string }>;
+}
+
+export type LandResult =
+	| { status: "landed"; commitSha: string; alreadyLanded: false }
+	| { status: "already_landed"; commitSha: string; alreadyLanded: true }
+	| { status: "conflict"; conflictingFiles: string[] }
+	| { status: "check_failed"; reason: string };
+
+function gitExec(cwd: string, args: string[], envExtra?: Record<string, string>): string {
+	return execFileSync("git", ["-C", cwd, ...args], {
+		encoding: "utf8",
+		env: envExtra ? { ...process.env, ...envExtra } : process.env,
+		stdio: ["ignore", "pipe", "pipe"],
+	}).trim();
+}
+
+function findAlreadyLandedCommit(workDir: string, runId: string): string | null {
+	const sha = gitExec(workDir, [
+		"log",
+		"origin/main",
+		`--grep=^Vascular-Run: ${runId}$`,
+		"--format=%H",
+		"-n",
+		"1",
+	]);
+	return sha.length === 40 ? sha : null;
+}
+
+/**
+ * Serial per-repo `land()` onto protected `main`:
+ * - Serialized per repository via a Postgres session advisory lock (`pg_advisory_lock`).
+ * - Crash-idempotent via ancestry check on the `Vascular-Run: <runId>` trailer.
+ * - Linear history via rebase onto `origin/main` + fast-forward push with lander token.
+ * - Cleanly reports rebase conflicts so `plexus` can spawn a fix run.
+ */
+export async function landBranch(
+	pool: pg.Pool,
+	pulse: PulseClient,
+	req: LandRequest,
+): Promise<LandResult> {
+	const client = await pool.connect();
+	const lockKey = `vascular:land:${req.remoteUrl}`;
+	const vascularCommit = req.vascularCommit ?? "0000000000000000000000000000000000000000";
+	const scratch = mkdtempSync(join(tmpdir(), "plexus-land-"));
+
+	try {
+		await client.query("SELECT pg_advisory_lock(hashtext($1))", [lockKey]);
+
+		const workDir = join(scratch, "repo");
+		execFileSync("git", ["clone", "-q", req.remoteUrl, workDir], { stdio: "pipe" });
+		gitExec(workDir, ["fetch", "-q", "origin", "main", req.branch]);
+
+		// Crash-idempotency check: if a commit carrying `Vascular-Run: <runId>` is already on main, do nothing.
+		const existing = findAlreadyLandedCommit(workDir, req.runId);
+		if (existing) {
+			return { status: "already_landed", commitSha: existing, alreadyLanded: true };
+		}
+
+		gitExec(workDir, ["config", "user.name", "vascular-lander"]);
+		gitExec(workDir, ["config", "user.email", "lander@vascular.invalid"]);
+		gitExec(workDir, ["checkout", "-q", "-B", "landing", `origin/${req.branch}`]);
+
+		try {
+			gitExec(workDir, ["rebase", "-q", "origin/main"]);
+		} catch {
+			let conflicts: string[] = [];
+			try {
+				const out = gitExec(workDir, ["diff", "--name-only", "--diff-filter=U"]);
+				conflicts = out.split("\n").map((s) => s.trim()).filter(Boolean);
+			} catch {
+				conflicts = [];
+			}
+			try {
+				gitExec(workDir, ["rebase", "--abort"]);
+			} catch {
+				// Best-effort abort.
+			}
+			await pulse.emit({
+				ts: new Date().toISOString(),
+				source: "plexus",
+				kind: "land.conflict",
+				project: req.project,
+				run_id: req.runId,
+				vascular_commit: vascularCommit,
+				payload: { branch: req.branch, conflicting_files: conflicts },
+			});
+			return { status: "conflict", conflictingFiles: conflicts };
+		}
+
+		const candidateSha = gitExec(workDir, ["rev-parse", "HEAD"]);
+		if (req.preLandCheck) {
+			const chk = await req.preLandCheck(workDir, candidateSha);
+			if (!chk.ok) {
+				await pulse.emit({
+					ts: new Date().toISOString(),
+					source: "plexus",
+					kind: "land.rejected",
+					project: req.project,
+					run_id: req.runId,
+					vascular_commit: vascularCommit,
+					payload: { branch: req.branch, candidate_sha: candidateSha, reason: chk.reason ?? "check failed" },
+				});
+				return { status: "check_failed", reason: chk.reason ?? "pre-land check failed" };
+			}
+		}
+
+		gitExec(workDir, ["push", "-q", "origin", "HEAD:refs/heads/main"], {
+			VASCULAR_LANDER_TOKEN: req.landerToken ?? DEFAULT_LANDER_TOKEN,
+		});
+		await pulse.emit({
+			ts: new Date().toISOString(),
+			source: "plexus",
+			kind: "land.completed",
+			project: req.project,
+			run_id: req.runId,
+			vascular_commit: vascularCommit,
+			payload: { branch: req.branch, commit_sha: candidateSha },
+		});
+		return { status: "landed", commitSha: candidateSha, alreadyLanded: false };
+	} finally {
+		await client.query("SELECT pg_advisory_unlock(hashtext($1))", [lockKey]).catch(() => {});
+		client.release();
+		rmSync(scratch, { recursive: true, force: true });
+	}
+}

@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::Path;
 
-use heartd::adapters::{ClaudeAdapter, CommandAdapter, MapOutcome};
+use heartd::adapters::{
+    ClaudeAdapter, CodexAdapter, CommandAdapter, MapOutcome, codex_resume_command,
+};
 use serde_json::Value;
 
 fn repo_root() -> &'static Path {
@@ -100,4 +102,47 @@ fn command_adapter_emits_valid_acp_events() {
     let exited = serde_json::to_value(cmd.exited("completed", Some(0), None).unwrap()).unwrap();
     assert_eq!(exited["kind"], "exited");
     assert_eq!(exited["code"], 0);
+}
+
+#[test]
+fn stage3_5_codex_adapter_replays_spike_c_fixtures_and_builds_resume_cmd() {
+    let raw_in =
+        fs::read_to_string(repo_root().join("spikes/runner-events/fixtures/codex-exec.ndjson"))
+            .unwrap();
+    let expected_raw =
+        fs::read_to_string(repo_root().join("spikes/runner-events/fixtures/expected/codex.ndjson"))
+            .unwrap();
+
+    let mut adapter = CodexAdapter::new();
+    let mut got: Vec<Value> = Vec::new();
+    for line in raw_in.lines() {
+        match adapter.map_line(line).expect("valid spike c codex event") {
+            MapOutcome::Events(evs) => {
+                for ev in evs {
+                    got.push(serde_json::to_value(ev).unwrap());
+                }
+            }
+            MapOutcome::Ignored => {}
+            MapOutcome::Unknown { kind, .. } => panic!("unexpected unknown codex event: {kind}"),
+        }
+    }
+
+    let expected: Vec<Value> = expected_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    assert_eq!(got.len(), expected.len());
+    for (idx, (g, e)) in got.iter().zip(&expected).enumerate() {
+        assert!(
+            json_equal(g, e),
+            "codex mismatch at event {idx}:\n  got:      {g}\n  expected: {e}"
+        );
+    }
+
+    assert_eq!(
+        codex_resume_command("01a228f5", Some("continue")),
+        vec!["codex", "resume", "01a228f5", "continue"]
+    );
 }
