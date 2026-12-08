@@ -1,0 +1,60 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use heartd::daemon::{HeartdConfig, HeartdDaemon};
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_owned())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let home = PathBuf::from(env_or("VASCULAR_HOME", "/tmp/vascular-home"));
+    let socket = PathBuf::from(env_or(
+        "HEARTD_SOCKET",
+        &home.join("heartd.sock").to_string_lossy(),
+    ));
+    let cfg = HeartdConfig {
+        instance: env_or("VASCULAR_INSTANCE", "default"),
+        pg_dsn: env_or(
+            "VASCULAR_PG_DSN",
+            "host=/var/run/postgresql dbname=vascular_test",
+        ),
+        pulse_schema: env_or("VASCULAR_PULSE_SCHEMA", "pulse"),
+        home: home.clone(),
+        docker_host: env_or("VASCULAR_DOCKER_HOST", "unix:///var/run/docker.sock"),
+        default_mirror_dir: std::env::var("VASCULAR_MIRROR_DIR").ok().map(PathBuf::from),
+        seats_dir: Some(home.join("seats")),
+        claude_bin: std::env::var("VASCULAR_CLAUDE_BIN").ok().map(PathBuf::from),
+    };
+
+    let daemon = HeartdDaemon::start(cfg).await?;
+    let listener = HeartdDaemon::bind_socket(&socket).await?;
+
+    // Background spool drain loop.
+    let pulse_drain = Arc::clone(daemon.pulse());
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            let _ = pulse_drain.drain_spool().await;
+        }
+    });
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                if let Ok((stream, _)) = accepted {
+                    let d = Arc::clone(&daemon);
+                    tokio::spawn(d.serve_connection(stream));
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&socket);
+    Ok(())
+}
