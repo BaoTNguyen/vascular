@@ -1,0 +1,428 @@
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio_postgres::{Client, NoTls};
+use vascular_contracts::envelope::Envelope;
+use vascular_contracts::parse_envelope;
+
+use crate::artifacts::{ArtifactStore, StoredArtifact, sha256_prefixed};
+use crate::error::{PulseError, Result};
+use crate::schema::{SchemaName, ensure_schema};
+use crate::spool::Spool;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EmitOutcome {
+    Stored,
+    Spooled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub run_id: String,
+    pub idempotency_key: String,
+    pub project: String,
+    pub role: Option<String>,
+    pub seat_id: Option<String>,
+    pub status: String,
+    pub container_id: Option<String>,
+    pub manifest_hash: String,
+    pub manifest: Value,
+    pub exit_code: Option<i32>,
+    pub artifact_hashes: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SeatRecord {
+    pub seat_id: String,
+    pub vendor: String,
+    pub status: String,
+    pub utilization: Option<f64>,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub active_runs: i32,
+    pub meta: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VerdictRecord {
+    pub run_id: String,
+    pub project: String,
+    pub check_name: String,
+    pub status: String,
+    pub blocking: bool,
+    pub summary: Value,
+}
+
+pub struct PulseStore {
+    client: Option<Client>,
+    schema: SchemaName,
+    spool: Spool,
+    artifacts: ArtifactStore,
+}
+
+fn event_key_for(env: &Envelope, raw_json: &str) -> String {
+    if let Some(id) = env.known.id.as_deref() {
+        return format!("id:{id}");
+    }
+    sha256_prefixed(raw_json.as_bytes())
+}
+
+impl PulseStore {
+    pub async fn connect(dsn: &str, schema: SchemaName, home: impl AsRef<Path>) -> Result<Self> {
+        let (client, connection) = tokio_postgres::connect(dsn, NoTls).await?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        ensure_schema(&client, &schema).await?;
+        Ok(Self {
+            client: Some(client),
+            schema,
+            spool: Spool::new(&home),
+            artifacts: ArtifactStore::new(&home),
+        })
+    }
+
+    pub fn spool_only(schema: SchemaName, home: impl AsRef<Path>) -> Self {
+        Self {
+            client: None,
+            schema,
+            spool: Spool::new(&home),
+            artifacts: ArtifactStore::new(&home),
+        }
+    }
+
+    pub fn schema(&self) -> &SchemaName {
+        &self.schema
+    }
+
+    pub fn artifacts(&self) -> &ArtifactStore {
+        &self.artifacts
+    }
+
+    pub fn spool(&self) -> &Spool {
+        &self.spool
+    }
+
+    fn require_client(&self) -> Result<&Client> {
+        self.client.as_ref().ok_or(PulseError::Disconnected)
+    }
+
+    async fn insert_event_row(&self, client: &Client, env: &Envelope, raw: &str) -> Result<()> {
+        let s = self.schema.as_str();
+        let key = event_key_for(env, raw);
+        let ts = env.known.ts;
+        let value: Value = serde_json::from_str(raw)?;
+        let sql = format!(
+            r#"
+            INSERT INTO "{s}".events (
+                event_key, ts, source, kind, project, run_id, trace_id,
+                span_id, manifest_hash, vascular_commit, envelope
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            ON CONFLICT (event_key) DO NOTHING
+            "#
+        );
+        client
+            .execute(
+                &sql,
+                &[
+                    &key,
+                    &ts,
+                    &env.known.source.to_string(),
+                    &env.known.kind.to_string(),
+                    &env.known.project,
+                    &env.known.run_id,
+                    &env.known.trace_id,
+                    &env.known.span_id,
+                    &value
+                        .get("manifest_hash")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    &value
+                        .get("vascular_commit")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    &value,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn emit_json(&self, raw_json: &str) -> Result<EmitOutcome> {
+        let env = parse_envelope(raw_json)?;
+        let compact = serde_json::to_string(&env)?;
+        let Some(client) = &self.client else {
+            self.spool.append_line(&compact)?;
+            return Ok(EmitOutcome::Spooled);
+        };
+        match self.insert_event_row(client, &env, &compact).await {
+            Ok(()) => Ok(EmitOutcome::Stored),
+            Err(PulseError::Postgres(_)) => {
+                self.spool.append_line(&compact)?;
+                Ok(EmitOutcome::Spooled)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    pub async fn drain_spool(&self) -> Result<usize> {
+        let client = self.require_client()?;
+        let mut drained = 0usize;
+        loop {
+            let pending = self.spool.take_pending()?;
+            if pending.is_empty() {
+                break;
+            }
+            for (idx, line) in pending.iter().enumerate() {
+                let env = parse_envelope(line)?;
+                if let Err(err) = self.insert_event_row(client, &env, line).await {
+                    self.spool.restore_remaining(&pending[idx..])?;
+                    return Err(err);
+                }
+                drained += 1;
+            }
+            self.spool.mark_drained()?;
+        }
+        Ok(drained)
+    }
+
+    pub async fn query_events_by_run(&self, run_id: &str) -> Result<Vec<Envelope>> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(r#"SELECT envelope FROM "{s}".events WHERE run_id = $1 ORDER BY id ASC"#);
+        let rows = client.query(&sql, &[&run_id]).await?;
+        rows.into_iter()
+            .map(|row| {
+                let val: Value = row.get(0);
+                let raw = serde_json::to_string(&val)?;
+                Ok(parse_envelope(&raw)?)
+            })
+            .collect()
+    }
+
+    pub async fn upsert_run(&self, run: &RunRecord) -> Result<()> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let finished = matches!(
+            run.status.as_str(),
+            "completed" | "failed" | "timeout" | "killed" | "crashed"
+        );
+        let finished_at: Option<DateTime<Utc>> = finished.then(Utc::now);
+        let sql = format!(
+            r#"
+            INSERT INTO "{s}".runs (
+                run_id, idempotency_key, project, role, seat_id, status, container_id,
+                manifest_hash, manifest, updated_at, finished_at, exit_code, artifact_hashes
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), $10, $11, $12)
+            ON CONFLICT (run_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                seat_id = COALESCE(EXCLUDED.seat_id, "{s}".runs.seat_id),
+                container_id = COALESCE(EXCLUDED.container_id, "{s}".runs.container_id),
+                updated_at = NOW(),
+                finished_at = COALESCE(EXCLUDED.finished_at, "{s}".runs.finished_at),
+                exit_code = COALESCE(EXCLUDED.exit_code, "{s}".runs.exit_code),
+                artifact_hashes = EXCLUDED.artifact_hashes
+            "#
+        );
+        client
+            .execute(
+                &sql,
+                &[
+                    &run.run_id,
+                    &run.idempotency_key,
+                    &run.project,
+                    &run.role,
+                    &run.seat_id,
+                    &run.status,
+                    &run.container_id,
+                    &run.manifest_hash,
+                    &run.manifest,
+                    &finished_at,
+                    &run.exit_code,
+                    &run.artifact_hashes,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
+                   manifest_hash, manifest, exit_code, artifact_hashes
+            FROM "{s}".runs WHERE run_id = $1
+            "#
+        );
+        let Some(row) = client.query_opt(&sql, &[&run_id]).await? else {
+            return Ok(None);
+        };
+        Ok(Some(row_to_run(&row)))
+    }
+
+    pub async fn get_run_by_idempotency_key(&self, key: &str) -> Result<Option<RunRecord>> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
+                   manifest_hash, manifest, exit_code, artifact_hashes
+            FROM "{s}".runs WHERE idempotency_key = $1
+            "#
+        );
+        let Some(row) = client.query_opt(&sql, &[&key]).await? else {
+            return Ok(None);
+        };
+        Ok(Some(row_to_run(&row)))
+    }
+
+    pub async fn upsert_seat(&self, seat: &SeatRecord) -> Result<()> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            INSERT INTO "{s}".seats (
+                seat_id, vendor, status, utilization, resets_at, active_runs, updated_at, meta
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7)
+            ON CONFLICT (seat_id) DO UPDATE SET
+                vendor = EXCLUDED.vendor,
+                status = EXCLUDED.status,
+                utilization = EXCLUDED.utilization,
+                resets_at = EXCLUDED.resets_at,
+                active_runs = EXCLUDED.active_runs,
+                updated_at = NOW(),
+                meta = EXCLUDED.meta
+            "#
+        );
+        client
+            .execute(
+                &sql,
+                &[
+                    &seat.seat_id,
+                    &seat.vendor,
+                    &seat.status,
+                    &seat.utilization,
+                    &seat.resets_at,
+                    &seat.active_runs,
+                    &seat.meta,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_seats(&self) -> Result<Vec<SeatRecord>> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            SELECT seat_id, vendor, status, utilization, resets_at, active_runs, meta
+            FROM "{s}".seats ORDER BY seat_id ASC
+            "#
+        );
+        let rows = client.query(&sql, &[]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| SeatRecord {
+                seat_id: row.get(0),
+                vendor: row.get(1),
+                status: row.get(2),
+                utilization: row.get(3),
+                resets_at: row.get(4),
+                active_runs: row.get(5),
+                meta: row.get(6),
+            })
+            .collect())
+    }
+
+    pub async fn put_artifact(&self, media_type: &str, bytes: &[u8]) -> Result<StoredArtifact> {
+        let stored = self.artifacts.put(bytes)?;
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            INSERT INTO "{s}".artifacts (hash, media_type, size_bytes, rel_path)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (hash) DO NOTHING
+            "#
+        );
+        let size_i64 = i64::try_from(stored.size_bytes).unwrap_or(i64::MAX);
+        client
+            .execute(
+                &sql,
+                &[&stored.hash, &media_type, &size_i64, &stored.rel_path],
+            )
+            .await?;
+        Ok(stored)
+    }
+
+    pub async fn record_verdict(&self, verdict: &VerdictRecord) -> Result<()> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            INSERT INTO "{s}".verdicts (run_id, project, check_name, status, blocking, summary)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            "#
+        );
+        client
+            .execute(
+                &sql,
+                &[
+                    &verdict.run_id,
+                    &verdict.project,
+                    &verdict.check_name,
+                    &verdict.status,
+                    &verdict.blocking,
+                    &verdict.summary,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_verdicts(&self, run_id: &str) -> Result<Vec<VerdictRecord>> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            SELECT run_id, project, check_name, status, blocking, summary
+            FROM "{s}".verdicts WHERE run_id = $1 ORDER BY id ASC
+            "#
+        );
+        let rows = client.query(&sql, &[&run_id]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| VerdictRecord {
+                run_id: row.get(0),
+                project: row.get(1),
+                check_name: row.get(2),
+                status: row.get(3),
+                blocking: row.get(4),
+                summary: row.get(5),
+            })
+            .collect())
+    }
+}
+
+fn row_to_run(row: &tokio_postgres::Row) -> RunRecord {
+    RunRecord {
+        run_id: row.get(0),
+        idempotency_key: row.get(1),
+        project: row.get(2),
+        role: row.get(3),
+        seat_id: row.get(4),
+        status: row.get(5),
+        container_id: row.get(6),
+        manifest_hash: row.get(7),
+        manifest: row.get(8),
+        exit_code: row.get(9),
+        artifact_hashes: row.get(10),
+    }
+}

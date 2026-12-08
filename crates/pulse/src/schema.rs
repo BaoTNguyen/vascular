@@ -1,0 +1,123 @@
+use std::fmt;
+
+use tokio_postgres::Client;
+
+use crate::error::{PulseError, Result};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaName(String);
+
+impl SchemaName {
+    pub fn parse(raw: impl Into<String>) -> Result<Self> {
+        let s = raw.into();
+        let bytes = s.as_bytes();
+        let valid_len = !bytes.is_empty() && bytes.len() <= 63;
+        let valid_first = bytes.first().is_some_and(u8::is_ascii_lowercase);
+        let valid_rest = bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_');
+        if !(valid_len && valid_first && valid_rest) {
+            return Err(PulseError::InvalidSchemaName(s));
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for SchemaName {
+    fn default() -> Self {
+        Self("pulse".to_owned())
+    }
+}
+
+impl fmt::Display for SchemaName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub fn schema_ddl(schema: &SchemaName) -> String {
+    let s = schema.as_str();
+    format!(
+        r#"
+CREATE SCHEMA IF NOT EXISTS "{s}";
+
+CREATE TABLE IF NOT EXISTS "{s}".events (
+    id BIGSERIAL PRIMARY KEY,
+    event_key TEXT NOT NULL UNIQUE,
+    ts TIMESTAMPTZ NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    project TEXT,
+    run_id TEXT,
+    trace_id TEXT,
+    span_id TEXT,
+    manifest_hash TEXT,
+    vascular_commit TEXT,
+    envelope JSONB NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS events_run_id_idx ON "{s}".events (run_id, id);
+CREATE INDEX IF NOT EXISTS events_project_kind_ts_idx ON "{s}".events (project, kind, ts DESC);
+
+CREATE TABLE IF NOT EXISTS "{s}".runs (
+    run_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    project TEXT NOT NULL,
+    role TEXT,
+    seat_id TEXT,
+    status TEXT NOT NULL,
+    container_id TEXT,
+    manifest_hash TEXT NOT NULL,
+    manifest JSONB NOT NULL,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ,
+    exit_code INTEGER,
+    artifact_hashes JSONB NOT NULL DEFAULT '{{}}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS runs_status_idx ON "{s}".runs (status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS "{s}".seats (
+    seat_id TEXT PRIMARY KEY,
+    vendor TEXT NOT NULL,
+    status TEXT NOT NULL,
+    utilization DOUBLE PRECISION,
+    resets_at TIMESTAMPTZ,
+    active_runs INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    meta JSONB NOT NULL DEFAULT '{{}}'::jsonb
+);
+
+CREATE TABLE IF NOT EXISTS "{s}".artifacts (
+    hash TEXT PRIMARY KEY,
+    media_type TEXT NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    rel_path TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS "{s}".verdicts (
+    id BIGSERIAL PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    check_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    blocking BOOLEAN NOT NULL,
+    summary JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS verdicts_run_id_idx ON "{s}".verdicts (run_id, id);
+"#
+    )
+}
+
+pub async fn ensure_schema(client: &Client, schema: &SchemaName) -> Result<()> {
+    client.batch_execute(&schema_ddl(schema)).await?;
+    Ok(())
+}

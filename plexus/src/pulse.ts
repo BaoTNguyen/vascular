@@ -1,0 +1,278 @@
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import pg from "pg";
+import { parseEnvelope, type Envelope } from "@vascular/contracts";
+
+export type EmitOutcome = "stored" | "spooled";
+
+export interface PulseSeatRow {
+	seat_id: string;
+	vendor: string;
+	status: string;
+	utilization: number | null;
+	resets_at: string | null;
+	active_runs: number;
+	meta: Record<string, unknown>;
+}
+
+export interface PulseRunRow {
+	run_id: string;
+	idempotency_key: string;
+	project: string;
+	role: string | null;
+	seat_id: string | null;
+	status: string;
+	container_id: string | null;
+	manifest_hash: string;
+	manifest: Record<string, unknown>;
+	exit_code: number | null;
+	artifact_hashes: Record<string, string>;
+}
+
+export interface PulseVerdictRow {
+	run_id: string;
+	project: string;
+	check_name: string;
+	status: string;
+	blocking: boolean;
+	summary: Record<string, unknown>;
+}
+
+export function assertSchemaName(schema: string): string {
+	if (!/^[a-z][a-z0-9_]{0,62}$/.test(schema)) {
+		throw new Error(`invalid pulse schema name: ${schema}`);
+	}
+	return schema;
+}
+
+export function pulseSchemaDdl(schema: string): string {
+	const s = assertSchemaName(schema);
+	return `
+CREATE SCHEMA IF NOT EXISTS "${s}";
+CREATE TABLE IF NOT EXISTS "${s}".events (
+	id BIGSERIAL PRIMARY KEY,
+	event_key TEXT NOT NULL UNIQUE,
+	ts TIMESTAMPTZ NOT NULL,
+	source TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	project TEXT,
+	run_id TEXT,
+	trace_id TEXT,
+	span_id TEXT,
+	manifest_hash TEXT,
+	vascular_commit TEXT,
+	envelope JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_run_id_idx ON "${s}".events (run_id, id);
+CREATE INDEX IF NOT EXISTS events_project_kind_ts_idx ON "${s}".events (project, kind, ts DESC);
+CREATE TABLE IF NOT EXISTS "${s}".runs (
+	run_id TEXT PRIMARY KEY,
+	idempotency_key TEXT NOT NULL UNIQUE,
+	project TEXT NOT NULL,
+	role TEXT,
+	seat_id TEXT,
+	status TEXT NOT NULL,
+	container_id TEXT,
+	manifest_hash TEXT NOT NULL,
+	manifest JSONB NOT NULL,
+	started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	finished_at TIMESTAMPTZ,
+	exit_code INTEGER,
+	artifact_hashes JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS runs_status_idx ON "${s}".runs (status, updated_at DESC);
+CREATE TABLE IF NOT EXISTS "${s}".seats (
+	seat_id TEXT PRIMARY KEY,
+	vendor TEXT NOT NULL,
+	status TEXT NOT NULL,
+	utilization DOUBLE PRECISION,
+	resets_at TIMESTAMPTZ,
+	active_runs INTEGER NOT NULL DEFAULT 0,
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	meta JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE TABLE IF NOT EXISTS "${s}".artifacts (
+	hash TEXT PRIMARY KEY,
+	media_type TEXT NOT NULL,
+	size_bytes BIGINT NOT NULL,
+	rel_path TEXT NOT NULL,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS "${s}".verdicts (
+	id BIGSERIAL PRIMARY KEY,
+	run_id TEXT NOT NULL,
+	project TEXT NOT NULL,
+	check_name TEXT NOT NULL,
+	status TEXT NOT NULL,
+	blocking BOOLEAN NOT NULL,
+	summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS verdicts_run_id_idx ON "${s}".verdicts (run_id, id);
+`;
+}
+
+function eventKeyFor(env: Envelope, compact: string): string {
+	if (typeof env.id === "string" && env.id.length > 0) return `id:${env.id}`;
+	return `sha256:${createHash("sha256").update(compact).digest("hex")}`;
+}
+
+export class PulseClient {
+	readonly #pool: pg.Pool | null;
+	readonly #schema: string;
+	readonly #spoolDir: string;
+
+	constructor(options: { pool?: pg.Pool | null; schema?: string; home: string }) {
+		this.#pool = options.pool ?? null;
+		this.#schema = assertSchemaName(options.schema ?? "pulse");
+		this.#spoolDir = join(options.home, "spool");
+	}
+
+	get activeSpoolPath(): string {
+		return join(this.#spoolDir, "pulse.ndjson");
+	}
+
+	get drainingSpoolPath(): string {
+		return join(this.#spoolDir, "pulse.draining.ndjson");
+	}
+
+	async ensureSchema(): Promise<void> {
+		if (!this.#pool) throw new Error("postgres unavailable (spool-only mode)");
+		await this.#pool.query(pulseSchemaDdl(this.#schema));
+	}
+
+	async #insertEvent(pool: pg.Pool, env: Envelope, compact: string): Promise<void> {
+		const s = this.#schema;
+		const key = eventKeyFor(env, compact);
+		await pool.query(
+			`INSERT INTO "${s}".events (
+				event_key, ts, source, kind, project, run_id, trace_id,
+				span_id, manifest_hash, vascular_commit, envelope
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+			ON CONFLICT (event_key) DO NOTHING`,
+			[
+				key,
+				env.ts,
+				env.source,
+				env.kind,
+				env.project ?? null,
+				env.run_id ?? null,
+				env.trace_id ?? null,
+				env.span_id ?? null,
+				env.manifest_hash ?? null,
+				env.vascular_commit ?? null,
+				compact,
+			],
+		);
+	}
+
+	#appendSpool(compact: string): void {
+		mkdirSync(this.#spoolDir, { recursive: true });
+		appendFileSync(this.activeSpoolPath, `${compact}\n`, "utf8");
+	}
+
+	async emit(input: Envelope | string): Promise<EmitOutcome> {
+		const raw = typeof input === "string" ? input : JSON.stringify(input);
+		const env = parseEnvelope(raw);
+		const compact = JSON.stringify(env);
+		if (!this.#pool) {
+			this.#appendSpool(compact);
+			return "spooled";
+		}
+		try {
+			await this.#insertEvent(this.#pool, env, compact);
+			return "stored";
+		} catch {
+			this.#appendSpool(compact);
+			return "spooled";
+		}
+	}
+
+	async drainSpool(): Promise<number> {
+		if (!this.#pool) throw new Error("postgres unavailable (spool-only mode)");
+		let drained = 0;
+		for (;;) {
+			if (!existsSync(this.drainingSpoolPath) && existsSync(this.activeSpoolPath)) {
+				renameSync(this.activeSpoolPath, this.drainingSpoolPath);
+			}
+			if (!existsSync(this.drainingSpoolPath)) break;
+			const lines = readFileSync(this.drainingSpoolPath, "utf8")
+				.split("\n")
+				.map((l) => l.trim())
+				.filter(Boolean);
+			for (let i = 0; i < lines.length; i++) {
+				const line = lines[i]!;
+				const env = parseEnvelope(line);
+				try {
+					await this.#insertEvent(this.#pool, env, line);
+					drained++;
+				} catch (err) {
+					const rest = lines.slice(i);
+					writeFileSync(this.drainingSpoolPath, `${rest.join("\n")}\n`, "utf8");
+					throw err;
+				}
+			}
+			rmSync(this.drainingSpoolPath, { force: true });
+		}
+		return drained;
+	}
+
+	async queryEventsByRun(runId: string): Promise<Envelope[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<{ envelope: unknown }>(
+			`SELECT envelope FROM "${this.#schema}".events WHERE run_id = $1 ORDER BY id ASC`,
+			[runId],
+		);
+		return res.rows.map((r) => parseEnvelope(JSON.stringify(r.envelope)));
+	}
+
+	async upsertSeat(seat: PulseSeatRow): Promise<void> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const s = this.#schema;
+		await this.#pool.query(
+			`INSERT INTO "${s}".seats (seat_id, vendor, status, utilization, resets_at, active_runs, updated_at, meta)
+			 VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7::jsonb)
+			 ON CONFLICT (seat_id) DO UPDATE SET
+				vendor = EXCLUDED.vendor,
+				status = EXCLUDED.status,
+				utilization = EXCLUDED.utilization,
+				resets_at = EXCLUDED.resets_at,
+				active_runs = EXCLUDED.active_runs,
+				updated_at = NOW(),
+				meta = EXCLUDED.meta`,
+			[
+				seat.seat_id,
+				seat.vendor,
+				seat.status,
+				seat.utilization,
+				seat.resets_at,
+				seat.active_runs,
+				JSON.stringify(seat.meta),
+			],
+		);
+	}
+
+	async listSeats(): Promise<PulseSeatRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<PulseSeatRow>(
+			`SELECT seat_id, vendor, status, utilization, resets_at::text, active_runs, meta
+			 FROM "${this.#schema}".seats ORDER BY seat_id ASC`,
+		);
+		return res.rows;
+	}
+
+	async recordVerdict(v: PulseVerdictRow): Promise<void> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		await this.#pool.query(
+			`INSERT INTO "${this.#schema}".verdicts (run_id, project, check_name, status, blocking, summary)
+			 VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+			[v.run_id, v.project, v.check_name, v.status, v.blocking, JSON.stringify(v.summary)],
+		);
+	}
+
+	async close(): Promise<void> {
+		if (this.#pool) await this.#pool.end();
+	}
+}
