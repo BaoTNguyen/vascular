@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vascular.invalid/contracts/run-manifest.schema.json",
+  "title": "RunManifest",
+  "description": "Everything that decided what one run was: inputs by hash, versions, runner, and opaque orchestration labels. Written before the run starts; its hash goes on every pulse event of the run.",
+  "type": "object",
+  "required": [
+    "manifest_version", "run_id", "idempotency_key", "project", "attempt",
+    "runner", "base_commit", "vascular_commit", "definition_hash",
+    "profile_hash", "kit_lock", "brief_hash", "traceparent", "created_at"
+  ],
+  "properties": {
+    "manifest_version": { "type": "integer", "const": 1 },
+    "run_id": { "$ref": "#/$defs/id" },
+    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "project": { "$ref": "#/$defs/name" },
+    "role": { "$ref": "#/$defs/name" },
+    "seat_id": { "$ref": "#/$defs/id" },
+    "goal_id": { "$ref": "#/$defs/id" },
+    "plan_version": { "type": "integer", "minimum": 1 },
+    "milestone_id": { "$ref": "#/$defs/id" },
+    "attempt": { "type": "integer", "minimum": 1 },
+    "fork_of": { "description": "run_id of the attempt this one resumes from, if any", "$ref": "#/$defs/id" },
+    "experiment_id": { "$ref": "#/$defs/id" },
+    "arm": { "$ref": "#/$defs/id" },
+    "labels": {
+      "description": "Opaque orchestration metadata (e.g. factory goal/milestone or check name).",
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+      "additionalProperties": { "type": "string", "maxLength": 256 }
+    },
+    "runner": {
+      "type": "object",
+      "required": ["vendor", "cli_version"],
+      "properties": {
+        "vendor": { "enum": ["claude-code", "codex", "pi", "command"] },
+        "cli_version": { "type": "string", "minLength": 1 },
+        "model": { "description": "the model the picker selected; the run reports what actually ran", "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "base_commit": { "$ref": "#/$defs/commit" },
+    "vascular_commit": { "$ref": "#/$defs/commit" },
+    "env_image_digest": { "$ref": "#/$defs/hash" },
+    "definition_hash": { "$ref": "#/$defs/hash" },
+    "profile_hash": { "$ref": "#/$defs/hash" },
+    "kit_lock": { "$ref": "#/$defs/hash" },
+    "brief_hash": { "$ref": "#/$defs/hash" },
+    "traceparent": { "type": "string", "pattern": "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$" },
+    "created_at": { "type": "string", "format": "date-time" }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+    "name": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+    "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+  }
+}

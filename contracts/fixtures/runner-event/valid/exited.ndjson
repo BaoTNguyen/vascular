@@ -1,0 +1,3 @@
+{"v":1,"seq":10,"kind":"exited","reason":"completed","code":0,"signal":null}
+{"v":1,"seq":4,"kind":"exited","reason":"timeout","code":null,"signal":"SIGKILL"}
+{"v":1,"seq":7,"kind":"result","stop_reason":"max_turn_requests","is_error":true,"error":"turn limit"}

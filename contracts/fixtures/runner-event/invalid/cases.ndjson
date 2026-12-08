@@ -1,0 +1,12 @@
+{"v":1,"seq":1,"kind":"thinking","text":"x"}
+{"v":2,"seq":1,"kind":"started","vendor":"codex","session_id":"s"}
+{"v":1,"seq":0,"kind":"started","vendor":"codex","session_id":"s"}
+{"v":1,"kind":"started","vendor":"codex","session_id":"s"}
+{"v":1,"seq":1,"kind":"started","vendor":"gemini","session_id":"s"}
+{"v":1,"seq":1,"kind":"started","vendor":"codex","session_id":"s","api_key":"x"}
+{"v":1,"seq":2,"kind":"update","update":{"text":"no sessionUpdate"}}
+{"v":1,"seq":3,"kind":"result","stop_reason":"done","is_error":false}
+{"v":1,"seq":3,"kind":"result","stop_reason":"end_turn"}
+{"v":1,"seq":3,"kind":"result","stop_reason":"end_turn","is_error":false,"cost_usd":-1}
+{"v":1,"seq":4,"kind":"seat","vendor":"claude-code","status":"allowed","windows":[{"window":"five_hour","utilization":0.1}]}
+{"v":1,"seq":5,"kind":"exited","reason":"oom","code":137}

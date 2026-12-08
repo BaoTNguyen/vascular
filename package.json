@@ -1,0 +1,6 @@
+{
+  "name": "vascular",
+  "private": true,
+  "type": "module",
+  "workspaces": ["contracts/ts", "plexus"]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "vascular",
+  "build": { "dockerfile": "Dockerfile" },
+  "remoteUser": "node",
+  "postCreateCommand": "./ci"
+}

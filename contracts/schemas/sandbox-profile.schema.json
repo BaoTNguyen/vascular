@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vascular.invalid/contracts/sandbox-profile.schema.json",
+  "title": "SandboxProfile",
+  "description": "What one run's sandbox may do, resolved by heartd as (env ∪ kit) ∩ ceiling ∩ hard_floor. Mount sources are logical names that heartd resolves; a profile can never name a host path. Unknown fields are rejected.",
+  "type": "object",
+  "required": ["profile_version", "runtime", "image", "user", "mounts", "network", "secrets", "env", "limits"],
+  "properties": {
+    "profile_version": { "type": "integer", "const": 1 },
+    "runtime": { "enum": ["runsc", "runc"] },
+    "image": {
+      "type": "string",
+      "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?/)?[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$"
+    },
+    "user": {
+      "type": "object",
+      "required": ["uid", "gid"],
+      "properties": {
+        "uid": { "type": "integer", "minimum": 1 },
+        "gid": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "mounts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["source", "target", "mode"],
+        "properties": {
+          "source": { "enum": ["worktree", "brief", "out", "cache", "config"] },
+          "target": { "$ref": "#/$defs/abs_path" },
+          "mode": { "enum": ["ro", "rw"] }
+        },
+        "additionalProperties": false
+      }
+    },
+    "network": {
+      "type": "object",
+      "required": ["mode", "allow"],
+      "properties": {
+        "mode": { "enum": ["none", "proxy"] },
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["host", "port"],
+            "properties": {
+              "host": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$" },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "secrets": {
+      "description": "Secrets by name only; values never appear in a profile.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "via"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+          "via": { "enum": ["proxy", "file"] }
+        },
+        "additionalProperties": false
+      }
+    },
+    "env": {
+      "description": "The whole environment of the run's process; nothing is inherited from the host.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Z_][A-Z0-9_]*$" },
+      "additionalProperties": { "type": "string" }
+    },
+    "limits": {
+      "type": "object",
+      "required": ["memory_mb", "cpus", "pids", "disk_mb", "timeout_s"],
+      "properties": {
+        "memory_mb": { "type": "integer", "minimum": 64 },
+        "cpus": { "type": "number", "exclusiveMinimum": 0 },
+        "pids": { "type": "integer", "minimum": 16 },
+        "disk_mb": { "type": "integer", "minimum": 64 },
+        "nofile": { "type": "integer", "minimum": 64 },
+        "timeout_s": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "readonly_paths": { "type": "array", "items": { "$ref": "#/$defs/abs_path" } }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "abs_path": {
+      "description": "Normalized non-root absolute path; rejects bare '/', '.', and '..' path segments.",
+      "type": "string",
+      "pattern": "^(/([^/.\\u0000][^/\\u0000]*|\\.[^/.\\u0000][^/\\u0000]*|\\.\\.[^/\\u0000]+))+$"
+    }
+  }
+}

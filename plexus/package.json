@@ -1,0 +1,16 @@
+{
+  "name": "@vascular/plexus",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "test": "node --experimental-strip-types --no-warnings --test 'test/*.test.ts'"
+  },
+  "dependencies": {
+    "@vascular/contracts": "0.1.0"
+  }
+}

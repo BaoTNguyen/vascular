@@ -1,0 +1,3 @@
+{"v":1,"seq":2,"kind":"update","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"x","kind":"bogus"}}
+{"v":1,"seq":2,"kind":"update","update":{"sessionUpdate":"tool_call_update","status":"completed"}}
+{"v":1,"seq":2,"kind":"update","update":{"sessionUpdate":"agent_message_chunk"}}

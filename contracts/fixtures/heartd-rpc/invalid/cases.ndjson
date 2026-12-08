@@ -1,0 +1,11 @@
+{"v":2,"op":"get_status","idempotency_key":"goal-1/m-1/1"}
+{"v":1,"op":"unknown_op","run_id":"run-1"}
+{"v":1,"op":"start_run","idempotency_key":"","manifest":{},"profile":{},"brief_dir":"/tmp"}
+{"v":1,"op":"start_run","idempotency_key":"k","manifest":{},"profile":{},"brief_dir":"/tmp","extra":true}
+{"v":1,"op":"resume_run","run_id":"run-1","mode":"tmux"}
+{"v":1,"op":"cancel_run","run_id":"BAD_ID"}
+{"v":1,"op":"resolve_policy","role":"builder","env_grants":{"network_allow":[{"host":"api.anthropic.com","port":99999}]},"kit_grants":{}}
+{"v":1,"op":"ok","run_id":"run-1","status":"unknown"}
+{"v":1,"op":"ok","artifact_hashes":{"diff":"md5:1234"}}
+{"v":1,"op":"error","code":"weird_error","message":"x","retryable":false}
+{"v":1,"op":"error","code":"internal","message":"","retryable":true}

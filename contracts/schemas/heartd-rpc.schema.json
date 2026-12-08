@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vascular.invalid/contracts/heartd-rpc.schema.json",
+  "title": "HeartdRpc",
+  "description": "Unix-socket RPC messages exchanged between plexus / vascular CLI and heartd. Unknown fields are rejected.",
+  "oneOf": [
+    { "$ref": "#/$defs/start_run" },
+    { "$ref": "#/$defs/resume_run" },
+    { "$ref": "#/$defs/cancel_run" },
+    { "$ref": "#/$defs/get_status" },
+    { "$ref": "#/$defs/resolve_policy" },
+    { "$ref": "#/$defs/ok" },
+    { "$ref": "#/$defs/error" }
+  ],
+  "$defs": {
+    "rpc_v": { "type": "integer", "const": 1 },
+    "rpc_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "run_state": { "enum": ["queued", "running", "completed", "failed", "timeout", "killed", "crashed"] },
+    "grant_set": {
+      "type": "object",
+      "properties": {
+        "network_allow": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["host", "port"],
+            "properties": {
+              "host": { "type": "string", "minLength": 1 },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "secrets": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" }
+        },
+        "writable_paths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "additionalProperties": false
+    },
+    "start_run": {
+      "type": "object",
+      "required": ["v", "op", "idempotency_key", "manifest", "profile", "brief_dir"],
+      "properties": {
+        "v": { "$ref": "#/$defs/rpc_v" },
+        "op": { "const": "start_run" },
+        "idempotency_key": { "$ref": "#/$defs/idempotency_key" },
+        "manifest": { "type": "object", "additionalProperties": true },
+        "profile": { "type": "object", "additionalProperties": true },
+        "brief_dir": { "type": "string", "minLength": 1 },
+        "seat_id": { "$ref": "#/$defs/rpc_id" },
+        "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+      },
+      "additionalProperties": false
+    },
+    "resume_run": {
+      "type": "object",
+      "required": ["v", "op", "run_id", "mode"],
+      "properties": {
+        "v": { "$ref": "#/$defs/rpc_v" },
+        "op": { "const": "resume_run" },
+        "run_id": { "$ref": "#/$defs/rpc_id" },
+        "mode": { "enum": ["headless", "pty"] },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "cancel_run": {
+      "type": "object",
+      "required": ["v", "op", "run_id"],
+      "properties": {
+        "v": { "$ref": "#/$defs/rpc_v" },
+        "op": { "const": "cancel_run" },
+        "run_id": { "$ref": "#/$defs/rpc_id" },
+        "reason": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "get_status": {
+      "type": "object",
+      "required": ["v", "op", "idempotency_key"],
+      "properties": {
+        "v": { "$ref": "#/$defs/rpc_v" },
+        "op": { "const": "get_status" },
+        "idempotency_key": { "$ref": "#/$defs/idempotency_key" }
+      },
+      "additionalProperties": false
+    },
+    "resolve_policy": {
+      "type": "object",
+      "required": ["v", "op", "role", "env_grants", "kit_grants"],
+      "properties": {
+        "v": { "$ref": "#/$defs/rpc_v" },
+        "op": { "const": "resolve_policy" },
+        "role": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+        "env_grants": { "$ref": "#/$defs/grant_set" },
+        "kit_grants": { "$ref": "#/$defs/grant_set" },
+        "overrides": { "$ref": "#/$defs/grant_set" }
+      },
+      "additionalProperties": false
+    },
+    "ok": {
+      "type": "object",
+      "required": ["v", "op"],
+      "properties": {
+        "v": { "$ref": "#/$defs/rpc_v" },
+        "op": { "const": "ok" },
+        "run_id": { "$ref": "#/$defs/rpc_id" },
+        "status": { "$ref": "#/$defs/run_state" },
+        "exit_code": { "type": ["integer", "null"] },
+        "profile": { "type": "object", "additionalProperties": true },
+        "artifact_hashes": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": ["v", "op", "code", "message", "retryable"],
+      "properties": {
+        "v": { "$ref": "#/$defs/rpc_v" },
+        "op": { "const": "error" },
+        "code": {
+          "enum": [
+            "invalid_request",
+            "policy_denied",
+            "not_found",
+            "seat_unavailable",
+            "conflict",
+            "sandbox_error",
+            "internal"
+          ]
+        },
+        "message": { "type": "string", "minLength": 1 },
+        "retryable": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

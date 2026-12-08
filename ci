@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# The one CI entry point, the same in every tier: ./ci [fast] [--offline]
+set -euo pipefail
+cd "$(dirname "$0")"
+
+FAST=0
+OFFLINE="${CI_OFFLINE:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    fast) FAST=1 ;;
+    --offline) OFFLINE=1 ;;
+    *) echo "usage: ./ci [fast] [--offline]" >&2; exit 2 ;;
+  esac
+done
+
+step() { printf '\n== %s\n' "$*"; }
+
+CARGO_FLAGS=(--locked)
+if [ "$OFFLINE" = "1" ]; then
+  CARGO_FLAGS+=(--offline)
+fi
+
+step "toolchain: devcontainer pins match rust-toolchain.toml"
+rust_channel=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
+grep -q "ARG RUST_TOOLCHAIN=${rust_channel}$" .devcontainer/Dockerfile
+
+step "rust: format";    cargo fmt --all --check
+if [ "$FAST" = "0" ]; then
+  step "rust: lint";    cargo clippy --workspace --all-targets "${CARGO_FLAGS[@]}" -- -D warnings
+fi
+step "rust: test";      cargo test --workspace "${CARGO_FLAGS[@]}"
+
+if [ "$FAST" = "0" ]; then
+  if [ "$OFFLINE" = "1" ] && [ -d node_modules ]; then
+    step "ts: install (offline, reusing existing node_modules)"
+  elif [ "$OFFLINE" = "1" ]; then
+    step "ts: install (offline)"; npm ci --offline --silent --no-audit --no-fund
+  else
+    step "ts: install"; npm ci --silent --no-audit --no-fund
+  fi
+fi
+
+step "ts: generated types are current"; npm run -s gen:check -w @vascular/contracts
+step "ts: typecheck (contracts)";       npm run -s typecheck -w @vascular/contracts
+step "ts: test (contracts)";            npm run -s test -w @vascular/contracts
+step "ts: typecheck (plexus)";          npm run -s typecheck -w @vascular/plexus
+step "ts: test (plexus)";               npm run -s test -w @vascular/plexus
+step "ok"

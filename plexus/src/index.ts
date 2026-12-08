@@ -1,0 +1,22 @@
+import {
+	parseEnvelope,
+	parseHeartdRpc,
+	parseRunManifest,
+	parseRunnerEvent,
+	parseSandboxProfile,
+	type HeartdRpc,
+} from "@vascular/contracts";
+
+export const PLEXUS_RPC_VERSION = 1 as const;
+
+export function decodeHeartdReply(line: string): HeartdRpc {
+	return parseHeartdRpc(line);
+}
+
+export {
+	parseEnvelope,
+	parseHeartdRpc,
+	parseRunManifest,
+	parseRunnerEvent,
+	parseSandboxProfile,
+};

@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vascular.invalid/contracts/envelope.schema.json",
+  "title": "Envelope",
+  "description": "The envelope every pulse event line carries: one JSON object per line, UTF-8, newline-terminated. Converted from pulse-rust contract/envelope.json (schema_version 1). Additive only. An optional field that is null counts as absent. Unknown top-level fields are kept, never rejected.",
+  "type": "object",
+  "required": [
+    "ts",
+    "source",
+    "kind"
+  ],
+  "properties": {
+    "ts": {
+      "description": "RFC 3339 with an explicit offset and at most 9 fraction digits, as pulse's is_timestamp; format date-time also rejects impossible dates (stricter than pulse). Emitters write UTC as +00:00.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$"
+    },
+    "source": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$"
+    },
+    "kind": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"
+    },
+    "id": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "schema_version": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "project": {
+      "type": ["string", "null"]
+    },
+    "trace_id": {
+      "type": ["string", "null"]
+    },
+    "span_id": {
+      "type": ["string", "null"]
+    },
+    "parent_span_id": {
+      "type": ["string", "null"]
+    },
+    "context_id": {
+      "type": ["string", "null"]
+    },
+    "emitter_seq": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "seq": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "goal_id": {
+      "type": ["string", "null"]
+    },
+    "feature_id": {
+      "type": ["string", "null"]
+    },
+    "task_id": {
+      "type": ["string", "null"]
+    },
+    "durable_task_id": {
+      "type": ["string", "null"]
+    },
+    "parent_task_id": {
+      "type": ["string", "null"]
+    },
+    "episode_id": {
+      "type": ["string", "null"]
+    },
+    "run_id": {
+      "type": ["string", "null"]
+    },
+    "session_id": {
+      "type": ["string", "null"]
+    },
+    "fork_of": {
+      "type": ["string", "null"]
+    },
+    "attempt": {
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "turn_id": {
+      "type": ["string", "null"]
+    },
+    "role": {
+      "type": ["string", "null"]
+    },
+    "experiment_id": {
+      "type": ["string", "null"]
+    },
+    "arm": {
+      "type": ["string", "null"]
+    },
+    "duration_ms": {
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "payload": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "origin": {
+      "description": "Where the content came from: a person at the keyboard, an agent of this stack, or outside text. Absent means unknown.",
+      "enum": ["operator", "agent", "external", null]
+    },
+    "severity": {
+      "enum": ["trace", "debug", "info", "warn", "error", "fatal", null]
+    },
+    "manifest_hash": {
+      "type": ["string", "null"],
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "vascular_commit": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{40}$"
+    }
+  },
+  "additionalProperties": true
+}
