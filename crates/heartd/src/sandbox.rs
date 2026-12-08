@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use vascular_contracts::run_manifest::{RunManifest, RunManifestRunnerVendor};
+use vascular_contracts::runner_event::RunnerEvent;
 use vascular_contracts::sandbox_profile::{
     SandboxProfile, SandboxProfileNetworkMode, SandboxProfileRuntime,
 };
@@ -56,18 +57,32 @@ pub struct SandboxLaunch {
     pub manifest_hash: String,
     pub profile: SandboxProfile,
     pub brief_dir: PathBuf,
+    pub kit_dir: Option<PathBuf>,
     pub mirror_dir: Option<PathBuf>,
     pub seat_cred_file: Option<PathBuf>,
     pub claude_bin: Option<PathBuf>,
     pub vascular_bin: Option<PathBuf>,
     pub command: Vec<String>,
     pub scratch_root: PathBuf,
+    pub release_writer_on_finish: Option<(String, String)>,
 }
 
 pub struct SandboxOutcome {
     pub status: String,
     pub exit_code: Option<i32>,
     pub artifact_hashes: Value,
+    pub session_id: Option<String>,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub cost_usd: f64,
+}
+
+#[derive(Default)]
+struct StreamStats {
+    session_id: Option<String>,
+    tokens_in: i64,
+    tokens_out: i64,
+    cost_usd: f64,
 }
 
 pub struct SandboxNames {
@@ -394,6 +409,65 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn copy_dir_recursive_safe(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            return Err(HeartdError::Docker(format!(
+                "refusing symlink in kit directory: {}",
+                entry.path().display()
+            )));
+        }
+        let target = dst.join(entry.file_name());
+        if ftype.is_dir() {
+            copy_dir_recursive_safe(&entry.path(), &target)?;
+        } else if ftype.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Materializes `capillaries` kit files (`.claude/**`, `.codex/**`) into read-only
+/// overlay directories so the builder sees managed settings & skills without polluting
+/// `/work` git diffs. Returns the path to `managed-settings.json` if present so it can
+/// also be staged into `CLAUDE_CONFIG_DIR`.
+fn prepare_kit_overlays(
+    kit_dir: &Path,
+    snap_dir: &Path,
+    ro_overlays: &mut Vec<(PathBuf, String)>,
+) -> Result<Option<PathBuf>> {
+    if !kit_dir.exists() {
+        return Ok(None);
+    }
+    let mut managed_settings: Option<PathBuf> = None;
+    for top in [".claude", ".codex"] {
+        let src = kit_dir.join(top);
+        if !src.is_dir() {
+            continue;
+        }
+        let ctr_target = format!("/work/{top}");
+        let dst = snap_dir.join(format!("kit-{}", top.trim_start_matches('.')));
+        if let Some(pos) = ro_overlays.iter().position(|(_, t)| t == &ctr_target) {
+            let (existing_src, _) = ro_overlays.remove(pos);
+            if existing_src.is_dir() {
+                copy_dir_recursive(&existing_src, &dst)?;
+            }
+        }
+        copy_dir_recursive_safe(&src, &dst)?;
+        ro_overlays.push((dst.clone(), ctr_target));
+        if top == ".claude" {
+            let ms = dst.join("managed-settings.json");
+            if ms.is_file() {
+                managed_settings = Some(ms);
+            }
+        }
+    }
+    Ok(managed_settings)
+}
+
 async fn emit_pulse_event(
     pulse: &PulseStore,
     manifest: &RunManifest,
@@ -503,10 +577,12 @@ async fn emit_mapped_outcome(
     pulse: &PulseStore,
     manifest: &RunManifest,
     manifest_hash: &str,
+    stats: &mut StreamStats,
 ) {
     match outcome {
         Ok(MapOutcome::Events(evs)) => {
             for ev in evs {
+                record_stream_stats(&ev, pulse, manifest.run_id.as_str(), stats).await;
                 let val = serde_json::to_value(ev).unwrap_or(Value::Null);
                 emit_pulse_event(pulse, manifest, manifest_hash, "runner.event", val).await;
             }
@@ -535,12 +611,51 @@ async fn emit_mapped_outcome(
     }
 }
 
+async fn record_stream_stats(
+    ev: &RunnerEvent,
+    pulse: &PulseStore,
+    run_id: &str,
+    stats: &mut StreamStats,
+) {
+    match ev {
+        RunnerEvent::Started(s) => {
+            let sid = s.session_id.as_str();
+            if !sid.is_empty() {
+                stats.session_id = Some(sid.to_owned());
+                let _ = pulse.set_run_session_id(run_id, sid).await;
+            }
+        }
+        RunnerEvent::Result(r) => {
+            let tokens_in = r
+                .usage
+                .as_ref()
+                .map(|u| i64::try_from(u.input_tokens).unwrap_or(0))
+                .unwrap_or(0);
+            let tokens_out = r
+                .usage
+                .as_ref()
+                .map(|u| i64::try_from(u.output_tokens).unwrap_or(0))
+                .unwrap_or(0);
+            let cost_usd = r.cost_usd.unwrap_or(0.0);
+            if tokens_in > 0 || tokens_out > 0 || cost_usd > 0.0 {
+                stats.tokens_in += tokens_in;
+                stats.tokens_out += tokens_out;
+                stats.cost_usd += cost_usd;
+                let _ = pulse
+                    .add_run_usage(run_id, tokens_in, tokens_out, cost_usd)
+                    .await;
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn stream_and_wait(
     docker: &DockerRunner,
     pulse: &PulseStore,
     launch: &SandboxLaunch,
     container_name: &str,
-) -> Result<(String, Option<i32>, String)> {
+) -> Result<(String, Option<i32>, String, StreamStats)> {
     let timeout_dur = Duration::from_secs(launch.profile.limits.timeout_s.get());
     let vendor = &launch.manifest.runner.vendor;
     let is_structured = matches!(
@@ -558,10 +673,12 @@ async fn stream_and_wait(
 
     let stream_fut = async {
         let mut transcript = String::new();
+        let mut stats = StreamStats::default();
         let mut claude = ClaudeAdapter::new();
         let mut codex = CodexAdapter::new();
         let mut cmd = CommandAdapter::new(launch.manifest.run_id.as_str());
         if !is_structured && let Ok(ev) = cmd.started() {
+            record_stream_stats(&ev, pulse, launch.manifest.run_id.as_str(), &mut stats).await;
             let val = serde_json::to_value(ev).unwrap_or(Value::Null);
             emit_pulse_event(
                 pulse,
@@ -585,6 +702,7 @@ async fn stream_and_wait(
                             pulse,
                             &launch.manifest,
                             &launch.manifest_hash,
+                            &mut stats,
                         )
                         .await;
                     }
@@ -595,6 +713,7 @@ async fn stream_and_wait(
                             pulse,
                             &launch.manifest,
                             &launch.manifest_hash,
+                            &mut stats,
                         )
                         .await;
                     }
@@ -624,19 +743,24 @@ async fn stream_and_wait(
         }
         let _ = logs_child.wait().await;
         let code = docker.wait_container(container_name).await?;
-        Ok::<(i32, String), HeartdError>((code, transcript))
+        Ok::<(i32, String, StreamStats), HeartdError>((code, transcript, stats))
     };
 
     match tokio::time::timeout(timeout_dur, stream_fut).await {
-        Ok(Ok((code, transcript))) => {
+        Ok(Ok((code, transcript, stats))) => {
             let status = if code == 0 { "completed" } else { "failed" };
-            Ok((status.to_owned(), Some(code), transcript))
+            Ok((status.to_owned(), Some(code), transcript, stats))
         }
         Ok(Err(err)) => Err(err),
         Err(_) => {
             let _ = logs_child.kill().await;
             docker.kill_and_remove(container_name).await;
-            Ok(("timeout".to_owned(), None, "timed out\n".to_owned()))
+            Ok((
+                "timeout".to_owned(),
+                None,
+                "timed out\n".to_owned(),
+                StreamStats::default(),
+            ))
         }
     }
 }
@@ -722,6 +846,7 @@ fn run_record_for(
     exit_code: Option<i32>,
     manifest_val: Value,
     artifact_hashes: Value,
+    stats: &StreamStats,
 ) -> RunRecord {
     RunRecord {
         run_id: launch.manifest.run_id.as_str().to_owned(),
@@ -739,6 +864,12 @@ fn run_record_for(
         manifest: manifest_val,
         exit_code,
         artifact_hashes,
+        session_id: stats.session_id.clone(),
+        writer_owner: None,
+        writer_since: None,
+        tokens_in: stats.tokens_in,
+        tokens_out: stats.tokens_out,
+        cost_usd: stats.cost_usd,
     }
 }
 
@@ -793,13 +924,17 @@ pub async fn run_sandbox(
                 }
             }
         };
-        let (ro_overlays, _, _, _, active_net) = tokio::try_join!(
+        let (mut ro_overlays, _, _, _, active_net) = tokio::try_join!(
             clone_fut,
             docker.create_tmpfs_volume(&names.vol_work, disk_mb, uid, gid, None),
             docker.create_tmpfs_volume(&names.vol_cfg, 32, uid, gid, Some("0700")),
             docker.create_tmpfs_volume(&names.vol_out, 32, uid, gid, None),
             setup_proxy_if_needed(docker, &launch.profile, &names, &image),
         )?;
+        let managed_settings_file = match &launch.kit_dir {
+            Some(kd) => prepare_kit_overlays(kd, &snap_dir, &mut ro_overlays)?,
+            None => None,
+        };
 
         docker
             .run_checked(&[
@@ -829,6 +964,9 @@ pub async fn run_sandbox(
             if let Some(cred) = &launch.seat_cred_file {
                 copy_file_into_container(docker, cred, &names.prep, "/cfg", "0600").await?;
             }
+            if let Some(ms) = &managed_settings_file {
+                copy_file_into_container(docker, ms, &names.prep, "/cfg", "0444").await?;
+            }
             Ok::<(), HeartdError>(())
         };
         tokio::try_join!(tar_fut, cred_fut)?;
@@ -849,6 +987,7 @@ pub async fn run_sandbox(
         let ctr_id = docker.run_checked(&arg_refs).await?;
 
         let manifest_val = serde_json::to_value(&launch.manifest)?;
+        let empty_stats = StreamStats::default();
         pulse
             .upsert_run(&run_record_for(
                 &launch,
@@ -857,10 +996,11 @@ pub async fn run_sandbox(
                 None,
                 manifest_val.clone(),
                 json!({}),
+                &empty_stats,
             ))
             .await?;
 
-        let (status, exit_code, transcript) =
+        let (status, exit_code, transcript, stats) =
             stream_and_wait(docker, pulse, &launch, &names.container).await?;
 
         let mut art_map = Map::new();
@@ -874,26 +1014,44 @@ pub async fn run_sandbox(
         if status != "timeout" && !is_checker {
             capture_post_run_artifacts(docker, pulse, &names.prep, has_git, &mut art_map).await;
         }
-        let artifact_hashes = Value::Object(art_map);
-        pulse
-            .upsert_run(&run_record_for(
-                &launch,
-                &status,
-                Some(ctr_id),
-                exit_code,
-                manifest_val,
-                artifact_hashes.clone(),
-            ))
-            .await?;
-
-        Ok(SandboxOutcome {
+        Ok::<(String, Option<i32>, String, Value, StreamStats), HeartdError>((
             status,
             exit_code,
-            artifact_hashes,
-        })
+            ctr_id,
+            Value::Object(art_map),
+            stats,
+        ))
     }
     .await;
 
+    // Tear down all containers, networks, and tmpfs volumes BEFORE publishing terminal state
+    // so callers observing `completed` (or `heartd_run_done`) see zero leftover Docker resources.
     teardown_sandbox(docker, &names, had_proxy).await;
-    result
+
+    let (status, exit_code, ctr_id, artifact_hashes, stats) = result?;
+    let manifest_val = serde_json::to_value(&launch.manifest)?;
+    if let Some((parent_id, owner)) = &launch.release_writer_on_finish {
+        let _ = pulse.release_writer_lock(parent_id, owner).await;
+    }
+    pulse
+        .upsert_run(&run_record_for(
+            &launch,
+            &status,
+            Some(ctr_id),
+            exit_code,
+            manifest_val,
+            artifact_hashes.clone(),
+            &stats,
+        ))
+        .await?;
+
+    Ok(SandboxOutcome {
+        status,
+        exit_code,
+        artifact_hashes,
+        session_id: stats.session_id,
+        tokens_in: stats.tokens_in,
+        tokens_out: stats.tokens_out,
+        cost_usd: stats.cost_usd,
+    })
 }

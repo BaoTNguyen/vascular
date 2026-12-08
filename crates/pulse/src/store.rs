@@ -31,6 +31,18 @@ pub struct RunRecord {
     pub manifest: Value,
     pub exit_code: Option<i32>,
     pub artifact_hashes: Value,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub writer_owner: Option<String>,
+    #[serde(default)]
+    pub writer_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub tokens_in: i64,
+    #[serde(default)]
+    pub tokens_out: i64,
+    #[serde(default)]
+    pub cost_usd: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -233,9 +245,10 @@ impl PulseStore {
             r#"
             INSERT INTO "{s}".runs (
                 run_id, idempotency_key, project, role, seat_id, status, container_id,
-                manifest_hash, manifest, updated_at, finished_at, exit_code, artifact_hashes
+                manifest_hash, manifest, updated_at, finished_at, exit_code, artifact_hashes,
+                session_id, writer_owner, writer_since, tokens_in, tokens_out, cost_usd
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), $10, $11, $12)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), $10, $11, $12, $13, $14, $15, $16, $17, $18)
             ON CONFLICT (run_id) DO UPDATE SET
                 status = EXCLUDED.status,
                 seat_id = COALESCE(EXCLUDED.seat_id, "{s}".runs.seat_id),
@@ -243,7 +256,11 @@ impl PulseStore {
                 updated_at = NOW(),
                 finished_at = COALESCE(EXCLUDED.finished_at, "{s}".runs.finished_at),
                 exit_code = COALESCE(EXCLUDED.exit_code, "{s}".runs.exit_code),
-                artifact_hashes = EXCLUDED.artifact_hashes
+                artifact_hashes = EXCLUDED.artifact_hashes,
+                session_id = COALESCE(EXCLUDED.session_id, "{s}".runs.session_id),
+                tokens_in = GREATEST("{s}".runs.tokens_in, EXCLUDED.tokens_in),
+                tokens_out = GREATEST("{s}".runs.tokens_out, EXCLUDED.tokens_out),
+                cost_usd = GREATEST("{s}".runs.cost_usd, EXCLUDED.cost_usd)
             "#
         );
         client
@@ -262,10 +279,79 @@ impl PulseStore {
                     &finished_at,
                     &run.exit_code,
                     &run.artifact_hashes,
+                    &run.session_id,
+                    &run.writer_owner,
+                    &run.writer_since,
+                    &run.tokens_in,
+                    &run.tokens_out,
+                    &run.cost_usd,
                 ],
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn set_run_session_id(&self, run_id: &str, session_id: &str) -> Result<()> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"UPDATE "{s}".runs SET session_id = $2, updated_at = NOW() WHERE run_id = $1"#
+        );
+        client.execute(&sql, &[&run_id, &session_id]).await?;
+        Ok(())
+    }
+
+    pub async fn add_run_usage(
+        &self,
+        run_id: &str,
+        tokens_in: i64,
+        tokens_out: i64,
+        cost_usd: f64,
+    ) -> Result<()> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            UPDATE "{s}".runs
+            SET tokens_in = tokens_in + $2,
+                tokens_out = tokens_out + $3,
+                cost_usd = cost_usd + $4,
+                updated_at = NOW()
+            WHERE run_id = $1
+            "#
+        );
+        client
+            .execute(&sql, &[&run_id, &tokens_in, &tokens_out, &cost_usd])
+            .await?;
+        Ok(())
+    }
+
+    pub async fn acquire_writer_lock(&self, run_id: &str, owner: &str) -> Result<bool> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            UPDATE "{s}".runs
+            SET writer_owner = $2, writer_since = NOW(), updated_at = NOW()
+            WHERE run_id = $1 AND (writer_owner IS NULL OR writer_owner = $2)
+            "#
+        );
+        let updated = client.execute(&sql, &[&run_id, &owner]).await?;
+        Ok(updated == 1)
+    }
+
+    pub async fn release_writer_lock(&self, run_id: &str, owner: &str) -> Result<bool> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            UPDATE "{s}".runs
+            SET writer_owner = NULL, writer_since = NULL, updated_at = NOW()
+            WHERE run_id = $1 AND writer_owner = $2
+            "#
+        );
+        let updated = client.execute(&sql, &[&run_id, &owner]).await?;
+        Ok(updated == 1)
     }
 
     pub async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>> {
@@ -274,7 +360,8 @@ impl PulseStore {
         let sql = format!(
             r#"
             SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
-                   manifest_hash, manifest, exit_code, artifact_hashes
+                   manifest_hash, manifest, exit_code, artifact_hashes,
+                   session_id, writer_owner, writer_since, tokens_in, tokens_out, cost_usd
             FROM "{s}".runs WHERE run_id = $1
             "#
         );
@@ -290,7 +377,8 @@ impl PulseStore {
         let sql = format!(
             r#"
             SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
-                   manifest_hash, manifest, exit_code, artifact_hashes
+                   manifest_hash, manifest, exit_code, artifact_hashes,
+                   session_id, writer_owner, writer_since, tokens_in, tokens_out, cost_usd
             FROM "{s}".runs WHERE idempotency_key = $1
             "#
         );
@@ -306,7 +394,8 @@ impl PulseStore {
         let sql = format!(
             r#"
             SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
-                   manifest_hash, manifest, exit_code, artifact_hashes
+                   manifest_hash, manifest, exit_code, artifact_hashes,
+                   session_id, writer_owner, writer_since, tokens_in, tokens_out, cost_usd
             FROM "{s}".runs ORDER BY started_at DESC LIMIT $1
             "#
         );
@@ -528,5 +617,11 @@ fn row_to_run(row: &tokio_postgres::Row) -> RunRecord {
         manifest: row.get(8),
         exit_code: row.get(9),
         artifact_hashes: row.get(10),
+        session_id: row.get(11),
+        writer_owner: row.get(12),
+        writer_since: row.get(13),
+        tokens_in: row.get(14),
+        tokens_out: row.get(15),
+        cost_usd: row.get(16),
     }
 }

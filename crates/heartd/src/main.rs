@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,6 +7,13 @@ use heartd::daemon::{HeartdConfig, HeartdDaemon};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_owned())
+}
+
+fn load_project_mirrors() -> HashMap<String, PathBuf> {
+    let Ok(raw) = std::env::var("VASCULAR_MIRRORS_JSON") else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, PathBuf>>(&raw).unwrap_or_default()
 }
 
 #[tokio::main]
@@ -25,6 +33,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         home: home.clone(),
         docker_host: env_or("VASCULAR_DOCKER_HOST", "unix:///var/run/docker.sock"),
         default_mirror_dir: std::env::var("VASCULAR_MIRROR_DIR").ok().map(PathBuf::from),
+        project_mirrors: load_project_mirrors(),
+        mirrors_dir: std::env::var("VASCULAR_MIRRORS_DIR")
+            .ok()
+            .map(PathBuf::from),
         seats_dir: Some(home.join("seats")),
         claude_bin: std::env::var("VASCULAR_CLAUDE_BIN").ok().map(PathBuf::from),
         vascular_bin: std::env::var("VASCULAR_CLI_BIN")

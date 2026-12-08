@@ -9,6 +9,33 @@ pub enum MapOutcome {
     Unknown { kind: String, raw: String },
 }
 
+pub fn claude_resume_command(
+    session_id: &str,
+    headless: bool,
+    message: Option<&str>,
+) -> Vec<String> {
+    if headless {
+        let mut cmd = vec![
+            "claude".into(),
+            "-p".into(),
+            "--resume".into(),
+            session_id.to_owned(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+        ];
+        if let Some(msg) = message {
+            cmd.push(msg.to_owned());
+        }
+        return cmd;
+    }
+    let mut cmd = vec!["claude".into(), "--resume".into(), session_id.to_owned()];
+    if let Some(msg) = message {
+        cmd.push(msg.to_owned());
+    }
+    cmd
+}
+
 fn claude_tool_kind(name: &str) -> &'static str {
     match name {
         "Read" => "read",

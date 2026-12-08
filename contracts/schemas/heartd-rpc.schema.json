@@ -6,6 +6,7 @@
   "oneOf": [
     { "$ref": "#/$defs/start_run" },
     { "$ref": "#/$defs/resume_run" },
+    { "$ref": "#/$defs/release_writer" },
     { "$ref": "#/$defs/cancel_run" },
     { "$ref": "#/$defs/get_status" },
     { "$ref": "#/$defs/resolve_policy" },
@@ -53,6 +54,7 @@
         "manifest": { "type": "object", "additionalProperties": true },
         "profile": { "type": "object", "additionalProperties": true },
         "brief_dir": { "type": "string", "minLength": 1 },
+        "kit_dir": { "type": "string", "minLength": 1 },
         "seat_id": { "$ref": "#/$defs/rpc_id" },
         "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
       },
@@ -66,7 +68,19 @@
         "op": { "const": "resume_run" },
         "run_id": { "$ref": "#/$defs/rpc_id" },
         "mode": { "enum": ["headless", "pty"] },
-        "message": { "type": "string" }
+        "message": { "type": "string" },
+        "owner": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "additionalProperties": false
+    },
+    "release_writer": {
+      "type": "object",
+      "required": ["v", "op", "run_id", "owner"],
+      "properties": {
+        "v": { "$ref": "#/$defs/rpc_v" },
+        "op": { "const": "release_writer" },
+        "run_id": { "$ref": "#/$defs/rpc_id" },
+        "owner": { "type": "string", "minLength": 1, "maxLength": 128 }
       },
       "additionalProperties": false
     },
@@ -117,7 +131,11 @@
         "artifact_hashes": {
           "type": "object",
           "additionalProperties": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
-        }
+        },
+        "session_id": { "type": ["string", "null"] },
+        "writer_owner": { "type": ["string", "null"] },
+        "resume_command": { "type": "array", "items": { "type": "string" } },
+        "child_run_id": { "$ref": "#/$defs/rpc_id" }
       },
       "additionalProperties": false
     },

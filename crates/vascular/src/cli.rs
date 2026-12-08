@@ -122,6 +122,8 @@ pub enum Cmd {
     Attach {
         run_id: String,
         steer: Option<String>,
+        owner: Option<String>,
+        release: bool,
     },
 }
 
@@ -435,17 +437,30 @@ fn parse_attach(args: &[String]) -> Result<Cmd> {
         .first()
         .filter(|a| !a.starts_with('-'))
         .cloned()
-        .ok_or_else(|| CliError::Usage("vascular attach <run_id> [--steer <message>]".into()))?;
+        .ok_or_else(|| {
+            CliError::Usage(
+                "vascular attach <run_id> [--steer <message>] [--owner <name>] [--release]".into(),
+            )
+        })?;
     let mut steer = None;
+    let mut owner = None;
+    let mut release = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--steer" => steer = Some(next_arg(args, &mut i, "--steer")?),
+            "--owner" => owner = Some(next_arg(args, &mut i, "--owner")?),
+            "--release" => release = true,
             other => return Err(CliError::Usage(format!("unexpected attach arg: {other}"))),
         }
         i += 1;
     }
-    Ok(Cmd::Attach { run_id, steer })
+    Ok(Cmd::Attach {
+        run_id,
+        steer,
+        owner,
+        release,
+    })
 }
 
 async fn connect_pulse(env: &RuntimeEnv) -> Result<PulseStore> {
@@ -583,7 +598,12 @@ pub async fn execute(cmd: Cmd, env: &RuntimeEnv) -> Result<String> {
             emit_pulse,
             project,
         } => exec_scan(env, &root, advisories.as_deref(), emit_pulse, &project).await,
-        Cmd::Attach { run_id, steer } => exec_attach(env, &run_id, steer.as_deref()),
+        Cmd::Attach {
+            run_id,
+            steer,
+            owner,
+            release,
+        } => exec_attach(env, &run_id, steer.as_deref(), owner.as_deref(), release),
     }
 }
 
@@ -717,16 +737,33 @@ async fn exec_scan(
     }))?)
 }
 
-fn exec_attach(env: &RuntimeEnv, run_id: &str, steer: Option<&str>) -> Result<String> {
-    let mut req = json!({
-        "v": 1,
-        "op": "resume_run",
-        "run_id": run_id,
-        "mode": if steer.is_some() { "headless" } else { "pty" },
-    });
-    if let Some(msg) = steer {
-        req["message"] = Value::String(msg.to_owned());
-    }
+fn exec_attach(
+    env: &RuntimeEnv,
+    run_id: &str,
+    steer: Option<&str>,
+    owner: Option<&str>,
+    release: bool,
+) -> Result<String> {
+    let req = if release {
+        json!({
+            "v": 1,
+            "op": "release_writer",
+            "run_id": run_id,
+            "owner": owner.unwrap_or("terminal"),
+        })
+    } else {
+        let mut r = json!({
+            "v": 1,
+            "op": "resume_run",
+            "run_id": run_id,
+            "mode": if steer.is_some() { "headless" } else { "pty" },
+            "owner": owner.unwrap_or(if steer.is_some() { "cli-steer" } else { "terminal" }),
+        });
+        if let Some(msg) = steer {
+            r["message"] = Value::String(msg.to_owned());
+        }
+        r
+    };
     let raw_req = serde_json::to_string(&req)?;
     let _ = parse_heartd_rpc(&raw_req)
         .map_err(|e| CliError::Usage(format!("invalid attach request: {e}")))?;

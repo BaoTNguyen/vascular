@@ -186,6 +186,8 @@ async fn heartd_double_start_hard_floor_timeout_and_reattach() {
         home: dir.path().join("home"),
         docker_host: "unix:///var/run/docker.sock".into(),
         default_mirror_dir: Some(mirror),
+        project_mirrors: std::collections::HashMap::new(),
+        mirrors_dir: None,
         seats_dir: None,
         claude_bin: None,
         vascular_bin: None,
@@ -304,6 +306,12 @@ echo FLOOR_OK
             manifest: make_manifest(reattach_run, &reattach_key),
             exit_code: None,
             artifact_hashes: json!({}),
+            session_id: None,
+            writer_owner: None,
+            writer_since: None,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
         })
         .await
         .unwrap();

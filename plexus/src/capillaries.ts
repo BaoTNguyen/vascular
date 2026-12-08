@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 export type EquipRunner = "claude-code" | "codex" | "command";
 
@@ -101,6 +103,26 @@ export function equip(input: EquipInput): EquippedKit {
 	const payload = canonicalJson({ input, files, requested_grants });
 	const lock_hash = `sha256:${createHash("sha256").update(payload).digest("hex")}`;
 	return { lock_hash, files, requested_grants };
+}
+
+/**
+ * Materializes `kit.files` safely into `kitDir` so `heartd` can mount them read-only
+ * into the sandbox container (`.claude/**` and `.codex/**`).
+ */
+export function materializeKitDir(kitDir: string, files: Record<string, string>): void {
+	const root = resolve(kitDir);
+	mkdirSync(root, { recursive: true });
+	for (const [rel, content] of Object.entries(files)) {
+		if (!rel.startsWith(".claude/") && !rel.startsWith(".codex/")) {
+			throw new Error(`refusing non-kit file path: ${rel}`);
+		}
+		const target = resolve(root, rel);
+		if (!target.startsWith(`${root}/`)) {
+			throw new Error(`kit file escapes kitDir: ${rel}`);
+		}
+		mkdirSync(dirname(target), { recursive: true });
+		writeFileSync(target, content, "utf8");
+	}
 }
 
 /**

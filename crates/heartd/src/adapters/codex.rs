@@ -21,6 +21,20 @@ pub fn codex_resume_command(session_id: &str, message: Option<&str>) -> Vec<Stri
     cmd
 }
 
+pub fn codex_headless_resume_command(session_id: &str, message: Option<&str>) -> Vec<String> {
+    let mut cmd = vec![
+        "codex".into(),
+        "exec".into(),
+        "resume".into(),
+        session_id.to_owned(),
+        "--json".into(),
+    ];
+    if let Some(msg) = message {
+        cmd.push(msg.to_owned());
+    }
+    cmd
+}
+
 impl CodexAdapter {
     pub fn new() -> Self {
         Self { seq: 0 }

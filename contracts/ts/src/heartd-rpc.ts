@@ -3,7 +3,7 @@
 /**
  * Unix-socket RPC messages exchanged between plexus / vascular CLI and heartd. Unknown fields are rejected.
  */
-export type HeartdRpc = StartRun | ResumeRun | CancelRun | GetStatus | ResolvePolicy | Ok | Error;
+export type HeartdRpc = StartRun | ResumeRun | ReleaseWriter | CancelRun | GetStatus | ResolvePolicy | Ok | Error;
 export type RpcV = 1;
 export type IdempotencyKey = string;
 export type RpcId = string;
@@ -20,6 +20,7 @@ export interface StartRun {
 		[k: string]: unknown | undefined;
 	};
 	brief_dir: string;
+	kit_dir?: string;
 	seat_id?: RpcId;
 	/**
 	 * @minItems 1
@@ -32,6 +33,13 @@ export interface ResumeRun {
 	run_id: RpcId;
 	mode: "headless" | "pty";
 	message?: string;
+	owner?: string;
+}
+export interface ReleaseWriter {
+	v: RpcV;
+	op: "release_writer";
+	run_id: RpcId;
+	owner: string;
 }
 export interface CancelRun {
 	v: RpcV;
@@ -72,6 +80,10 @@ export interface Ok {
 	artifact_hashes?: {
 		[k: string]: string | undefined;
 	};
+	session_id?: string | null;
+	writer_owner?: string | null;
+	resume_command?: string[];
+	child_run_id?: RpcId;
 }
 export interface Error {
 	v: RpcV;

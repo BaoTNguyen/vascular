@@ -109,6 +109,12 @@ async fn pulse_postgres_emit_query_and_zero_loss_spool_drain() {
             manifest: json!({ "run_id": run_id }),
             exit_code: None,
             artifact_hashes: json!({}),
+            session_id: None,
+            writer_owner: None,
+            writer_since: None,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
         })
         .await
         .unwrap();

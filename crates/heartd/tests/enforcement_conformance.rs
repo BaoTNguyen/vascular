@@ -58,12 +58,14 @@ fn sample_launch(proxy_net: bool, runsc: bool) -> SandboxLaunch {
         manifest_hash: format!("sha256:{}", "a".repeat(64)),
         profile: parse_sandbox_profile(&profile_raw).unwrap(),
         brief_dir: PathBuf::from("/tmp/brief-dir"),
+        kit_dir: None,
         mirror_dir: None,
         seat_cred_file: None,
         claude_bin: Some(PathBuf::from("/opt/bin/claude")),
         vascular_bin: Some(PathBuf::from("/opt/bin/vascular")),
         command: vec!["true".into()],
         scratch_root: PathBuf::from("/tmp/scratch"),
+        release_writer_on_finish: None,
     }
 }
 

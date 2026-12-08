@@ -28,6 +28,12 @@ export interface PulseRunRow {
 	manifest: Record<string, unknown>;
 	exit_code: number | null;
 	artifact_hashes: Record<string, string>;
+	session_id: string | null;
+	writer_owner: string | null;
+	writer_since: string | null;
+	tokens_in: number;
+	tokens_out: number;
+	cost_usd: number;
 }
 
 export interface PulseVerdictRow {
@@ -80,8 +86,20 @@ CREATE TABLE IF NOT EXISTS "${s}".runs (
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 	finished_at TIMESTAMPTZ,
 	exit_code INTEGER,
-	artifact_hashes JSONB NOT NULL DEFAULT '{}'::jsonb
+	artifact_hashes JSONB NOT NULL DEFAULT '{}'::jsonb,
+	session_id TEXT,
+	writer_owner TEXT,
+	writer_since TIMESTAMPTZ,
+	tokens_in BIGINT NOT NULL DEFAULT 0,
+	tokens_out BIGINT NOT NULL DEFAULT 0,
+	cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0
 );
+ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS session_id TEXT;
+ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS writer_owner TEXT;
+ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS writer_since TIMESTAMPTZ;
+ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS tokens_in BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS tokens_out BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS runs_status_idx ON "${s}".runs (status, updated_at DESC);
 CREATE TABLE IF NOT EXISTS "${s}".seats (
 	seat_id TEXT PRIMARY KEY,
@@ -293,11 +311,30 @@ export class PulseClient {
 		);
 	}
 
+	async getRun(runId: string): Promise<PulseRunRow | null> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<PulseRunRow>(
+			`SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
+			        manifest_hash, manifest, exit_code, artifact_hashes,
+			        session_id, writer_owner, writer_since::text,
+			        tokens_in::double precision AS tokens_in,
+			        tokens_out::double precision AS tokens_out,
+			        cost_usd
+			 FROM "${this.#schema}".runs WHERE run_id = $1`,
+			[runId],
+		);
+		return res.rows[0] ?? null;
+	}
+
 	async getRunByKey(idempotencyKey: string): Promise<PulseRunRow | null> {
 		if (!this.#pool) throw new Error("postgres unavailable");
 		const res = await this.#pool.query<PulseRunRow>(
 			`SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
-			        manifest_hash, manifest, exit_code, artifact_hashes
+			        manifest_hash, manifest, exit_code, artifact_hashes,
+			        session_id, writer_owner, writer_since::text,
+			        tokens_in::double precision AS tokens_in,
+			        tokens_out::double precision AS tokens_out,
+			        cost_usd
 			 FROM "${this.#schema}".runs WHERE idempotency_key = $1`,
 			[idempotencyKey],
 		);
@@ -308,11 +345,37 @@ export class PulseClient {
 		if (!this.#pool) throw new Error("postgres unavailable");
 		const res = await this.#pool.query<PulseRunRow>(
 			`SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
-			        manifest_hash, manifest, exit_code, artifact_hashes
+			        manifest_hash, manifest, exit_code, artifact_hashes,
+			        session_id, writer_owner, writer_since::text,
+			        tokens_in::double precision AS tokens_in,
+			        tokens_out::double precision AS tokens_out,
+			        cost_usd
 			 FROM "${this.#schema}".runs ORDER BY started_at DESC LIMIT $1`,
 			[limit],
 		);
 		return res.rows;
+	}
+
+	async acquireWriterLock(runId: string, owner: string): Promise<boolean> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query(
+			`UPDATE "${this.#schema}".runs
+			 SET writer_owner = $2, writer_since = NOW(), updated_at = NOW()
+			 WHERE run_id = $1 AND (writer_owner IS NULL OR writer_owner = $2)`,
+			[runId, owner],
+		);
+		return (res.rowCount ?? 0) === 1;
+	}
+
+	async releaseWriterLock(runId: string, owner: string): Promise<boolean> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query(
+			`UPDATE "${this.#schema}".runs
+			 SET writer_owner = NULL, writer_since = NULL, updated_at = NOW()
+			 WHERE run_id = $1 AND writer_owner = $2`,
+			[runId, owner],
+		);
+		return (res.rowCount ?? 0) === 1;
 	}
 
 	async listVerdicts(runId: string): Promise<PulseVerdictRow[]> {

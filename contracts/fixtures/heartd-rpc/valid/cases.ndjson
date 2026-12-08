@@ -7,3 +7,4 @@
 {"v":1,"op":"ok","run_id":"run-1","status":"running"}
 {"v":1,"op":"ok","run_id":"run-1","status":"completed","exit_code":0,"artifact_hashes":{"diff":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}
 {"v":1,"op":"error","code":"policy_denied","message":"host not in role ceiling","retryable":false}
+{"v":1,"op":"release_writer","run_id":"run-1","owner":"terminal"}

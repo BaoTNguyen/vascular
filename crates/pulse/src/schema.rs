@@ -77,8 +77,21 @@ CREATE TABLE IF NOT EXISTS "{s}".runs (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     finished_at TIMESTAMPTZ,
     exit_code INTEGER,
-    artifact_hashes JSONB NOT NULL DEFAULT '{{}}'::jsonb
+    artifact_hashes JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    session_id TEXT,
+    writer_owner TEXT,
+    writer_since TIMESTAMPTZ,
+    tokens_in BIGINT NOT NULL DEFAULT 0,
+    tokens_out BIGINT NOT NULL DEFAULT 0,
+    cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0
 );
+
+ALTER TABLE "{s}".runs ADD COLUMN IF NOT EXISTS session_id TEXT;
+ALTER TABLE "{s}".runs ADD COLUMN IF NOT EXISTS writer_owner TEXT;
+ALTER TABLE "{s}".runs ADD COLUMN IF NOT EXISTS writer_since TIMESTAMPTZ;
+ALTER TABLE "{s}".runs ADD COLUMN IF NOT EXISTS tokens_in BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE "{s}".runs ADD COLUMN IF NOT EXISTS tokens_out BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE "{s}".runs ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS runs_status_idx ON "{s}".runs (status, updated_at DESC);
 

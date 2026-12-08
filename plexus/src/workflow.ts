@@ -17,7 +17,7 @@ import {
 	type TaskId,
 } from "@earendil-works/pi-durable";
 import { openNodePostgresStorage } from "@gscode1/pi-durable-postgres";
-import { equip, type EquipRunner } from "./capillaries.ts";
+import { equip, materializeKitDir, type EquipRunner } from "./capillaries.ts";
 import { HeartdClient } from "./heartd-client.ts";
 import { loadChecksFromMain, runLymphChecks, type LymphCheckResult } from "./lymph.ts";
 import { assertSchemaName, PulseClient } from "./pulse.ts";
@@ -84,6 +84,9 @@ const HeartdDone = defineSignal({
 		exit_code: num(),
 		diff_patch_hash: str(),
 		report_md_hash: str(),
+		tokens_in: num(),
+		tokens_out: num(),
+		cost_usd: num(),
 	}),
 });
 
@@ -93,6 +96,7 @@ type WorkflowState =
 	| {
 			phase: "launch";
 			briefDir: string;
+			kitDir: string | null;
 			baseCommit: string;
 			seatId: string | null;
 			kitLock: string;
@@ -241,11 +245,17 @@ function makeTracerTask(
 				let memo = await runtime.memo<{
 					seatId: string | null;
 					kitLock: string;
+					kitDir: string | null;
 					networkAllow: { host: string; port: number }[];
 					secrets: string[];
 				}>("equip", ctx);
 				if (memo === undefined) {
 					const kit = equip({ project: cfg.project, role: "builder", runner });
+					let kitDir: string | null = null;
+					if (Object.keys(kit.files).length > 0) {
+						kitDir = join(cfg.home, "kits", task.input.workflowId);
+						materializeKitDir(kitDir, kit.files);
+					}
 					let seatId: string | null = null;
 					if (cfg.fallbackChain && cfg.fallbackChain.length > 0) {
 						const maxMap = cfg.maxConcurrencyBySeat ?? {};
@@ -290,6 +300,7 @@ function makeTracerTask(
 						{
 							seatId,
 							kitLock: kit.lock_hash,
+							kitDir,
 							networkAllow: kit.requested_grants.network_allow,
 							secrets: kit.requested_grants.secrets,
 						},
@@ -302,6 +313,7 @@ function makeTracerTask(
 						checkpoint: {
 							phase: "launch",
 							briefDir: cp.briefDir,
+							kitDir: memo.kitDir,
 							baseCommit: cp.baseCommit,
 							seatId: memo.seatId,
 							kitLock: memo.kitLock,
@@ -371,6 +383,7 @@ function makeTracerTask(
 					manifest,
 					profile,
 					brief_dir: cp.briefDir,
+					...(cp.kitDir ? { kit_dir: cp.kitDir } : {}),
 					...(cp.seatId ? { seat_id: cp.seatId } : {}),
 					command,
 				});
@@ -410,9 +423,9 @@ function makeTracerTask(
 						seat_id: cp.seatId,
 						run_id: task.input.workflowId,
 						project: cfg.project,
-						tokens_in: 0,
-						tokens_out: 0,
-						cost_usd: 0,
+						tokens_in: done.tokens_in,
+						tokens_out: done.tokens_out,
+						cost_usd: done.cost_usd,
 					});
 				}
 				if (done.status !== "completed" || done.exit_code !== 0 || !done.diff_patch_hash) {
@@ -571,6 +584,9 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 					exit_code: row.exit_code ?? -1,
 					diff_patch_hash: typeof arts.diff_patch === "string" ? arts.diff_patch : "",
 					report_md_hash: typeof arts.report_md === "string" ? arts.report_md : "",
+					tokens_in: row.tokens_in ?? 0,
+					tokens_out: row.tokens_out ?? 0,
+					cost_usd: row.cost_usd ?? 0,
 				},
 				BACKGROUND_CONTEXT,
 			);

@@ -113,6 +113,12 @@ async fn cli_status_seat_login_and_pulse_emit_work_synchronously_against_postgre
             manifest: json!({}),
             exit_code: Some(0),
             artifact_hashes: json!({}),
+            session_id: None,
+            writer_owner: None,
+            writer_since: None,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
         })
         .await
         .unwrap();
