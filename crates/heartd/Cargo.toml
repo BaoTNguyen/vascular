@@ -1,0 +1,24 @@
+[package]
+name = "heartd"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+vascular-contracts = { path = "../../contracts/rust" }
+vascular-policy = { path = "../policy" }
+vascular-pulse = { path = "../pulse" }
+
+[dev-dependencies]
+tempfile = "3.15"
+
+[lints]
+workspace = true
