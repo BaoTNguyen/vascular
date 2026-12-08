@@ -281,6 +281,20 @@ impl PulseStore {
         Ok(Some(row_to_run(&row)))
     }
 
+    pub async fn list_runs(&self, limit: i64) -> Result<Vec<RunRecord>> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
+                   manifest_hash, manifest, exit_code, artifact_hashes
+            FROM "{s}".runs ORDER BY started_at DESC LIMIT $1
+            "#
+        );
+        let rows = client.query(&sql, &[&limit]).await?;
+        Ok(rows.iter().map(row_to_run).collect())
+    }
+
     pub async fn upsert_seat(&self, seat: &SeatRecord) -> Result<()> {
         let client = self.require_client()?;
         let s = self.schema.as_str();
