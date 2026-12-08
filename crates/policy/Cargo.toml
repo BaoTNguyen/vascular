@@ -1,0 +1,19 @@
+[package]
+name = "vascular-policy"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+vascular-contracts = { path = "../../contracts/rust" }
+
+[dev-dependencies]
+proptest = "1.6"
+
+[lints]
+workspace = true
