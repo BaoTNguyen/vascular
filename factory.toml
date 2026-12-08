@@ -1,0 +1,66 @@
+version = 1
+
+[runtime]
+sandbox_runtime = "runc"
+docker_socket = "unix:///var/run/docker.sock"
+pulse_schema = "pulse"
+default_image = "vascular-dev:0"
+
+[seats.claude-primary]
+vendor = "claude-code"
+cli_version = "2.1.339"
+max_concurrency = 2
+
+[seats.codex-primary]
+vendor = "codex"
+cli_version = "0.165.0"
+max_concurrency = 2
+
+[roles.builder]
+fallback_chain = ["claude-primary", "codex-primary"]
+allow_network = true
+allowed_network = [
+  { host = "api.anthropic.com", port = 443 },
+  { host = "api.openai.com", port = 443 },
+]
+allowed_writable_paths = ["/work", "/vascular/out"]
+
+[roles.builder.allowed_secrets]
+claude-seat = "file"
+codex-seat = "file"
+
+[roles.builder.max_limits]
+memory_mb = 4096
+cpus = 4.0
+pids = 512
+disk_mb = 2048
+nofile = 2048
+timeout_s = 1800
+
+[roles.checker]
+fallback_chain = ["command"]
+allow_network = false
+allowed_network = []
+allowed_writable_paths = ["/work", "/vascular/out"]
+
+[roles.checker.allowed_secrets]
+
+[roles.checker.max_limits]
+memory_mb = 4096
+cpus = 4.0
+pids = 512
+disk_mb = 2048
+nofile = 2048
+timeout_s = 600
+
+[checks.ci-fast]
+command = ["./ci", "fast", "--offline"]
+blocking = true
+phase = "pre_land"
+parser = "exit_code"
+
+[checks.ci-full]
+command = ["./ci", "--offline"]
+blocking = true
+phase = "post_land"
+parser = "exit_code"

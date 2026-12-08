@@ -1,0 +1,27 @@
+version = 1
+project = "vascular"
+
+[env]
+image = "vascular-dev:0"
+test = ["./ci", "fast", "--offline"]
+lint = ["./ci", "--offline"]
+
+[quality]
+exclude = [
+  "target/**",
+  "node_modules/**",
+  "contracts/vendor/**",
+  "spikes/**",
+]
+
+[structure]
+banned_crates = ["anyhow"]
+
+[structure.allowed_crate_deps]
+vascular-contracts = []
+vascular-pulse = ["vascular-contracts"]
+vascular-policy = ["vascular-contracts"]
+vascular-config = ["vascular-contracts"]
+vascular-quality = ["vascular-contracts"]
+heartd = ["vascular-contracts", "vascular-policy", "vascular-pulse"]
+vascular = ["vascular-contracts", "vascular-config", "vascular-pulse", "vascular-quality"]

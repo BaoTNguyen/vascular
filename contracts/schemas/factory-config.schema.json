@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vascular.invalid/contracts/factory-config.schema.json",
+  "title": "FactoryConfig",
+  "description": "Single declarative factory configuration (factory.toml): runtime, seats, roles with ceilings and fallback chains, and default lymph checks.",
+  "type": "object",
+  "required": ["version", "runtime", "seats", "roles", "checks"],
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "runtime": {
+      "type": "object",
+      "required": ["sandbox_runtime", "docker_socket", "pulse_schema"],
+      "properties": {
+        "sandbox_runtime": { "enum": ["runc", "runsc"] },
+        "docker_socket": { "type": "string", "minLength": 1 },
+        "pulse_schema": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$" },
+        "default_image": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "seats": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["vendor", "cli_version", "max_concurrency"],
+        "properties": {
+          "vendor": { "enum": ["claude-code", "codex", "pi"] },
+          "cli_version": { "type": "string", "minLength": 1 },
+          "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 32 },
+          "model": { "type": "string", "minLength": 1 }
+        },
+        "additionalProperties": false
+      }
+    },
+    "roles": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["fallback_chain", "allow_network", "max_limits"],
+        "properties": {
+          "fallback_chain": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" }
+          },
+          "allow_network": { "type": "boolean" },
+          "allowed_network": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["host", "port"],
+              "properties": {
+                "host": { "type": "string", "minLength": 1 },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+              },
+              "additionalProperties": false
+            }
+          },
+          "allowed_secrets": {
+            "type": "object",
+            "propertyNames": { "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+            "additionalProperties": { "enum": ["proxy", "file"] }
+          },
+          "allowed_writable_paths": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "max_limits": {
+            "type": "object",
+            "required": ["memory_mb", "cpus", "pids", "disk_mb", "nofile", "timeout_s"],
+            "properties": {
+              "memory_mb": { "type": "integer", "minimum": 64, "maximum": 32768 },
+              "cpus": { "type": "number", "exclusiveMinimum": 0, "maximum": 16 },
+              "pids": { "type": "integer", "minimum": 16, "maximum": 4096 },
+              "disk_mb": { "type": "integer", "minimum": 64, "maximum": 16384 },
+              "nofile": { "type": "integer", "minimum": 64, "maximum": 65536 },
+              "timeout_s": { "type": "integer", "minimum": 1, "maximum": 7200 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "checks": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["command", "blocking", "phase"],
+        "properties": {
+          "command": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "blocking": { "type": "boolean" },
+          "phase": { "enum": ["pre_land", "post_land", "surveillance"] },
+          "parser": { "enum": ["exit_code", "quality_json", "cargo_test"] }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

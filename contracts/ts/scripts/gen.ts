@@ -1,7 +1,15 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { compile } from "json-schema-to-typescript";
 
-const NAMES = ["envelope", "runner-event", "run-manifest", "sandbox-profile", "heartd-rpc"];
+const NAMES = [
+	"envelope",
+	"runner-event",
+	"run-manifest",
+	"sandbox-profile",
+	"heartd-rpc",
+	"factory-config",
+	"project-config",
+];
 const root = new URL("../../", import.meta.url);
 const check = process.argv.includes("--check");
 const stale: string[] = [];
