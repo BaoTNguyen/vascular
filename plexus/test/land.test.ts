@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
 import { DEFAULT_LANDER_TOKEN, installProtectedMainHook } from "../src/forge.ts";
-import { landBranch } from "../src/land.ts";
+import { landBranch, landWithAutofix } from "../src/land.ts";
 import { PulseClient } from "../src/pulse.ts";
 
 function initProtectedForge(dir: string): { bare: string; seed: string } {
@@ -139,6 +139,29 @@ test("Stage 3.2 serial land() handles concurrent lands linearly, detects conflic
 		if (conflictRes.status === "conflict") {
 			assert.deepEqual(conflictRes.conflictingFiles, ["run-a.txt"]);
 		}
+
+		// Stage 4.6 autofix on land(): resolves conflict on retry and lands linearly!
+		const autofixed = await landWithAutofix(
+			pool,
+			pulse,
+			{
+				project: "toy",
+				runId: "run-conflict",
+				remoteUrl: bare,
+				branch: "vascular/run-conflict",
+			},
+			async (files) => {
+				assert.deepEqual(files, ["run-a.txt"]);
+				git(["fetch", "-q", "origin", "main"]);
+				git(["checkout", "-q", "-B", "vascular/run-conflict", "origin/main"]);
+				writeFileSync(join(seed, "run-a.txt"), "content from run-a + autofix\n");
+				git(["add", "run-a.txt"]);
+				git(["commit", "-q", "-m", "autofix conflict\n\nVascular-Run: run-conflict"]);
+				git(["push", "-q", "--force", "origin", "vascular/run-conflict"]);
+				return true;
+			},
+		);
+		assert.equal(autofixed.status, "landed");
 	} finally {
 		await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
 		await pulse.close();

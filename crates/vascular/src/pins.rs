@@ -110,6 +110,48 @@ pub fn check_package_json_pins(path_label: &str, raw_json: &str) -> Result<Vec<P
     Ok(violations)
 }
 
+pub fn check_actions_sha_pins(workflow_label: &str, yaml_content: &str) -> Vec<PinViolation> {
+    let mut violations = Vec::new();
+    for line in yaml_content.lines() {
+        let trimmed = line.trim().trim_start_matches('-').trim();
+        let Some(rest) = trimmed.strip_prefix("uses:") else {
+            continue;
+        };
+        let target = rest
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        if target.starts_with("./") || target.starts_with("docker://") {
+            continue;
+        }
+        let Some((_, reference)) = target.split_once('@') else {
+            violations.push(PinViolation {
+                source: workflow_label.to_owned(),
+                item: target.to_owned(),
+                value: target.to_owned(),
+                reason: "GitHub Action must pin a full 40-hex commit SHA".into(),
+            });
+            continue;
+        };
+        let is_sha40 = reference.len() == 40
+            && reference
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        if !is_sha40 {
+            violations.push(PinViolation {
+                source: workflow_label.to_owned(),
+                item: target.to_owned(),
+                value: reference.to_owned(),
+                reason: "GitHub Action must be pinned to a full 40-char lowercase commit SHA (not a mutable tag)".into(),
+            });
+        }
+    }
+    violations
+}
+
 pub fn check_repo_pins(root: &Path, factory_cfg: &FactoryConfig) -> Result<Vec<PinViolation>> {
     let mut violations = check_factory_cli_pins(factory_cfg);
     let dockerfile = root.join(".devcontainer/Dockerfile");
@@ -122,6 +164,21 @@ pub fn check_repo_pins(root: &Path, factory_cfg: &FactoryConfig) -> Result<Vec<P
             "plexus/package.json",
             &fs::read_to_string(plexus_pkg)?,
         )?);
+    }
+    let wf_dir = root.join(".github/workflows");
+    if wf_dir.is_dir() {
+        for entry in fs::read_dir(&wf_dir)? {
+            let entry = entry?;
+            let p = entry.path();
+            if matches!(p.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")) {
+                let label = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                violations.extend(check_actions_sha_pins(&label, &fs::read_to_string(&p)?));
+            }
+        }
     }
     Ok(violations)
 }

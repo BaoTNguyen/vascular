@@ -34,3 +34,4 @@ export * from "./ledger.ts";
 export * from "./planner.ts";
 export * from "./reviewer.ts";
 export * from "./manager.ts";
+export * from "./attack-suite.ts";

@@ -9,6 +9,7 @@ import {
 	buildReviewerPacket,
 	pickReviewerVendor,
 	runCrossFamilyReview,
+	selectSecurityReviewTargets,
 	type QualityDiffInput,
 } from "../src/reviewer.ts";
 
@@ -88,6 +89,19 @@ test("Stage 3.6 cross-family reviewer puts flagged complexity outliers first and
 		const events = await pulse.queryEventsByRun("run-rev-1");
 		assert.equal(events.length, 1);
 		assert.equal(events[0]?.kind, "review.verdict");
+
+		// Stage 4.6 security reviewer target filter prioritizes enforcement & workflow paths.
+		const secTargets = selectSecurityReviewTargets([
+			"README.md",
+			"crates/policy/src/lib.rs",
+			"crates/heartd/src/broker.rs",
+			".github/workflows/ci.yml",
+		]);
+		assert.deepEqual(secTargets, [
+			"crates/policy/src/lib.rs",
+			"crates/heartd/src/broker.rs",
+			".github/workflows/ci.yml",
+		]);
 	} finally {
 		await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
 		await pulse.close();

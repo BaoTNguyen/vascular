@@ -590,3 +590,51 @@ pub fn assert_hard_floor(profile: &SandboxProfile) -> Result<(), PolicyError> {
     }
     Ok(())
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_clamp_limits_always_within_hard_bounds() {
+        let req = LimitsSpec {
+            memory_mb: kani::any(),
+            cpus: kani::any(),
+            pids: kani::any(),
+            disk_mb: kani::any(),
+            nofile: kani::any(),
+            timeout_s: kani::any(),
+        };
+        let max = LimitsSpec {
+            memory_mb: kani::any(),
+            cpus: kani::any(),
+            pids: kani::any(),
+            disk_mb: kani::any(),
+            nofile: kani::any(),
+            timeout_s: kani::any(),
+        };
+        let clamped = clamp_limits(&req, &max);
+        assert!(clamped.memory_mb >= HARD_MIN_MEMORY_MB as i64);
+        assert!(clamped.memory_mb <= HARD_MAX_MEMORY_MB as i64);
+        assert!(clamped.cpus >= HARD_MIN_CPUS && clamped.cpus <= HARD_MAX_CPUS);
+        assert!(clamped.pids >= HARD_MIN_PIDS as i64 && clamped.pids <= HARD_MAX_PIDS as i64);
+        assert!(
+            clamped.disk_mb >= HARD_MIN_DISK_MB as i64
+                && clamped.disk_mb <= HARD_MAX_DISK_MB as i64
+        );
+        assert!(
+            clamped.timeout_s.get() >= HARD_MIN_TIMEOUT_S
+                && clamped.timeout_s.get() <= HARD_MAX_TIMEOUT_S
+        );
+    }
+
+    #[kani::proof]
+    fn prove_protected_paths_always_forbidden_writable() {
+        for ro in PROTECTED_READONLY_PATHS {
+            assert!(is_forbidden_writable_path(ro));
+        }
+        for prefix in FORBIDDEN_PATH_PREFIXES {
+            assert!(is_forbidden_writable_path(prefix));
+        }
+    }
+}

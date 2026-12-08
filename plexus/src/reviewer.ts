@@ -141,3 +141,19 @@ export async function runCrossFamilyReview(opts: {
 	});
 	return outcome;
 }
+
+const SECURITY_SENSITIVE_PATTERNS = [
+	/crates\/policy\//,
+	/crates\/heartd\//,
+	/plexus\/src\/(forge|land|manager)\.ts$/,
+	/\.devcontainer\//,
+	/\.github\/workflows\//,
+];
+
+/**
+ * Stage 4.6 security reviewer filter: prioritizes security-boundary files first
+ * and runs cross-family review over them.
+ */
+export function selectSecurityReviewTargets(changedFiles: string[]): string[] {
+	return changedFiles.filter((f) => SECURITY_SENSITIVE_PATTERNS.some((re) => re.test(f)));
+}

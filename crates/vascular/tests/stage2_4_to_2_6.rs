@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use tokio_postgres::NoTls;
 use vascular::cli::{RuntimeEnv, execute, parse_args};
 use vascular::pins::{
-    check_devcontainer_pins, check_factory_cli_pins, check_package_json_pins, check_repo_pins,
+    check_actions_sha_pins, check_devcontainer_pins, check_factory_cli_pins,
+    check_package_json_pins, check_repo_pins,
 };
 use vascular_config::load_factory_toml;
 use vascular_pulse::{PulseStore, SchemaName, SeatUsageRecord};
@@ -52,6 +53,18 @@ fn stage2_4_repo_pins_pass_and_unpinned_cli_fails() {
     )
     .unwrap();
     assert_eq!(bad_pkg.len(), 1);
+
+    // Stage 4.6: GitHub Actions SHA pin check rejects floating `@v4`, accepts full 40-hex SHA.
+    let bad_wf = check_actions_sha_pins(
+        ".github/workflows/ci.yml",
+        "steps:\n  - uses: actions/checkout@v4\n",
+    );
+    assert_eq!(bad_wf.len(), 1);
+    let ok_wf = check_actions_sha_pins(
+        ".github/workflows/ci.yml",
+        "steps:\n  - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4\n",
+    );
+    assert!(ok_wf.is_empty());
 }
 
 #[tokio::test]

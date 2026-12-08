@@ -140,3 +140,21 @@ export async function landBranch(
 		rmSync(scratch, { recursive: true, force: true });
 	}
 }
+
+/**
+ * Stage 4.6 autofix on `land()`:
+ * Attempts serial `landBranch`; if a rebase conflict occurs, invokes `autofix` to
+ * produce a resolved branch commit (retaining the `Vascular-Run` trailer) and retries once.
+ */
+export async function landWithAutofix(
+	pool: pg.Pool,
+	pulse: PulseClient,
+	req: LandRequest,
+	autofix: (conflictingFiles: string[]) => Promise<boolean>,
+): Promise<LandResult> {
+	const first = await landBranch(pool, pulse, req);
+	if (first.status !== "conflict") return first;
+	const fixed = await autofix(first.conflictingFiles);
+	if (!fixed) return first;
+	return landBranch(pool, pulse, req);
+}
