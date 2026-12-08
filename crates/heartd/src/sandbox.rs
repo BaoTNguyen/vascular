@@ -68,13 +68,14 @@ pub struct SandboxOutcome {
     pub artifact_hashes: Value,
 }
 
-struct SandboxNames {
+pub(crate) struct SandboxNames {
     container: String,
     prep: String,
     proxy: String,
     network: String,
     vol_work: String,
     vol_cfg: String,
+    vol_out: String,
     scratch: PathBuf,
 }
 
@@ -92,12 +93,17 @@ impl SandboxNames {
             network: format!("{tag}-net"),
             vol_work: format!("{tag}-work"),
             vol_cfg: format!("{tag}-cfg"),
+            vol_out: format!("{tag}-out"),
             scratch: scratch_root.join(run_id),
         }
     }
 }
 
-pub async fn prepare_isolated_clone(mirror: &Path, dest: &Path) -> Result<()> {
+pub async fn prepare_isolated_clone(
+    mirror: &Path,
+    dest: &Path,
+    base_commit: Option<&str>,
+) -> Result<()> {
     let run_git = |args: Vec<String>| async move {
         let out = Command::new("git").args(&args).output().await?;
         if !out.status.success() {
@@ -127,6 +133,24 @@ pub async fn prepare_isolated_clone(mirror: &Path, dest: &Path) -> Result<()> {
         "origin".into(),
     ])
     .await?;
+    if let Some(sha) = base_commit
+        && sha.len() == 40
+        && !sha.chars().all(|c| c == '0')
+    {
+        let _ = run_git(vec![
+            "-C".into(),
+            d.clone(),
+            "-c".into(),
+            "core.hooksPath=/dev/null".into(),
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "checkout".into(),
+            "--detach".into(),
+            "-q".into(),
+            sha.to_owned(),
+        ])
+        .await;
+    }
     run_git(vec![
         "-C".into(),
         d,
@@ -151,11 +175,9 @@ fn image_ref_for_docker(image: &str) -> String {
     image.to_owned()
 }
 
-pub fn build_phase2_run_args(
-    container_name: &str,
+pub(crate) fn build_phase2_run_args(
+    names: &SandboxNames,
     launch: &SandboxLaunch,
-    vol_work: &str,
-    vol_cfg: &str,
     network_name: Option<&str>,
     ro_overlays: &[(PathBuf, String)],
     container_cmd: &[String],
@@ -170,7 +192,7 @@ pub fn build_phase2_run_args(
         "run".into(),
         "-d".into(),
         "--name".into(),
-        container_name.into(),
+        names.container.clone(),
         "--init".into(),
         format!("--runtime={runtime}"),
         "--read-only".into(),
@@ -200,16 +222,13 @@ pub fn build_phase2_run_args(
             launch.manifest.idempotency_key.as_str()
         ),
         "-v".into(),
-        format!("{vol_work}:/work:rw"),
+        format!("{}:/work:rw", names.vol_work),
         "-v".into(),
-        format!("{vol_cfg}:/run/claude-config:rw"),
+        format!("{}:/run/claude-config:rw", names.vol_cfg),
         "-v".into(),
         format!("{}:/vascular/brief:ro", launch.brief_dir.display()),
-        "--tmpfs".into(),
-        format!(
-            "/vascular/out:rw,nosuid,nodev,size=32m,uid={},gid={}",
-            p.user.uid, p.user.gid
-        ),
+        "-v".into(),
+        format!("{}:/vascular/out:rw", names.vol_out),
     ];
 
     match network_name {
@@ -560,12 +579,51 @@ async fn stream_and_wait(
     }
 }
 
+async fn capture_post_run_artifacts(
+    docker: &DockerRunner,
+    pulse: &PulseStore,
+    prep_container: &str,
+    has_git: bool,
+    art_map: &mut Map<String, Value>,
+) {
+    if has_git
+        && let Ok(out) = docker
+            .command()
+            .args([
+                "exec",
+                prep_container,
+                "sh",
+                "-c",
+                "git -C /work -c core.hooksPath=/dev/null -c core.fsmonitor=false add -N . && git -C /work -c core.hooksPath=/dev/null diff HEAD",
+            ])
+            .output()
+            .await
+        && out.status.success()
+        && !out.stdout.is_empty()
+        && let Ok(stored) = pulse.put_artifact("text/x-diff", &out.stdout).await
+    {
+        art_map.insert("diff_patch".into(), Value::String(stored.hash));
+    }
+    if let Ok(out) = docker
+        .command()
+        .args(["exec", prep_container, "cat", "/out/report.md"])
+        .output()
+        .await
+        && out.status.success()
+        && !out.stdout.is_empty()
+        && let Ok(stored) = pulse.put_artifact("text/markdown", &out.stdout).await
+    {
+        art_map.insert("report_md".into(), Value::String(stored.hash));
+    }
+}
+
 async fn teardown_sandbox(docker: &DockerRunner, names: &SandboxNames) {
     docker.kill_and_remove(&names.prep).await;
     docker.kill_and_remove(&names.container).await;
     docker.kill_and_remove(&names.proxy).await;
     docker.remove_volume(&names.vol_work).await;
     docker.remove_volume(&names.vol_cfg).await;
+    docker.remove_volume(&names.vol_out).await;
     docker.remove_network(&names.network).await;
     let _ = fs::remove_dir_all(&names.scratch);
 }
@@ -619,9 +677,15 @@ pub async fn run_sandbox(
     let image = image_ref_for_docker(launch.profile.image.as_str());
 
     let result = async {
+        let has_git = launch.mirror_dir.is_some();
         let ro_overlays = match &launch.mirror_dir {
             Some(mirror) => {
-                prepare_isolated_clone(mirror, &clone_dir).await?;
+                prepare_isolated_clone(
+                    mirror,
+                    &clone_dir,
+                    Some(launch.manifest.base_commit.as_str()),
+                )
+                .await?;
                 prepare_ro_overlays(&clone_dir, &snap_dir)?
             }
             None => {
@@ -637,9 +701,13 @@ pub async fn run_sandbox(
             .create_tmpfs_volume(&names.vol_cfg, 32, uid, gid, Some("0700"))
             .await?;
         docker
+            .create_tmpfs_volume(&names.vol_out, 32, uid, gid, None)
+            .await?;
+        docker
             .run_checked(&[
                 "run",
                 "-d",
+                "--init",
                 "--name",
                 &names.prep,
                 "--network",
@@ -650,9 +718,11 @@ pub async fn run_sandbox(
                 &format!("{}:/work", names.vol_work),
                 "-v",
                 &format!("{}:/cfg", names.vol_cfg),
+                "-v",
+                &format!("{}:/out", names.vol_out),
                 &image,
                 "sleep",
-                "120",
+                "3600",
             ])
             .await?;
         tar_dir_into_container(docker, &clone_dir, &names.prep, "/work").await?;
@@ -667,17 +737,14 @@ pub async fn run_sandbox(
             launch.command.clone()
         };
         let args = build_phase2_run_args(
-            &names.container,
+            &names,
             &launch,
-            &names.vol_work,
-            &names.vol_cfg,
             active_net.as_deref(),
             &ro_overlays,
             &ctr_cmd,
         );
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let ctr_id = docker.run_checked(&arg_refs).await?;
-        docker.kill_and_remove(&names.prep).await;
 
         let manifest_val = serde_json::to_value(&launch.manifest)?;
         pulse
@@ -701,6 +768,9 @@ pub async fn run_sandbox(
                 .await
         {
             art_map.insert("transcript".into(), Value::String(stored.hash));
+        }
+        if status != "timeout" {
+            capture_post_run_artifacts(docker, pulse, &names.prep, has_git, &mut art_map).await;
         }
         let artifact_hashes = Value::Object(art_map);
         pulse

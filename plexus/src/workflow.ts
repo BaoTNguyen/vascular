@@ -1,0 +1,574 @@
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import pg from "pg";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { num, obj, str } from "@earendil-works/pi-schema";
+import {
+	createRegistry,
+	defineDoc,
+	defineExtension,
+	defineSignal,
+	defineTask,
+	Harness,
+	type TaskId,
+} from "@earendil-works/pi-durable";
+import { openNodePostgresStorage } from "@gscode1/pi-durable-postgres";
+import { equip, type EquipRunner } from "./capillaries.ts";
+import { HeartdClient } from "./heartd-client.ts";
+import { loadChecksFromMain, runLymphChecks, type LymphCheckResult } from "./lymph.ts";
+import { assertSchemaName, PulseClient } from "./pulse.ts";
+import { selectSeat } from "./seats.ts";
+
+const TERMINAL_RUN_STATES = new Set(["completed", "failed", "timeout", "killed", "crashed"]);
+
+const PROTECTED_READONLY_PATHS = [
+	"/work/.git/config",
+	"/work/.git/hooks",
+	"/work/.claude",
+	"/work/.mcp.json",
+	"/work/.vscode",
+	"/work/.devcontainer",
+	"/work/AGENTS.md",
+	"/work/CLAUDE.md",
+	"/work/.codex",
+	"/work/.agents",
+];
+
+export interface TracerWorkflowConfig {
+	workflowId: string;
+	project: string;
+	spec: string;
+	repoDir: string;
+	baseRef?: string;
+	pushRemote?: string;
+	image: string;
+	runner?: EquipRunner;
+	fallbackChain?: string[];
+	builderCommand?: [string, ...string[]];
+	networkMode?: "none" | "proxy";
+	pgConfig: pg.PoolConfig;
+	plexusSchema: string;
+	pulseSchema: string;
+	home: string;
+	heartdSocket: string;
+	vascularCommit?: string;
+	markerFile?: string;
+	checkTimeoutMs?: number;
+}
+
+export interface TracerWorkflowOutcome {
+	ok: boolean;
+	workflowId: string;
+	builderRunId: string;
+	seatId: string | null;
+	kitLock: string;
+	candidateCommit: string | null;
+	pushedBranch: string | null;
+	builderStatus: string;
+	verdicts: LymphCheckResult[];
+	reason?: string;
+}
+
+const HeartdDone = defineSignal({
+	name: "vascular.heartd_done",
+	version: 1,
+	schema: obj({
+		run_id: str(),
+		idempotency_key: str(),
+		status: str(),
+		exit_code: num(),
+		diff_patch_hash: str(),
+		report_md_hash: str(),
+	}),
+});
+
+type WorkflowState =
+	| { phase: "brief" }
+	| { phase: "equip"; briefDir: string; baseCommit: string }
+	| {
+			phase: "launch";
+			briefDir: string;
+			baseCommit: string;
+			seatId: string | null;
+			kitLock: string;
+			runner: EquipRunner;
+			networkAllow: { host: string; port: number }[];
+			secrets: string[];
+	  }
+	| {
+			phase: "verify_and_push";
+			briefDir: string;
+			baseCommit: string;
+			seatId: string | null;
+			kitLock: string;
+			builderRunId: string;
+			builderKey: string;
+	  };
+
+const WorkflowDoc = defineDoc<{ taskId: TaskId<TracerWorkflowOutcome> | null }>({
+	kind: "vascular.workflow_doc",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ taskId: null }),
+	checkpointWhen: () => false,
+});
+
+function sha256Prefixed(input: string | Buffer): string {
+	return `sha256:${createHash("sha256").update(input).digest("hex")}`;
+}
+
+function gitOut(repoDir: string, args: string[]): string {
+	return execFileSync("git", ["-C", repoDir, ...args], {
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	}).trim();
+}
+
+function applyPatchToBranch(opts: {
+	repoDir: string;
+	baseCommit: string;
+	branchName: string;
+	runId: string;
+	patchBytes: Buffer;
+}): string {
+	// Idempotent across crash/replay: if the branch already exists in repoDir, reuse it.
+	try {
+		const existing = gitOut(opts.repoDir, ["rev-parse", "--verify", `refs/heads/${opts.branchName}`]);
+		if (existing.length === 40) return existing;
+	} catch {
+		// Branch does not exist yet.
+	}
+
+	const scratch = mkdtempSync(join(tmpdir(), "plexus-apply-"));
+	try {
+		const cloneDir = join(scratch, "work");
+		execFileSync("git", ["clone", "--local", "-q", opts.repoDir, cloneDir], { stdio: "pipe" });
+		execFileSync("git", ["-C", cloneDir, "checkout", "-q", "-b", opts.branchName, opts.baseCommit], {
+			stdio: "pipe",
+		});
+		const patchPath = join(scratch, "builder.patch");
+		writeFileSync(patchPath, opts.patchBytes);
+		execFileSync("git", ["-C", cloneDir, "apply", "--index", patchPath], { stdio: "pipe" });
+		execFileSync("git", ["-C", cloneDir, "config", "user.name", "vascular-plexus"], { stdio: "pipe" });
+		execFileSync("git", ["-C", cloneDir, "config", "user.email", "plexus@vascular.invalid"], {
+			stdio: "pipe",
+		});
+		execFileSync(
+			"git",
+			[
+				"-C",
+				cloneDir,
+				"commit",
+				"-q",
+				"-m",
+				`vascular: ${opts.runId}\n\nVascular-Run: ${opts.runId}`,
+			],
+			{ stdio: "pipe" },
+		);
+		const commitSha = gitOut(cloneDir, ["rev-parse", "HEAD"]);
+		execFileSync(
+			"git",
+			["-C", cloneDir, "push", "-q", opts.repoDir, `HEAD:refs/heads/${opts.branchName}`],
+			{ stdio: "pipe" },
+		);
+		return commitSha;
+	} finally {
+		rmSync(scratch, { recursive: true, force: true });
+	}
+}
+
+function buildPoolConfig(base: pg.PoolConfig, searchPath?: string): pg.PoolConfig {
+	return {
+		...base,
+		max: base.max ?? 4,
+		keepAlive: true,
+		keepAliveInitialDelayMillis: 5_000,
+		connectionTimeoutMillis: 5_000,
+		...(searchPath ? { options: `-c search_path=${searchPath}` } : {}),
+	};
+}
+
+function makeTracerTask(
+	cfg: TracerWorkflowConfig,
+	pulse: PulseClient,
+	heartd: HeartdClient,
+) {
+	const vascularCommit = cfg.vascularCommit ?? "0000000000000000000000000000000000000000";
+	const baseRef = cfg.baseRef ?? "main";
+	const runner: EquipRunner = cfg.runner ?? "command";
+
+	return defineTask<{ workflowId: string }, WorkflowState, TracerWorkflowOutcome>({
+		name: "vascular.tracer",
+		version: 1,
+		initial: () => ({ phase: "brief" }),
+		phases: {
+			brief: async (task, runtime, ctx) => {
+				const briefDir = join(cfg.home, "briefs", task.input.workflowId);
+				let memo = await runtime.memo<{ briefDir: string; baseCommit: string }>("brief", ctx);
+				if (memo === undefined) {
+					mkdirSync(briefDir, { recursive: true });
+					const baseCommit = gitOut(cfg.repoDir, ["rev-parse", baseRef]);
+					writeFileSync(join(briefDir, "task.md"), `# Task ${task.input.workflowId}\n\n${cfg.spec}\n`);
+					writeFileSync(
+						join(briefDir, "spec.json"),
+						`${JSON.stringify({ workflow_id: task.input.workflowId, project: cfg.project, base_commit: baseCommit, spec: cfg.spec }, null, 2)}\n`,
+					);
+					await pulse.emit({
+						ts: new Date().toISOString(),
+						source: "plexus",
+						kind: "workflow.started",
+						project: cfg.project,
+						run_id: task.input.workflowId,
+						vascular_commit: vascularCommit,
+						payload: { base_commit: baseCommit, spec: cfg.spec },
+					});
+					memo = await runtime.memo("brief", { briefDir, baseCommit }, ctx);
+				}
+				await runtime.commit(
+					() => ({ status: "running", checkpoint: { phase: "equip", ...memo } }),
+					ctx,
+				);
+			},
+			equip: async (task, runtime, ctx) => {
+				const cp = task.state.checkpoint as Extract<WorkflowState, { phase: "equip" }>;
+				let memo = await runtime.memo<{
+					seatId: string | null;
+					kitLock: string;
+					networkAllow: { host: string; port: number }[];
+					secrets: string[];
+				}>("equip", ctx);
+				if (memo === undefined) {
+					const kit = equip({ project: cfg.project, role: "builder", runner });
+					let seatId: string | null = null;
+					if (cfg.fallbackChain && cfg.fallbackChain.length > 0) {
+						const sel = await selectSeat(pulse, cfg.fallbackChain);
+						if (!sel.ok) {
+							throw new Error(`seat selection failed: ${sel.reason}`);
+						}
+						seatId = sel.seat.seat_id;
+					}
+					await pulse.emit({
+						ts: new Date().toISOString(),
+						source: "plexus",
+						kind: "workflow.equipped",
+						project: cfg.project,
+						run_id: task.input.workflowId,
+						vascular_commit: vascularCommit,
+						payload: { seat_id: seatId, kit_lock: kit.lock_hash, runner },
+					});
+					memo = await runtime.memo(
+						"equip",
+						{
+							seatId,
+							kitLock: kit.lock_hash,
+							networkAllow: kit.requested_grants.network_allow,
+							secrets: kit.requested_grants.secrets,
+						},
+						ctx,
+					);
+				}
+				await runtime.commit(
+					() => ({
+						status: "running",
+						checkpoint: {
+							phase: "launch",
+							briefDir: cp.briefDir,
+							baseCommit: cp.baseCommit,
+							seatId: memo.seatId,
+							kitLock: memo.kitLock,
+							runner,
+							networkAllow: memo.networkAllow,
+							secrets: memo.secrets,
+						},
+					}),
+					ctx,
+				);
+			},
+			launch: async (task, runtime, ctx) => {
+				const cp = task.state.checkpoint as Extract<WorkflowState, { phase: "launch" }>;
+				const builderRunId = `bld-${task.input.workflowId}`.replace(/[^a-z0-9_-]/g, "-").slice(0, 64);
+				const builderKey = `builder/${task.input.workflowId}/1`;
+				const netMode = cfg.networkMode ?? (cp.runner === "command" ? "none" : "proxy");
+				const profile = {
+					profile_version: 1,
+					runtime: "runc",
+					image: cfg.image,
+					user: { uid: 1000, gid: 1000 },
+					mounts: [
+						{ source: "worktree", target: "/work", mode: "rw" },
+						{ source: "brief", target: "/vascular/brief", mode: "ro" },
+						{ source: "out", target: "/vascular/out", mode: "rw" },
+					],
+					network: {
+						mode: netMode,
+						allow: netMode === "proxy" ? cp.networkAllow : [],
+					},
+					secrets: cp.runner === "command" ? [] : cp.secrets,
+					env: {},
+					limits: { memory_mb: 1024, cpus: 1.0, pids: 256, disk_mb: 128, nofile: 1024, timeout_s: 120 },
+					readonly_paths: PROTECTED_READONLY_PATHS,
+				};
+				const manifest = {
+					manifest_version: 1,
+					run_id: builderRunId,
+					idempotency_key: builderKey,
+					project: cfg.project,
+					role: "builder",
+					...(cp.seatId ? { seat_id: cp.seatId } : {}),
+					attempt: 1,
+					labels: { workflow_id: task.input.workflowId, stage: "builder" },
+					runner: { vendor: cp.runner, cli_version: cp.runner === "command" ? "builtin" : "2.1.339" },
+					base_commit: cp.baseCommit,
+					vascular_commit: vascularCommit,
+					definition_hash: sha256Prefixed("vascular.tracer.v1"),
+					profile_hash: sha256Prefixed(JSON.stringify(profile)),
+					kit_lock: cp.kitLock,
+					brief_hash: sha256Prefixed(cfg.spec),
+					traceparent: "00-55555555555555555555555555555555-8888888888888888-01",
+					created_at: new Date().toISOString(),
+				};
+				const command: [string, ...string[]] = cfg.builderCommand ?? [
+					"claude",
+					"-p",
+					"--output-format",
+					"stream-json",
+					"--verbose",
+					cfg.spec,
+				];
+				const reply = await heartd.call({
+					v: 1,
+					op: "start_run",
+					idempotency_key: builderKey,
+					manifest,
+					profile,
+					brief_dir: cp.briefDir,
+					...(cp.seatId ? { seat_id: cp.seatId } : {}),
+					command,
+				});
+				if (reply.op !== "ok") {
+					throw new Error(`heartd start_run failed: ${JSON.stringify(reply)}`);
+				}
+				await runtime.commit(
+					() => ({
+						status: "sleeping",
+						signals: [HeartdDone.key(builderKey)],
+						checkpoint: {
+							phase: "verify_and_push",
+							briefDir: cp.briefDir,
+							baseCommit: cp.baseCommit,
+							seatId: cp.seatId,
+							kitLock: cp.kitLock,
+							builderRunId,
+							builderKey,
+						},
+					}),
+					ctx,
+				);
+				if (cfg.markerFile) {
+					writeFileSync(cfg.markerFile, JSON.stringify({ phase: "parked", builderRunId, builderKey }) + "\n");
+				}
+			},
+			verify_and_push: async (task, runtime, ctx) => {
+				const cp = task.state.checkpoint as Extract<WorkflowState, { phase: "verify_and_push" }>;
+				const sig = await runtime.readSignal(HeartdDone, cp.builderKey, ctx);
+				if (!sig || !("value" in sig)) {
+					throw new Error(`missing HeartdDone signal for ${cp.builderKey}`);
+				}
+				const done = sig.value;
+				if (done.status !== "completed" || done.exit_code !== 0 || !done.diff_patch_hash) {
+					const outcome: TracerWorkflowOutcome = {
+						ok: false,
+						workflowId: task.input.workflowId,
+						builderRunId: cp.builderRunId,
+						seatId: cp.seatId,
+						kitLock: cp.kitLock,
+						candidateCommit: null,
+						pushedBranch: null,
+						builderStatus: done.status,
+						verdicts: [],
+						reason: !done.diff_patch_hash ? "builder produced empty diff" : `builder status=${done.status}`,
+					};
+					await pulse.emit({
+						ts: new Date().toISOString(),
+						source: "plexus",
+						kind: "workflow.failed",
+						project: cfg.project,
+						run_id: task.input.workflowId,
+						vascular_commit: vascularCommit,
+						payload: outcome as unknown as Record<string, unknown>,
+					});
+					await runtime.commit(
+						() => ({ status: "terminal", outcome: { status: "completed", result: outcome } }),
+						ctx,
+					);
+					return;
+				}
+
+				const branchName = `vascular/${task.input.workflowId}`;
+				const patchBytes = pulse.readArtifactBytes(done.diff_patch_hash);
+				const candidateCommit = applyPatchToBranch({
+					repoDir: cfg.repoDir,
+					baseCommit: cp.baseCommit,
+					branchName,
+					runId: task.input.workflowId,
+					patchBytes,
+				});
+
+				// Rules ALWAYS come from trusted baseRef (`main`), never the candidate branch.
+				const checks = loadChecksFromMain(cfg.repoDir, baseRef);
+				const lymph = await runLymphChecks({
+					project: cfg.project,
+					parentRunId: task.input.workflowId,
+					baseCommit: candidateCommit,
+					vascularCommit,
+					briefDir: cp.briefDir,
+					image: cfg.image,
+					checks,
+					heartd,
+					pulse,
+					timeoutMs: cfg.checkTimeoutMs ?? 60_000,
+				});
+
+				let pushedBranch: string | null = null;
+				if (lymph.passed && cfg.pushRemote) {
+					execFileSync(
+						"git",
+						["-C", cfg.repoDir, "push", "-q", cfg.pushRemote, `${branchName}:refs/heads/${branchName}`],
+						{ stdio: "pipe" },
+					);
+					pushedBranch = branchName;
+				}
+
+				const outcome: TracerWorkflowOutcome = {
+					ok: lymph.passed,
+					workflowId: task.input.workflowId,
+					builderRunId: cp.builderRunId,
+					seatId: cp.seatId,
+					kitLock: cp.kitLock,
+					candidateCommit,
+					pushedBranch,
+					builderStatus: done.status,
+					verdicts: lymph.verdicts,
+					...(lymph.passed ? {} : { reason: "lymph blocking check failed" }),
+				};
+				await pulse.emit({
+					ts: new Date().toISOString(),
+					source: "plexus",
+					kind: lymph.passed ? "workflow.completed" : "workflow.rejected",
+					project: cfg.project,
+					run_id: task.input.workflowId,
+					vascular_commit: vascularCommit,
+					payload: {
+						...outcome,
+						diff_patch_hash: done.diff_patch_hash,
+						report_md_hash: done.report_md_hash || null,
+					},
+				});
+				await runtime.commit(
+					() => ({ status: "terminal", outcome: { status: "completed", result: outcome } }),
+					ctx,
+				);
+			},
+		},
+		abort: (_task, runtime, ctx) =>
+			runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx),
+	});
+}
+
+export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<TracerWorkflowOutcome> {
+	const plexusSchema = assertSchemaName(cfg.plexusSchema);
+	const pulseSchema = assertSchemaName(cfg.pulseSchema);
+
+	const pool = new pg.Pool(buildPoolConfig(cfg.pgConfig));
+	const pulse = new PulseClient({ pool, schema: pulseSchema, home: cfg.home });
+	await pool.query(`CREATE SCHEMA IF NOT EXISTS "${plexusSchema}"`);
+	await pulse.ensureSchema();
+
+	const heartd = new HeartdClient(cfg.heartdSocket);
+	const taskDef = makeTracerTask(cfg, pulse, heartd);
+
+	const storage = await openNodePostgresStorage({
+		config: buildPoolConfig(cfg.pgConfig, plexusSchema),
+	});
+	const registry = createRegistry();
+	registry.install(defineExtension({ name: "vascular", tasks: [taskDef] }));
+	const harness = await Harness.open(storage, { models: createModels(), registry }, BACKGROUND_CONTEXT);
+	const root = await harness.root(BACKGROUND_CONTEXT);
+
+	const taskId = await root.commit(async (tx) => {
+		const doc = await tx.doc(WorkflowDoc, root.id);
+		if (doc.taskId === null) {
+			doc.taskId = await tx.createTask(
+				taskDef,
+				{ workflowId: cfg.workflowId },
+				{ ownership: { kind: "conversation" } },
+			);
+		}
+		return doc.taskId;
+	}, BACKGROUND_CONTEXT);
+
+	const builderKey = `builder/${cfg.workflowId}/1`;
+	const listener = new pg.Client(buildPoolConfig(cfg.pgConfig));
+	await listener.connect();
+
+	let delivered = false;
+	let reconciling = false;
+	async function reconcileBuilderDone() {
+		if (delivered || reconciling) return;
+		reconciling = true;
+		try {
+			const row = await pulse.getRunByKey(builderKey);
+			if (!row || !TERMINAL_RUN_STATES.has(row.status)) return;
+			const arts = row.artifact_hashes ?? {};
+			const res = await harness.signal(
+				taskId,
+				HeartdDone,
+				builderKey,
+				{
+					run_id: row.run_id,
+					idempotency_key: row.idempotency_key,
+					status: row.status,
+					exit_code: row.exit_code ?? -1,
+					diff_patch_hash: typeof arts.diff_patch === "string" ? arts.diff_patch : "",
+					report_md_hash: typeof arts.report_md === "string" ? arts.report_md : "",
+				},
+				BACKGROUND_CONTEXT,
+			);
+			const state = String(res);
+			if (state === "delivered" || state === "duplicate" || state === "closed") {
+				delivered = true;
+			}
+		} finally {
+			reconciling = false;
+		}
+	}
+
+	listener.on("notification", () => {
+		void reconcileBuilderDone();
+	});
+	await listener.query(`LISTEN heartd_run_done`);
+	await reconcileBuilderDone();
+	const timer = setInterval(() => {
+		void reconcileBuilderDone();
+	}, 200);
+
+	try {
+		const done = await harness.waitForTask(taskId, BACKGROUND_CONTEXT);
+		if (done.state.outcome?.status === "completed") {
+			return done.state.outcome.result;
+		}
+		throw new Error(`workflow did not complete cleanly: ${JSON.stringify(done.state.outcome)}`);
+	} finally {
+		clearInterval(timer);
+		await listener.end().catch(() => {});
+		await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+		await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+		await pulse.close().catch(() => {});
+	}
+}

@@ -122,12 +122,22 @@ function eventKeyFor(env: Envelope, compact: string): string {
 export class PulseClient {
 	readonly #pool: pg.Pool | null;
 	readonly #schema: string;
+	readonly #home: string;
 	readonly #spoolDir: string;
 
 	constructor(options: { pool?: pg.Pool | null; schema?: string; home: string }) {
 		this.#pool = options.pool ?? null;
 		this.#schema = assertSchemaName(options.schema ?? "pulse");
+		this.#home = options.home;
 		this.#spoolDir = join(options.home, "spool");
+	}
+
+	get schema(): string {
+		return this.#schema;
+	}
+
+	get home(): string {
+		return this.#home;
 	}
 
 	get activeSpoolPath(): string {
@@ -270,6 +280,51 @@ export class PulseClient {
 			 VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
 			[v.run_id, v.project, v.check_name, v.status, v.blocking, JSON.stringify(v.summary)],
 		);
+	}
+
+	async getRunByKey(idempotencyKey: string): Promise<PulseRunRow | null> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<PulseRunRow>(
+			`SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
+			        manifest_hash, manifest, exit_code, artifact_hashes
+			 FROM "${this.#schema}".runs WHERE idempotency_key = $1`,
+			[idempotencyKey],
+		);
+		return res.rows[0] ?? null;
+	}
+
+	async listRuns(limit = 50): Promise<PulseRunRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<PulseRunRow>(
+			`SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
+			        manifest_hash, manifest, exit_code, artifact_hashes
+			 FROM "${this.#schema}".runs ORDER BY started_at DESC LIMIT $1`,
+			[limit],
+		);
+		return res.rows;
+	}
+
+	async listVerdicts(runId: string): Promise<PulseVerdictRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<PulseVerdictRow>(
+			`SELECT run_id, project, check_name, status, blocking, summary
+			 FROM "${this.#schema}".verdicts WHERE run_id = $1 ORDER BY id ASC`,
+			[runId],
+		);
+		return res.rows;
+	}
+
+	readArtifactBytes(hash: string): Buffer {
+		const m = /^sha256:([0-9a-f]{64})$/.exec(hash);
+		if (!m) throw new Error(`invalid artifact hash: ${hash}`);
+		const hex = m[1]!;
+		const p = join(this.#home, "artifacts", "sha256", hex.slice(0, 2), hex);
+		const bytes = readFileSync(p);
+		const actual = createHash("sha256").update(bytes).digest("hex");
+		if (actual !== hex) {
+			throw new Error(`artifact integrity mismatch for ${hash}`);
+		}
+		return bytes;
 	}
 
 	async close(): Promise<void> {
