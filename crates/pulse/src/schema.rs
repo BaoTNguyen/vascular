@@ -113,6 +113,19 @@ CREATE TABLE IF NOT EXISTS "{s}".verdicts (
 );
 
 CREATE INDEX IF NOT EXISTS verdicts_run_id_idx ON "{s}".verdicts (run_id, id);
+
+CREATE TABLE IF NOT EXISTS "{s}".seat_usage (
+    id BIGSERIAL PRIMARY KEY,
+    seat_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    tokens_in BIGINT NOT NULL DEFAULT 0,
+    tokens_out BIGINT NOT NULL DEFAULT 0,
+    cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS seat_usage_seat_ts_idx ON "{s}".seat_usage (seat_id, recorded_at DESC);
 "#
     )
 }

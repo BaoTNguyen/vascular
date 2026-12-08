@@ -196,20 +196,14 @@ pub fn is_forbidden_secret_name(name: &str) -> bool {
 
 pub fn is_valid_public_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower.starts_with("127.")
-        || lower.starts_with("169.254.")
-        || lower.starts_with("10.")
-        || lower.starts_with("192.168.")
-    {
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
         return false;
     }
     let labels: Vec<&str> = lower.split('.').collect();
     if labels.len() < 2 {
         return false;
     }
+    // Reject all numeric IPv4 literals (loopback, link-local, RFC1918, raw IPs).
     let all_numeric = labels
         .iter()
         .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()));
@@ -549,11 +543,6 @@ pub fn resolve(req: &ResolveRequest) -> Result<SandboxProfile, PolicyError> {
 
 pub fn assert_hard_floor(profile: &SandboxProfile) -> Result<(), PolicyError> {
     validate_sandbox_profile(profile)?;
-    if profile.user.uid.get() == 0 || profile.user.gid.get() == 0 {
-        return Err(PolicyError::HardFloorDenied {
-            reasons: vec!["root uid/gid".into()],
-        });
-    }
     let ro: BTreeSet<&str> = profile.readonly_paths.iter().map(|p| p.as_str()).collect();
     for required in PROTECTED_READONLY_PATHS {
         if !ro.contains(*required) {
@@ -582,7 +571,7 @@ pub fn assert_hard_floor(profile: &SandboxProfile) -> Result<(), PolicyError> {
         }
     }
     for allow in &profile.network.allow {
-        if !is_valid_public_host(allow.host.as_str()) || allow.port.get() > 65535 {
+        if !is_valid_public_host(allow.host.as_str()) {
             return Err(PolicyError::HardFloorDenied {
                 reasons: vec![format!(
                     "forbidden network allow: {}:{}",

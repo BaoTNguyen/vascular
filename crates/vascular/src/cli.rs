@@ -11,6 +11,8 @@ use vascular_quality::{analyze_diff, analyze_paths, format_text_report};
 
 use crate::error::{CliError, Result};
 use crate::lints::check_project_lints;
+use crate::pins::check_repo_pins;
+use crate::scanner::{Advisory, scan_repo_read_only};
 use crate::structure::{check_plexus_module_dag, check_workspace_dag, load_workspace_crate_deps};
 
 #[derive(Clone, Debug)]
@@ -70,6 +72,10 @@ pub enum Cmd {
     SeatStatus {
         json_out: bool,
     },
+    SeatUsage {
+        seat_id: Option<String>,
+        json_out: bool,
+    },
     SeatLogin {
         seat_id: String,
         vendor: String,
@@ -101,6 +107,16 @@ pub enum Cmd {
         emit_pulse: bool,
         project: String,
     },
+    PinsCheck {
+        root: PathBuf,
+        factory: PathBuf,
+    },
+    Scan {
+        root: PathBuf,
+        advisories: Option<PathBuf>,
+        emit_pulse: bool,
+        project: String,
+    },
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
@@ -125,6 +141,8 @@ pub fn parse_args(args: &[String]) -> Result<Cmd> {
         "structure" => parse_structure(&args[1..]),
         "lint" => parse_lint(&args[1..]),
         "quality" => parse_quality(&args[1..]),
+        "pins" => parse_pins(&args[1..]),
+        "scan" => parse_scan(&args[1..]),
         other => Err(CliError::Usage(format!("unknown subcommand: {other}"))),
     }
 }
@@ -153,6 +171,24 @@ fn parse_seat(args: &[String]) -> Result<Cmd> {
         "status" => Ok(Cmd::SeatStatus {
             json_out: args[1..].iter().any(|a| a == "--json"),
         }),
+        "usage" => {
+            let mut seat_id = None;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seat" => seat_id = Some(next_arg(args, &mut i, "--seat")?),
+                    "--json" => json_out = true,
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "unexpected seat usage arg: {other}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            Ok(Cmd::SeatUsage { seat_id, json_out })
+        }
         "login" => {
             let seat_id = args
                 .get(1)
@@ -341,6 +377,52 @@ fn parse_quality(args: &[String]) -> Result<Cmd> {
     })
 }
 
+fn parse_pins(args: &[String]) -> Result<Cmd> {
+    if args.first().map(String::as_str) != Some("check") {
+        return Err(CliError::Usage(
+            "vascular pins check [--root <dir>] [--factory <path>]".into(),
+        ));
+    }
+    let mut root = PathBuf::from(".");
+    let mut factory = PathBuf::from("factory.toml");
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => root = PathBuf::from(next_arg(args, &mut i, "--root")?),
+            "--factory" => factory = PathBuf::from(next_arg(args, &mut i, "--factory")?),
+            other => return Err(CliError::Usage(format!("unexpected pins arg: {other}"))),
+        }
+        i += 1;
+    }
+    Ok(Cmd::PinsCheck { root, factory })
+}
+
+fn parse_scan(args: &[String]) -> Result<Cmd> {
+    let mut root = PathBuf::from(".");
+    let mut advisories = None;
+    let mut emit_pulse = false;
+    let mut project = String::from("vascular");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => root = PathBuf::from(next_arg(args, &mut i, "--root")?),
+            "--advisories" => {
+                advisories = Some(PathBuf::from(next_arg(args, &mut i, "--advisories")?))
+            }
+            "--emit-pulse" => emit_pulse = true,
+            "--project" => project = next_arg(args, &mut i, "--project")?,
+            other => return Err(CliError::Usage(format!("unexpected scan arg: {other}"))),
+        }
+        i += 1;
+    }
+    Ok(Cmd::Scan {
+        root,
+        advisories,
+        emit_pulse,
+        project,
+    })
+}
+
 async fn connect_pulse(env: &RuntimeEnv) -> Result<PulseStore> {
     let schema = SchemaName::parse(&env.pulse_schema)?;
     Ok(PulseStore::connect(&env.pg_dsn, schema, &env.home).await?)
@@ -380,6 +462,9 @@ pub async fn execute(cmd: Cmd, env: &RuntimeEnv) -> Result<String> {
     match cmd {
         Cmd::Status { run_id, json_out } => exec_status(env, run_id.as_deref(), json_out).await,
         Cmd::SeatStatus { json_out } => exec_seat_status(env, json_out).await,
+        Cmd::SeatUsage { seat_id, json_out } => {
+            exec_seat_usage(env, seat_id.as_deref(), json_out).await
+        }
         Cmd::SeatLogin {
             seat_id,
             vendor,
@@ -454,6 +539,25 @@ pub async fn execute(cmd: Cmd, env: &RuntimeEnv) -> Result<String> {
             )
             .await
         }
+        Cmd::PinsCheck { root, factory } => {
+            let f = load_factory_toml(&factory)?;
+            let violations = check_repo_pins(&root, &f)?;
+            if !violations.is_empty() {
+                return Err(CliError::CheckFailed(serde_json::to_string_pretty(
+                    &violations,
+                )?));
+            }
+            Ok(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "seats_checked": f.seats.len(),
+            }))?)
+        }
+        Cmd::Scan {
+            root,
+            advisories,
+            emit_pulse,
+            project,
+        } => exec_scan(env, &root, advisories.as_deref(), emit_pulse, &project).await,
     }
 }
 
@@ -524,6 +628,67 @@ async fn exec_seat_status(env: &RuntimeEnv, json_out: bool) -> Result<String> {
         })
         .collect();
     Ok(lines.join("\n"))
+}
+
+async fn exec_seat_usage(
+    env: &RuntimeEnv,
+    seat_id: Option<&str>,
+    json_out: bool,
+) -> Result<String> {
+    let pulse = connect_pulse(env).await?;
+    let usage = pulse.seat_usage_today(seat_id).await?;
+    if json_out {
+        return Ok(serde_json::to_string_pretty(&usage)?);
+    }
+    if usage.is_empty() {
+        return Ok("no seat usage recorded today".into());
+    }
+    let lines: Vec<String> = usage
+        .iter()
+        .map(|u| {
+            format!(
+                "{} runs_today={} tokens_in={} tokens_out={} cost_usd={:.4}",
+                u.seat_id, u.runs_today, u.tokens_in_today, u.tokens_out_today, u.cost_usd_today
+            )
+        })
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+async fn exec_scan(
+    env: &RuntimeEnv,
+    root: &Path,
+    advisories_path: Option<&Path>,
+    emit_pulse: bool,
+    project: &str,
+) -> Result<String> {
+    let advisories: Vec<Advisory> = match advisories_path {
+        Some(p) => serde_json::from_str(&fs::read_to_string(p)?)?,
+        None => Vec::new(),
+    };
+    let proposals = scan_repo_read_only(root, &advisories)?;
+    if emit_pulse && !proposals.is_empty() {
+        let schema = SchemaName::parse(&env.pulse_schema)?;
+        let store = match PulseStore::connect(&env.pg_dsn, schema.clone(), &env.home).await {
+            Ok(s) => s,
+            Err(_) => PulseStore::spool_only(schema, &env.home),
+        };
+        for prop in &proposals {
+            let ev = json!({
+                "ts": chrono::Utc::now().to_rfc3339(),
+                "source": "security-scanner",
+                "kind": "surveillance.proposal",
+                "project": project,
+                "payload": prop,
+            });
+            let _ = store.emit_json(&ev.to_string()).await?;
+        }
+    }
+    Ok(serde_json::to_string_pretty(&json!({
+        "ok": true,
+        "mutated_files": 0,
+        "proposals": proposals,
+    }))?)
 }
 
 async fn exec_seat_login(

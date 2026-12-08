@@ -30,6 +30,7 @@ if [ "$FAST" = "0" ]; then
 fi
 step "rust: test";      cargo test --workspace "${CARGO_FLAGS[@]}"
 step "structure: crate & module DAG"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- structure check
+step "pins: CLI & toolchain pins"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- pins check
 step "lint: custom project AST rules"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- lint
 step "quality: deterministic snapshot (advisory)"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- quality --json > /dev/null
 

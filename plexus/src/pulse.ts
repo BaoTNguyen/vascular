@@ -111,6 +111,17 @@ CREATE TABLE IF NOT EXISTS "${s}".verdicts (
 	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS verdicts_run_id_idx ON "${s}".verdicts (run_id, id);
+CREATE TABLE IF NOT EXISTS "${s}".seat_usage (
+	id BIGSERIAL PRIMARY KEY,
+	seat_id TEXT NOT NULL,
+	run_id TEXT NOT NULL,
+	project TEXT NOT NULL,
+	tokens_in BIGINT NOT NULL DEFAULT 0,
+	tokens_out BIGINT NOT NULL DEFAULT 0,
+	cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+	recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS seat_usage_seat_ts_idx ON "${s}".seat_usage (seat_id, recorded_at DESC);
 `;
 }
 
@@ -312,6 +323,78 @@ export class PulseClient {
 			[runId],
 		);
 		return res.rows;
+	}
+
+	async acquireSeatSlot(seatId: string, maxConcurrency: number, utilizationCeiling = 0.9): Promise<boolean> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query(
+			`UPDATE "${this.#schema}".seats
+			 SET active_runs = active_runs + 1, updated_at = NOW()
+			 WHERE seat_id = $1
+			   AND status = 'ready'
+			   AND COALESCE(utilization, 0) < $2
+			   AND active_runs < $3
+			 RETURNING seat_id`,
+			[seatId, utilizationCeiling, maxConcurrency],
+		);
+		return (res.rowCount ?? 0) === 1;
+	}
+
+	async releaseSeatSlot(seatId: string): Promise<void> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		await this.#pool.query(
+			`UPDATE "${this.#schema}".seats
+			 SET active_runs = GREATEST(0, active_runs - 1), updated_at = NOW()
+			 WHERE seat_id = $1`,
+			[seatId],
+		);
+	}
+
+	async recordSeatUsage(usage: {
+		seat_id: string;
+		run_id: string;
+		project: string;
+		tokens_in: number;
+		tokens_out: number;
+		cost_usd: number;
+	}): Promise<void> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		await this.#pool.query(
+			`INSERT INTO "${this.#schema}".seat_usage (seat_id, run_id, project, tokens_in, tokens_out, cost_usd)
+			 VALUES ($1, $2, $3, $4, $5, $6)`,
+			[usage.seat_id, usage.run_id, usage.project, usage.tokens_in, usage.tokens_out, usage.cost_usd],
+		);
+	}
+
+	async seatUsageToday(seatId?: string): Promise<
+		{ seat_id: string; runs_today: number; tokens_in_today: number; tokens_out_today: number; cost_usd_today: number }[]
+	> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const where = seatId ? `seat_id = $1 AND ` : "";
+		const params = seatId ? [seatId] : [];
+		const res = await this.#pool.query<{
+			seat_id: string;
+			runs_today: string;
+			tokens_in_today: string;
+			tokens_out_today: string;
+			cost_usd_today: number;
+		}>(
+			`SELECT seat_id, COUNT(*)::text AS runs_today,
+			        COALESCE(SUM(tokens_in), 0)::text AS tokens_in_today,
+			        COALESCE(SUM(tokens_out), 0)::text AS tokens_out_today,
+			        COALESCE(SUM(cost_usd), 0)::double precision AS cost_usd_today
+			 FROM "${this.#schema}".seat_usage
+			 WHERE ${where}recorded_at >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+			 GROUP BY seat_id ORDER BY seat_id ASC`,
+			params,
+		);
+		return res.rows.map((r) => ({
+			seat_id: r.seat_id,
+			runs_today: Number(r.runs_today),
+			tokens_in_today: Number(r.tokens_in_today),
+			tokens_out_today: Number(r.tokens_out_today),
+			cost_usd_today: Number(r.cost_usd_today),
+		}));
 	}
 
 	readArtifactBytes(hash: string): Buffer {

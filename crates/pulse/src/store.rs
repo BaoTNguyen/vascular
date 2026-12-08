@@ -54,6 +54,25 @@ pub struct VerdictRecord {
     pub summary: Value,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SeatUsageRecord {
+    pub seat_id: String,
+    pub run_id: String,
+    pub project: String,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub cost_usd: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SeatUsageSummary {
+    pub seat_id: String,
+    pub runs_today: i64,
+    pub tokens_in_today: i64,
+    pub tokens_out_today: i64,
+    pub cost_usd_today: f64,
+}
+
 pub struct PulseStore {
     client: Option<Client>,
     schema: SchemaName,
@@ -420,6 +439,69 @@ impl PulseStore {
                 status: row.get(3),
                 blocking: row.get(4),
                 summary: row.get(5),
+            })
+            .collect())
+    }
+
+    pub async fn record_seat_usage(&self, usage: &SeatUsageRecord) -> Result<()> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"
+            INSERT INTO "{s}".seat_usage (seat_id, run_id, project, tokens_in, tokens_out, cost_usd)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            "#
+        );
+        client
+            .execute(
+                &sql,
+                &[
+                    &usage.seat_id,
+                    &usage.run_id,
+                    &usage.project,
+                    &usage.tokens_in,
+                    &usage.tokens_out,
+                    &usage.cost_usd,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn seat_usage_today(&self, seat_id: Option<&str>) -> Result<Vec<SeatUsageSummary>> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let rows = if let Some(sid) = seat_id {
+            let sql = format!(
+                r#"
+                SELECT seat_id, COUNT(*)::bigint, COALESCE(SUM(tokens_in), 0)::bigint,
+                       COALESCE(SUM(tokens_out), 0)::bigint, COALESCE(SUM(cost_usd), 0)::double precision
+                FROM "{s}".seat_usage
+                WHERE seat_id = $1 AND recorded_at >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                GROUP BY seat_id ORDER BY seat_id ASC
+                "#
+            );
+            client.query(&sql, &[&sid]).await?
+        } else {
+            let sql = format!(
+                r#"
+                SELECT seat_id, COUNT(*)::bigint, COALESCE(SUM(tokens_in), 0)::bigint,
+                       COALESCE(SUM(tokens_out), 0)::bigint, COALESCE(SUM(cost_usd), 0)::double precision
+                FROM "{s}".seat_usage
+                WHERE recorded_at >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                GROUP BY seat_id ORDER BY seat_id ASC
+                "#
+            );
+            client.query(&sql, &[]).await?
+        };
+        Ok(rows
+            .into_iter()
+            .map(|row| SeatUsageSummary {
+                seat_id: row.get(0),
+                runs_today: row.get(1),
+                tokens_in_today: row.get(2),
+                tokens_out_today: row.get(3),
+                cost_usd_today: row.get(4),
             })
             .collect())
     }

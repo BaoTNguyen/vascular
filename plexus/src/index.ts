@@ -27,3 +27,4 @@ export * from "./heartd-client.ts";
 export * from "./lymph.ts";
 export * from "./seats.ts";
 export * from "./workflow.ts";
+export * from "./valve.ts";

@@ -249,7 +249,27 @@ function makeTracerTask(
 					if (cfg.fallbackChain && cfg.fallbackChain.length > 0) {
 						const sel = await selectSeat(pulse, cfg.fallbackChain);
 						if (!sel.ok) {
-							throw new Error(`seat selection failed: ${sel.reason}`);
+							const parsedReset = sel.earliestResetAt ? Date.parse(sel.earliestResetAt) : NaN;
+							const wakeAt =
+								Number.isFinite(parsedReset) && parsedReset > runtime.now()
+									? Math.min(parsedReset, runtime.now() + 60_000)
+									: runtime.now() + 500;
+							await pulse.emit({
+								ts: new Date().toISOString(),
+								source: "plexus",
+								kind: "workflow.parked_quota",
+								project: cfg.project,
+								run_id: task.input.workflowId,
+								vascular_commit: vascularCommit,
+								payload: { reason: sel.reason, wake_at_ms: wakeAt },
+							});
+							await runtime.sleepUntil(wakeAt, cp, ctx);
+							return;
+						}
+						const acquired = await pulse.acquireSeatSlot(sel.seat.seat_id, 2);
+						if (!acquired) {
+							await runtime.sleepUntil(runtime.now() + 250, cp, ctx);
+							return;
 						}
 						seatId = sel.seat.seat_id;
 					}
@@ -381,6 +401,17 @@ function makeTracerTask(
 					throw new Error(`missing HeartdDone signal for ${cp.builderKey}`);
 				}
 				const done = sig.value;
+				if (cp.seatId) {
+					await pulse.releaseSeatSlot(cp.seatId);
+					await pulse.recordSeatUsage({
+						seat_id: cp.seatId,
+						run_id: task.input.workflowId,
+						project: cfg.project,
+						tokens_in: 0,
+						tokens_out: 0,
+						cost_usd: 0,
+					});
+				}
 				if (done.status !== "completed" || done.exit_code !== 0 || !done.diff_patch_hash) {
 					const outcome: TracerWorkflowOutcome = {
 						ok: false,
