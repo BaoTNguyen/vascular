@@ -468,6 +468,14 @@ impl PulseStore {
         Ok(())
     }
 
+    pub async fn notify(&self, channel: &str, payload: &str) -> Result<()> {
+        let client = self.require_client()?;
+        client
+            .execute("SELECT pg_notify($1, $2)", &[&channel, &payload])
+            .await?;
+        Ok(())
+    }
+
     pub async fn seat_usage_today(&self, seat_id: Option<&str>) -> Result<Vec<SeatUsageSummary>> {
         let client = self.require_client()?;
         let s = self.schema.as_str();

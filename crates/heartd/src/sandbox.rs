@@ -45,6 +45,7 @@ async def handle(r, w):
     await asyncio.gather(pipe(r, uw), pipe(ur, w), return_exceptions=True)
 async def main():
     s = await asyncio.start_server(handle, "0.0.0.0", 3128)
+    print(json.dumps({"ready": True}), flush=True)
     async with s: await s.serve_forever()
 asyncio.run(main())
 "#;
@@ -412,6 +413,35 @@ async fn emit_pulse_event(
     let _ = pulse.emit_json(&env.to_string()).await;
 }
 
+async fn wait_proxy_ready(docker: &DockerRunner, proxy_name: &str) {
+    let mut child = match docker
+        .command()
+        .args(["logs", "-f", proxy_name])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            return;
+        }
+    };
+    let read_fut = async {
+        if let Some(out) = child.stdout.take() {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains("\"ready\"") {
+                    break;
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(3), read_fut).await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 async fn setup_proxy_if_needed(
     docker: &DockerRunner,
     profile: &SandboxProfile,
@@ -430,32 +460,40 @@ async fn setup_proxy_if_needed(
         .map(|a| format!("{}:{}", a.host.as_str(), a.port))
         .collect::<Vec<_>>()
         .join(",");
-    docker.create_internal_network(&names.network).await?;
-    docker
-        .run_checked(&[
-            "run",
-            "-d",
-            "--name",
-            &names.proxy,
-            "-e",
-            &format!("ALLOW={allow_csv}"),
-            image,
-            "python3",
-            "-c",
-            PROXY_SCRIPT,
-        ])
-        .await?;
-    docker
-        .run_checked(&[
-            "network",
-            "connect",
-            "--alias",
-            "vsbx-proxy",
-            &names.network,
-            &names.proxy,
-        ])
-        .await?;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    let allow_env = format!("ALLOW={allow_csv}");
+    let proxy_args = [
+        "run",
+        "-d",
+        "--init",
+        "--name",
+        &names.proxy,
+        "-e",
+        &allow_env,
+        image,
+        "python3",
+        "-c",
+        PROXY_SCRIPT,
+    ];
+    // Create the internal network and start the proxy container concurrently.
+    let (net_res, proxy_res) = tokio::join!(
+        docker.create_internal_network(&names.network),
+        docker.run_checked(&proxy_args),
+    );
+    net_res?;
+    proxy_res?;
+    let connect_args = [
+        "network",
+        "connect",
+        "--alias",
+        "vsbx-proxy",
+        &names.network,
+        &names.proxy,
+    ];
+    let (connect_res, _) = tokio::join!(
+        docker.run_checked(&connect_args),
+        wait_proxy_ready(docker, &names.proxy),
+    );
+    connect_res?;
     Ok(Some(names.network.clone()))
 }
 
@@ -607,11 +645,14 @@ async fn capture_post_run_artifacts(
     docker: &DockerRunner,
     pulse: &PulseStore,
     prep_container: &str,
-    has_git: bool,
+    capture_diff: bool,
     art_map: &mut Map<String, Value>,
 ) {
-    if has_git
-        && let Ok(out) = docker
+    let diff_fut = async {
+        if !capture_diff {
+            return None;
+        }
+        let out = docker
             .command()
             .args([
                 "exec",
@@ -622,33 +663,55 @@ async fn capture_post_run_artifacts(
             ])
             .output()
             .await
-        && out.status.success()
-        && !out.stdout.is_empty()
-        && let Ok(stored) = pulse.put_artifact("text/x-diff", &out.stdout).await
+            .ok()?;
+        (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+    };
+    let report_fut = async {
+        let out = docker
+            .command()
+            .args(["exec", prep_container, "cat", "/out/report.md"])
+            .output()
+            .await
+            .ok()?;
+        (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+    };
+    let (diff_bytes, report_bytes) = tokio::join!(diff_fut, report_fut);
+    if let Some(bytes) = diff_bytes
+        && let Ok(stored) = pulse.put_artifact("text/x-diff", &bytes).await
     {
         art_map.insert("diff_patch".into(), Value::String(stored.hash));
     }
-    if let Ok(out) = docker
-        .command()
-        .args(["exec", prep_container, "cat", "/out/report.md"])
-        .output()
-        .await
-        && out.status.success()
-        && !out.stdout.is_empty()
-        && let Ok(stored) = pulse.put_artifact("text/markdown", &out.stdout).await
+    if let Some(bytes) = report_bytes
+        && let Ok(stored) = pulse.put_artifact("text/markdown", &bytes).await
     {
         art_map.insert("report_md".into(), Value::String(stored.hash));
     }
 }
 
-async fn teardown_sandbox(docker: &DockerRunner, names: &SandboxNames) {
-    docker.kill_and_remove(&names.prep).await;
-    docker.kill_and_remove(&names.container).await;
-    docker.kill_and_remove(&names.proxy).await;
-    docker.remove_volume(&names.vol_work).await;
-    docker.remove_volume(&names.vol_cfg).await;
-    docker.remove_volume(&names.vol_out).await;
-    docker.remove_network(&names.network).await;
+async fn teardown_sandbox(docker: &DockerRunner, names: &SandboxNames, had_proxy: bool) {
+    if had_proxy {
+        tokio::join!(
+            docker.kill_and_remove(&names.prep),
+            docker.kill_and_remove(&names.container),
+            docker.kill_and_remove(&names.proxy),
+        );
+        tokio::join!(
+            docker.remove_volume(&names.vol_work),
+            docker.remove_volume(&names.vol_cfg),
+            docker.remove_volume(&names.vol_out),
+            docker.remove_network(&names.network),
+        );
+    } else {
+        tokio::join!(
+            docker.kill_and_remove(&names.prep),
+            docker.kill_and_remove(&names.container),
+        );
+        tokio::join!(
+            docker.remove_volume(&names.vol_work),
+            docker.remove_volume(&names.vol_cfg),
+            docker.remove_volume(&names.vol_out),
+        );
+    }
     let _ = fs::remove_dir_all(&names.scratch);
 }
 
@@ -700,33 +763,44 @@ pub async fn run_sandbox(
     let gid = launch.profile.user.gid.get();
     let image = image_ref_for_docker(launch.profile.image.as_str());
 
+    let had_proxy = matches!(
+        launch.profile.network.mode,
+        SandboxProfileNetworkMode::Proxy
+    ) && !launch.profile.network.allow.is_empty();
+    let is_checker = launch
+        .manifest
+        .role
+        .as_ref()
+        .is_some_and(|r| r.as_str() == "checker");
+
     let result = async {
         let has_git = launch.mirror_dir.is_some();
-        let ro_overlays = match &launch.mirror_dir {
-            Some(mirror) => {
-                prepare_isolated_clone(
-                    mirror,
-                    &clone_dir,
-                    Some(launch.manifest.base_commit.as_str()),
-                )
-                .await?;
-                prepare_ro_overlays(&clone_dir, &snap_dir)?
-            }
-            None => {
-                fs::create_dir_all(&clone_dir)?;
-                Vec::new()
+        // Run isolated clone, all 3 tmpfs volumes, and optional proxy setup concurrently!
+        let clone_fut = async {
+            match &launch.mirror_dir {
+                Some(mirror) => {
+                    prepare_isolated_clone(
+                        mirror,
+                        &clone_dir,
+                        Some(launch.manifest.base_commit.as_str()),
+                    )
+                    .await?;
+                    prepare_ro_overlays(&clone_dir, &snap_dir)
+                }
+                None => {
+                    fs::create_dir_all(&clone_dir)?;
+                    Ok(Vec::new())
+                }
             }
         };
+        let (ro_overlays, _, _, _, active_net) = tokio::try_join!(
+            clone_fut,
+            docker.create_tmpfs_volume(&names.vol_work, disk_mb, uid, gid, None),
+            docker.create_tmpfs_volume(&names.vol_cfg, 32, uid, gid, Some("0700")),
+            docker.create_tmpfs_volume(&names.vol_out, 32, uid, gid, None),
+            setup_proxy_if_needed(docker, &launch.profile, &names, &image),
+        )?;
 
-        docker
-            .create_tmpfs_volume(&names.vol_work, disk_mb, uid, gid, None)
-            .await?;
-        docker
-            .create_tmpfs_volume(&names.vol_cfg, 32, uid, gid, Some("0700"))
-            .await?;
-        docker
-            .create_tmpfs_volume(&names.vol_out, 32, uid, gid, None)
-            .await?;
         docker
             .run_checked(&[
                 "run",
@@ -749,12 +823,16 @@ pub async fn run_sandbox(
                 "3600",
             ])
             .await?;
-        tar_dir_into_container(docker, &clone_dir, &names.prep, "/work").await?;
-        if let Some(cred) = &launch.seat_cred_file {
-            copy_file_into_container(docker, cred, &names.prep, "/cfg", "0600").await?;
-        }
 
-        let active_net = setup_proxy_if_needed(docker, &launch.profile, &names, &image).await?;
+        let tar_fut = tar_dir_into_container(docker, &clone_dir, &names.prep, "/work");
+        let cred_fut = async {
+            if let Some(cred) = &launch.seat_cred_file {
+                copy_file_into_container(docker, cred, &names.prep, "/cfg", "0600").await?;
+            }
+            Ok::<(), HeartdError>(())
+        };
+        tokio::try_join!(tar_fut, cred_fut)?;
+
         let ctr_cmd = if launch.command.is_empty() {
             vec!["sleep".into(), "300".into()]
         } else {
@@ -793,7 +871,7 @@ pub async fn run_sandbox(
         {
             art_map.insert("transcript".into(), Value::String(stored.hash));
         }
-        if status != "timeout" {
+        if status != "timeout" && !is_checker {
             capture_post_run_artifacts(docker, pulse, &names.prep, has_git, &mut art_map).await;
         }
         let artifact_hashes = Value::Object(art_map);
@@ -816,6 +894,6 @@ pub async fn run_sandbox(
     }
     .await;
 
-    teardown_sandbox(docker, &names).await;
+    teardown_sandbox(docker, &names, had_proxy).await;
     result
 }

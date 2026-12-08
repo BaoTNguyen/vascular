@@ -48,6 +48,7 @@ export interface TracerWorkflowConfig {
 	image: string;
 	runner?: EquipRunner;
 	fallbackChain?: string[];
+	maxConcurrencyBySeat?: Record<string, number>;
 	builderCommand?: [string, ...string[]];
 	networkMode?: "none" | "proxy";
 	pgConfig: pg.PoolConfig;
@@ -247,7 +248,8 @@ function makeTracerTask(
 					const kit = equip({ project: cfg.project, role: "builder", runner });
 					let seatId: string | null = null;
 					if (cfg.fallbackChain && cfg.fallbackChain.length > 0) {
-						const sel = await selectSeat(pulse, cfg.fallbackChain);
+						const maxMap = cfg.maxConcurrencyBySeat ?? {};
+						const sel = await selectSeat(pulse, cfg.fallbackChain, maxMap);
 						if (!sel.ok) {
 							const parsedReset = sel.earliestResetAt ? Date.parse(sel.earliestResetAt) : NaN;
 							const wakeAt =
@@ -266,7 +268,8 @@ function makeTracerTask(
 							await runtime.sleepUntil(wakeAt, cp, ctx);
 							return;
 						}
-						const acquired = await pulse.acquireSeatSlot(sel.seat.seat_id, 2);
+						const seatCap = maxMap[sel.seat.seat_id] ?? 10;
+						const acquired = await pulse.acquireSeatSlot(sel.seat.seat_id, seatCap);
 						if (!acquired) {
 							await runtime.sleepUntil(runtime.now() + 250, cp, ctx);
 							return;

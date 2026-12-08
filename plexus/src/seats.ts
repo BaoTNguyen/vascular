@@ -20,7 +20,7 @@ export async function selectSeat(
 		if (seat.resets_at && (!earliestReset || seat.resets_at < earliestReset)) {
 			earliestReset = seat.resets_at;
 		}
-		const cap = maxConcurrencyBySeat[seatId] ?? 2;
+		const cap = maxConcurrencyBySeat[seatId] ?? 10;
 		const util = seat.utilization ?? 0;
 		if (seat.status === "ready" && util < utilizationCeiling && seat.active_runs < cap) {
 			return { ok: true, seat };

@@ -7,8 +7,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
-use tokio_postgres::NoTls;
+use tokio::sync::{Mutex, Semaphore};
 use vascular_contracts::heartd_rpc::{HeartdRpc, ResolvePolicy, StartRun};
 use vascular_contracts::{parse_heartd_rpc, parse_run_manifest, parse_sandbox_profile};
 use vascular_policy::{
@@ -38,21 +37,14 @@ pub struct HeartdDaemon {
     cfg: HeartdConfig,
     docker: DockerRunner,
     pulse: Arc<PulseStore>,
+    container_slots: Arc<Semaphore>,
     active_by_key: Arc<Mutex<HashMap<String, String>>>,
     containers_by_run: Arc<Mutex<HashMap<String, String>>>,
 }
 
-async fn notify_run_done(pg_dsn: &str, payload: &Value) {
-    let Ok((client, conn)) = tokio_postgres::connect(pg_dsn, NoTls).await else {
-        return;
-    };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+async fn notify_run_done(pulse: &PulseStore, payload: &Value) {
     let text = payload.to_string();
-    let _ = client
-        .execute("SELECT pg_notify('heartd_run_done', $1)", &[&text])
-        .await;
+    let _ = pulse.notify("heartd_run_done", &text).await;
 }
 
 impl HeartdDaemon {
@@ -60,10 +52,16 @@ impl HeartdDaemon {
         let schema = vascular_pulse::SchemaName::parse(&cfg.pulse_schema)?;
         let pulse = Arc::new(PulseStore::connect(&cfg.pg_dsn, schema, &cfg.home).await?);
         let docker = DockerRunner::new(&cfg.docker_host);
+        let max_containers = std::env::var("VASCULAR_MAX_CONTAINERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(16);
         let daemon = Arc::new(Self {
             cfg,
             docker,
             pulse,
+            container_slots: Arc::new(Semaphore::new(max_containers)),
             active_by_key: Arc::new(Mutex::new(HashMap::new())),
             containers_by_run: Arc::new(Mutex::new(HashMap::new())),
         });
@@ -111,7 +109,7 @@ impl HeartdDaemon {
                     this.active_by_key.lock().await.remove(&ctr.idempotency_key);
                     this.containers_by_run.lock().await.remove(&ctr.run_id);
                     notify_run_done(
-                        &this.cfg.pg_dsn,
+                        &this.pulse,
                         &json!({
                             "run_id": ctr.run_id,
                             "idempotency_key": ctr.idempotency_key,
@@ -136,7 +134,7 @@ impl HeartdDaemon {
                 }
                 self.docker.kill_and_remove(&ctr.container_id).await;
                 notify_run_done(
-                    &self.cfg.pg_dsn,
+                    &self.pulse,
                     &json!({
                         "run_id": ctr.run_id,
                         "idempotency_key": ctr.idempotency_key,
@@ -193,7 +191,7 @@ impl HeartdDaemon {
                     rec.status = "killed".into();
                     let _ = self.pulse.upsert_run(&rec).await;
                     notify_run_done(
-                        &self.cfg.pg_dsn,
+                        &self.pulse,
                         &json!({
                             "run_id": rec.run_id,
                             "idempotency_key": rec.idempotency_key,
@@ -312,6 +310,7 @@ impl HeartdDaemon {
         let run_id_bg = run_id.clone();
         let key_bg = key.clone();
         tokio::spawn(async move {
+            let _permit = this.container_slots.acquire().await;
             let outcome = run_sandbox(&this.docker, &this.pulse, launch).await;
             this.active_by_key.lock().await.remove(&key_bg);
             this.containers_by_run.lock().await.remove(&run_id_bg);
@@ -336,7 +335,7 @@ impl HeartdDaemon {
                     })
                 }
             };
-            notify_run_done(&this.cfg.pg_dsn, &payload).await;
+            notify_run_done(&this.pulse, &payload).await;
         });
 
         json!({

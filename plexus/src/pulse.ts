@@ -410,6 +410,31 @@ export class PulseClient {
 		return bytes;
 	}
 
+	async subscribeRunDone(
+		onDone: (payload: Record<string, unknown>) => void,
+	): Promise<() => Promise<void>> {
+		if (!this.#pool) {
+			return async () => {};
+		}
+		const client = await this.#pool.connect();
+		const handler = (msg: pg.Notification) => {
+			if (msg.channel !== "heartd_run_done" || !msg.payload) return;
+			try {
+				const parsed = JSON.parse(msg.payload) as Record<string, unknown>;
+				onDone(parsed);
+			} catch {
+				// Ignore malformed notifications.
+			}
+		};
+		client.on("notification", handler);
+		await client.query("LISTEN heartd_run_done");
+		return async () => {
+			client.off("notification", handler);
+			await client.query("UNLISTEN heartd_run_done").catch(() => {});
+			client.release();
+		};
+	}
+
 	async close(): Promise<void> {
 		if (this.#pool) await this.#pool.end();
 	}

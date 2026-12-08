@@ -102,3 +102,28 @@ export function equip(input: EquipInput): EquippedKit {
 	const lock_hash = `sha256:${createHash("sha256").update(payload).digest("hex")}`;
 	return { lock_hash, files, requested_grants };
 }
+
+/**
+ * Produces a byte-stable static prompt prefix (project conventions, accepted decisions,
+ * and sorted skill texts) so provider prompt caches hit consistently across runs.
+ */
+export function buildCachedBriefPrefix(input: {
+	project: string;
+	decisionsMd: string;
+	skills: Record<string, string>;
+}): { prefix: string; prefixHash: string } {
+	const skillBlocks = Object.keys(input.skills)
+		.sort()
+		.map((k) => `<!-- skill:${k} -->\n${input.skills[k]!.trim()}\n`)
+		.join("\n");
+	const prefix = [
+		`# Project Context (${input.project})`,
+		"",
+		input.decisionsMd.trim(),
+		"",
+		skillBlocks.trim(),
+		"",
+	].join("\n");
+	const prefixHash = `sha256:${createHash("sha256").update(prefix).digest("hex")}`;
+	return { prefix, prefixHash };
+}

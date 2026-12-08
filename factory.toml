@@ -9,12 +9,12 @@ default_image = "vascular-dev:0"
 [seats.claude-primary]
 vendor = "claude-code"
 cli_version = "2.1.339"
-max_concurrency = 2
+max_concurrency = 10
 
 [seats.codex-primary]
 vendor = "codex"
 cli_version = "0.165.0"
-max_concurrency = 2
+max_concurrency = 10
 
 [roles.builder]
 fallback_chain = ["claude-primary", "codex-primary"]

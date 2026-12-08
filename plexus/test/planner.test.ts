@@ -75,3 +75,30 @@ test("Stage 3.3 milestone 3 receives milestone 2 landed commit and upstream summ
 	assert.deepEqual(seenBases.m3, ["commit-m2-on-commit-m1-on-base000"]);
 	assert.equal(results.get("m3")?.commitSha, "commit-m3-on-commit-m2-on-commit-m1-on-base000");
 });
+
+test("executeMilestoneGraph runs independent milestones concurrently while respecting edges", async () => {
+	let active = 0;
+	let peak = 0;
+	const res = await executeMilestoneGraph(
+		[
+			{ id: "a", title: "A", spec: "a", dependsOn: [] },
+			{ id: "b", title: "B", spec: "b", dependsOn: [] },
+			{ id: "c", title: "C", spec: "c", dependsOn: [] },
+			{ id: "d", title: "D", spec: "d", dependsOn: ["a", "b", "c"] },
+		],
+		async (node, upstream) => {
+			active++;
+			peak = Math.max(peak, active);
+			await new Promise((r) => setTimeout(r, 40));
+			active--;
+			return {
+				milestoneId: node.id,
+				commitSha: `sha-${node.id}-${upstream.length}`,
+				summary: "ok",
+			};
+		},
+		4,
+	);
+	assert.equal(peak, 3, "independent milestones a,b,c must run in parallel");
+	assert.equal(res.get("d")?.commitSha, "sha-d-3");
+});

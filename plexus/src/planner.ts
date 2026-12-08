@@ -93,17 +93,47 @@ export function topologicalOrderMilestones(nodes: MilestoneNode[]): MilestoneNod
 export async function executeMilestoneGraph(
 	nodes: MilestoneNode[],
 	runMilestone: (node: MilestoneNode, upstream: MilestoneResult[]) => Promise<MilestoneResult>,
+	maxParallel = 10,
 ): Promise<Map<string, MilestoneResult>> {
+	// Validates DAG acyclicity & existence of every dependency up front.
 	const ordered = topologicalOrderMilestones(nodes);
 	const results = new Map<string, MilestoneResult>();
-	for (const node of ordered) {
-		const upstream = node.dependsOn.map((depId) => {
-			const r = results.get(depId);
-			if (!r) throw new Error(`missing upstream result for ${depId}`);
-			return r;
-		});
-		const res = await runMilestone(node, upstream);
-		results.set(node.id, res);
-	}
-	return results;
+	const remaining = new Map<string, MilestoneNode>(ordered.map((n) => [n.id, n]));
+	const inFlight = new Set<string>();
+	const limit = Math.max(1, maxParallel);
+
+	return new Promise<Map<string, MilestoneResult>>((resolve, reject) => {
+		let failed = false;
+
+		function schedule() {
+			if (failed) return;
+			if (remaining.size === 0 && inFlight.size === 0) {
+				resolve(results);
+				return;
+			}
+			for (const [id, node] of remaining) {
+				if (inFlight.size >= limit) break;
+				if (!node.dependsOn.every((dep) => results.has(dep))) continue;
+
+				remaining.delete(id);
+				inFlight.add(id);
+				const upstream = node.dependsOn.map((depId) => results.get(depId)!);
+				Promise.resolve()
+					.then(() => runMilestone(node, upstream))
+					.then((res) => {
+						inFlight.delete(id);
+						results.set(id, res);
+						schedule();
+					})
+					.catch((err) => {
+						if (!failed) {
+							failed = true;
+							reject(err);
+						}
+					});
+			}
+		}
+
+		schedule();
+	});
 }

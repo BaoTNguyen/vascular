@@ -30,15 +30,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vascular_bin: std::env::var("VASCULAR_CLI_BIN")
             .ok()
             .map(PathBuf::from)
+            .and_then(|p| std::fs::canonicalize(p).ok())
             .or_else(|| {
                 let sandbox_bin = PathBuf::from("target/sandbox/vascular");
-                if sandbox_bin.exists() {
-                    return Some(sandbox_bin);
+                if let Ok(abs) = std::fs::canonicalize(&sandbox_bin) {
+                    return Some(abs);
                 }
                 std::env::current_exe()
                     .ok()
                     .and_then(|p| p.parent().map(|d| d.join("vascular")))
-                    .filter(|p| p.exists())
+                    .and_then(|p| std::fs::canonicalize(p).ok())
             }),
     };
 
