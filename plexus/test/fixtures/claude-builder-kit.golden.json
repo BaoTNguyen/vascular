@@ -1,0 +1,22 @@
+{
+  "lock_hash": "sha256:014dd518c3d1445a5a9389d112de754a4dd3de7719f3f661b1c9e4685ccc1709",
+  "files": {
+    ".claude/managed-settings.json": "{\n  \"permissions\": {\n    \"allow\": [\n      \"Read\",\n      \"Edit\",\n      \"Write\",\n      \"Glob\",\n      \"Grep\",\n      \"Bash\"\n    ],\n    \"deny\": [\n      \"Read(/home/**)\",\n      \"Write(/vascular/brief/**)\",\n      \"Write(.git/**)\"\n    ]\n  },\n  \"allowManagedPermissionRulesOnly\": true,\n  \"vascular\": {\n    \"project\": \"vascular\",\n    \"role\": \"builder\"\n  }\n}\n",
+    ".claude/skills/vascular-core/SKILL.md": "# Vascular Builder Skill\n\n- Read `/vascular/brief/task.md` before editing anything.\n- Write idiomatic, strongly-typed code; prefer early returns and small cohesive functions.\n- Run the project's test and check commands before finishing; never weaken acceptance tests.\n- Write a concise summary of changes and test outcomes to `/vascular/out/report.md`.\n"
+  },
+  "requested_grants": {
+    "network_allow": [
+      {
+        "host": "api.anthropic.com",
+        "port": 443
+      }
+    ],
+    "secrets": [
+      "claude-seat"
+    ],
+    "writable_paths": [
+      "/work",
+      "/vascular/out"
+    ]
+  }
+}
