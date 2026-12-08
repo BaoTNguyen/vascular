@@ -9,6 +9,8 @@ use vascular_config::{load_factory_toml, load_project_toml};
 use vascular_pulse::{EmitOutcome, PulseStore, SchemaName, SeatRecord};
 
 use crate::error::{CliError, Result};
+use crate::lints::check_project_lints;
+use crate::structure::{check_plexus_module_dag, check_workspace_dag, load_workspace_crate_deps};
 
 #[derive(Clone, Debug)]
 pub struct RuntimeEnv {
@@ -80,6 +82,14 @@ pub enum Cmd {
         factory: PathBuf,
         project: PathBuf,
     },
+    StructureCheck {
+        project: PathBuf,
+        manifest: PathBuf,
+        root: PathBuf,
+    },
+    Lint {
+        root: PathBuf,
+    },
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
@@ -101,6 +111,8 @@ pub fn parse_args(args: &[String]) -> Result<Cmd> {
         "pulse" => parse_pulse(&args[1..]),
         "run" => parse_run(&args[1..]),
         "config" => parse_config(&args[1..]),
+        "structure" => parse_structure(&args[1..]),
+        "lint" => parse_lint(&args[1..]),
         other => Err(CliError::Usage(format!("unknown subcommand: {other}"))),
     }
 }
@@ -237,6 +249,50 @@ fn parse_config(args: &[String]) -> Result<Cmd> {
     Ok(Cmd::ConfigCheck { factory, project })
 }
 
+fn parse_structure(args: &[String]) -> Result<Cmd> {
+    if args.first().map(String::as_str) != Some("check") {
+        return Err(CliError::Usage(
+            "vascular structure check [--project <vascular.toml>] [--manifest <Cargo.toml>] [--root <dir>]"
+                .into(),
+        ));
+    }
+    let mut project = PathBuf::from("vascular.toml");
+    let mut manifest = PathBuf::from("Cargo.toml");
+    let mut root = PathBuf::from(".");
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" => project = PathBuf::from(next_arg(args, &mut i, "--project")?),
+            "--manifest" => manifest = PathBuf::from(next_arg(args, &mut i, "--manifest")?),
+            "--root" => root = PathBuf::from(next_arg(args, &mut i, "--root")?),
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected structure arg: {other}"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(Cmd::StructureCheck {
+        project,
+        manifest,
+        root,
+    })
+}
+
+fn parse_lint(args: &[String]) -> Result<Cmd> {
+    let mut root = PathBuf::from(".");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => root = PathBuf::from(next_arg(args, &mut i, "--root")?),
+            other => return Err(CliError::Usage(format!("unexpected lint arg: {other}"))),
+        }
+        i += 1;
+    }
+    Ok(Cmd::Lint { root })
+}
+
 async fn connect_pulse(env: &RuntimeEnv) -> Result<PulseStore> {
     let schema = SchemaName::parse(&env.pulse_schema)?;
     Ok(PulseStore::connect(&env.pg_dsn, schema, &env.home).await?)
@@ -291,6 +347,38 @@ pub async fn execute(cmd: Cmd, env: &RuntimeEnv) -> Result<String> {
                 "factory_seats": f.seats.len(),
                 "factory_roles": f.roles.len(),
                 "project": p.project,
+            }))?)
+        }
+        Cmd::StructureCheck {
+            project,
+            manifest,
+            root,
+        } => {
+            let proj = load_project_toml(&project)?;
+            let crates = load_workspace_crate_deps(&manifest)?;
+            let mut violations = check_workspace_dag(&proj.structure, &crates);
+            violations.extend(check_plexus_module_dag(&root.join("plexus/src"))?);
+            if !violations.is_empty() {
+                return Err(CliError::CheckFailed(serde_json::to_string_pretty(
+                    &violations,
+                )?));
+            }
+            Ok(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "crates_checked": crates.len(),
+                "banned_crates": proj.structure.banned_crates,
+            }))?)
+        }
+        Cmd::Lint { root } => {
+            let findings = check_project_lints(&root)?;
+            if !findings.is_empty() {
+                return Err(CliError::CheckFailed(serde_json::to_string_pretty(
+                    &findings,
+                )?));
+            }
+            Ok(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "findings": 0,
             }))?)
         }
     }

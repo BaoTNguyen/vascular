@@ -29,6 +29,8 @@ if [ "$FAST" = "0" ]; then
   step "rust: lint";    cargo clippy --workspace --all-targets "${CARGO_FLAGS[@]}" -- -D warnings
 fi
 step "rust: test";      cargo test --workspace "${CARGO_FLAGS[@]}"
+step "structure: crate & module DAG"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- structure check
+step "lint: custom project AST rules"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- lint
 
 if [ "$FAST" = "0" ]; then
   if [ "$OFFLINE" = "1" ] && [ -d node_modules ]; then

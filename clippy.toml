@@ -1,0 +1,7 @@
+disallowed-types = [
+  { path = "anyhow::Error", reason = "anyhow is banned by vascular.toml; use thiserror domain errors" },
+]
+
+disallowed-methods = [
+  { path = "std::process::abort", reason = "use typed errors and clean shutdown instead of abort()" },
+]

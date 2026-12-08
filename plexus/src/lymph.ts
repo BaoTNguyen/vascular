@@ -236,3 +236,92 @@ export async function runLymphChecks(opts: LymphRunOptions): Promise<LymphVerdic
 
 	return { passed: allBlockingPassed, verdicts };
 }
+
+export interface AcceptanceCheckOptions {
+	project: string;
+	parentRunId: string;
+	baseCommit: string;
+	candidateCommit: string;
+	vascularCommit: string;
+	briefDir: string;
+	image: string;
+	command: [string, ...string[]];
+	heartd: HeartdClient;
+	pulse: PulseClient;
+	timeoutMs?: number;
+}
+
+/**
+ * Enforces the acceptance-must-fail-on-base invariant:
+ * 1. Run acceptance test on `baseCommit` (network-off) -> MUST fail.
+ * 2. Run acceptance test on `candidateCommit` (network-off) -> MUST pass.
+ */
+export async function verifyAcceptanceFailsOnBase(
+	opts: AcceptanceCheckOptions,
+): Promise<LymphCheckResult> {
+	const timeoutMs = opts.timeoutMs ?? 60_000;
+	const baseSummary = await runLymphChecks({
+		project: opts.project,
+		parentRunId: `${opts.parentRunId}-base`,
+		baseCommit: opts.baseCommit,
+		vascularCommit: opts.vascularCommit,
+		briefDir: opts.briefDir,
+		image: opts.image,
+		checks: [{ name: "acceptance-on-base", command: opts.command, parser: "exit_code", blocking: true }],
+		heartd: opts.heartd,
+		pulse: opts.pulse,
+		timeoutMs,
+	});
+
+	if (baseSummary.passed) {
+		await opts.pulse.recordVerdict({
+			run_id: opts.parentRunId,
+			project: opts.project,
+			check_name: "acceptance-fails-on-base",
+			status: "fail",
+			blocking: true,
+			summary: { reason: "acceptance test unexpectedly passed on base commit", base_commit: opts.baseCommit },
+		});
+		return {
+			name: "acceptance-fails-on-base",
+			status: "fail",
+			blocking: true,
+			exit_code: 0,
+			run_id: baseSummary.verdicts[0]?.run_id ?? `${opts.parentRunId}-base`,
+		};
+	}
+
+	const candSummary = await runLymphChecks({
+		project: opts.project,
+		parentRunId: opts.parentRunId,
+		baseCommit: opts.candidateCommit,
+		vascularCommit: opts.vascularCommit,
+		briefDir: opts.briefDir,
+		image: opts.image,
+		checks: [{ name: "acceptance-on-candidate", command: opts.command, parser: "exit_code", blocking: true }],
+		heartd: opts.heartd,
+		pulse: opts.pulse,
+		timeoutMs,
+	});
+	const status: "pass" | "fail" = candSummary.passed ? "pass" : "fail";
+	await opts.pulse.recordVerdict({
+		run_id: opts.parentRunId,
+		project: opts.project,
+		check_name: "acceptance-fails-on-base",
+		status,
+		blocking: true,
+		summary: {
+			base_commit: opts.baseCommit,
+			candidate_commit: opts.candidateCommit,
+			base_failed_as_expected: true,
+			candidate_passed: candSummary.passed,
+		},
+	});
+	return {
+		name: "acceptance-fails-on-base",
+		status,
+		blocking: true,
+		exit_code: candSummary.verdicts[0]?.exit_code ?? null,
+		run_id: candSummary.verdicts[0]?.run_id ?? opts.parentRunId,
+	};
+}

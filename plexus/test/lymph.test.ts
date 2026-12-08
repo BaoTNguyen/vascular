@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
 import type { HeartdRpc } from "@vascular/contracts";
-import { loadChecksFromMain, runLymphChecks } from "../src/lymph.ts";
+import { loadChecksFromMain, runLymphChecks, verifyAcceptanceFailsOnBase } from "../src/lymph.ts";
 import { PulseClient } from "../src/pulse.ts";
 import type { HeartdClient } from "../src/heartd-client.ts";
 
@@ -102,5 +102,55 @@ test("lymph loadChecksFromMain ignores tampered working-tree vascular.toml", () 
 		assert.equal(checks[0]?.blocking, true);
 	} finally {
 		rmSync(repo, { recursive: true, force: true });
+	}
+});
+
+test("lymph acceptance-fails-on-base rejects tests that already pass on base", async () => {
+	const schema = `pulse_acc_${process.pid}_${Date.now().toString(36)}`;
+	const home = mkdtempSync(join(tmpdir(), "lymph-acc-"));
+	const pool = new pg.Pool({ host: "/var/run/postgresql", database: process.env.PGDATABASE ?? "vascular_test", max: 2 });
+	const pulse = new PulseClient({ pool, schema, home });
+	try {
+		await pulse.ensureSchema();
+		// Seeded bad acceptance test: passes on base!
+		const badHeartd = new StubHeartdClient({
+			"acceptance-on-base": { status: "completed", exit_code: 0 },
+		});
+		const rejected = await verifyAcceptanceFailsOnBase({
+			project: "toy",
+			parentRunId: "run-acc-bad",
+			baseCommit: "1111111111111111111111111111111111111111",
+			candidateCommit: "2222222222222222222222222222222222222222",
+			vascularCommit: "0000000000000000000000000000000000000000",
+			briefDir: home,
+			image: "vascular-dev:0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			command: ["true"],
+			heartd: badHeartd as unknown as HeartdClient,
+			pulse,
+		});
+		assert.equal(rejected.status, "fail");
+
+		// Good acceptance test: fails on base, passes on candidate.
+		const goodHeartd = new StubHeartdClient({
+			"acceptance-on-base": { status: "failed", exit_code: 1 },
+			"acceptance-on-candidate": { status: "completed", exit_code: 0 },
+		});
+		const accepted = await verifyAcceptanceFailsOnBase({
+			project: "toy",
+			parentRunId: "run-acc-good",
+			baseCommit: "1111111111111111111111111111111111111111",
+			candidateCommit: "2222222222222222222222222222222222222222",
+			vascularCommit: "0000000000000000000000000000000000000000",
+			briefDir: home,
+			image: "vascular-dev:0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			command: ["cargo", "test"],
+			heartd: goodHeartd as unknown as HeartdClient,
+			pulse,
+		});
+		assert.equal(accepted.status, "pass");
+	} finally {
+		await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+		await pulse.close();
+		rmSync(home, { recursive: true, force: true });
 	}
 });

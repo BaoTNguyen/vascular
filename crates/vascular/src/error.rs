@@ -14,6 +14,8 @@ pub enum CliError {
     Pulse(#[from] vascular_pulse::PulseError),
     #[error("workflow failed: {0}")]
     Workflow(String),
+    #[error("check failed: {0}")]
+    CheckFailed(String),
 }
 
 pub type Result<T> = std::result::Result<T, CliError>;
