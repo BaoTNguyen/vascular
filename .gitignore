@@ -1,0 +1,9 @@
+/target/
+node_modules/
+/docs/local/
+/spikes/*/out/
+*.log
+/spikes/*/ref/
+/spikes/*/out-*
+/spikes/*/node_modules/
+/spikes/research-evals/
