@@ -1,7 +1,13 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import pg from "pg";
 import { ControlPlane, type ChiefExecutor } from "./control-plane.ts";
+import {
+	createFactoryGoalDispatcher,
+	ensureFactorySeatsRegistered,
+	loadFactoryRoutingConfig,
+} from "./dispatcher.ts";
 import { HeartdClient } from "./heartd-client.ts";
 import { LedgerClient } from "./ledger.ts";
 import { PasskeyApprovalStore, startManagerServer } from "./manager.ts";
@@ -68,10 +74,15 @@ async function main() {
 			};
 
 	const pool = new pg.Pool(pgConfig);
+	pool.on("error", (err) => {
+		console.error(JSON.stringify({ service: "plexus", event: "pg_pool_error", error: err.message }));
+	});
 	const pulse = new PulseClient({ pool, schema: pulseSchema, home });
 	const ledger = new LedgerClient(pool, ledgerSchema);
 	const heartd = new HeartdClient(heartdSocket);
 	const approvals = new PasskeyApprovalStore();
+	const workdir = process.env.VASCULAR_WORKDIR ?? process.cwd();
+	const routing = loadFactoryRoutingConfig(workdir);
 
 	const classifier = process.env.VASCULAR_SYSTEM1_URL
 		? createSystem1HttpClassifier({
@@ -87,14 +98,41 @@ async function main() {
 			})
 		: undefined;
 
+	const dispatchEnabled =
+		process.env.VASCULAR_ENABLE_DISPATCH === "1" ||
+		(process.env.VASCULAR_ENABLE_DISPATCH !== "0" && existsSync(heartdSocket));
+	const builderCmdEnv = process.env.VASCULAR_BUILDER_CMD?.trim();
+	const builderCommand = builderCmdEnv
+		? (["sh", "-lc", builderCmdEnv] as [string, ...string[]])
+		: undefined;
+
+	const goalDispatcher = dispatchEnabled
+		? createFactoryGoalDispatcher({
+				pool,
+				pgConfig,
+				pulse,
+				routing,
+				workdir,
+				home,
+				heartdSocket,
+				pulseSchema,
+				plexusSchema: process.env.VASCULAR_PLEXUS_SCHEMA ?? "plexus_goals",
+				pushRemote: process.env.VASCULAR_PUSH_REMOTE,
+				image: process.env.VASCULAR_DEV_IMAGE ?? routing.defaultImage,
+				builderCommand,
+				networkMode: process.env.VASCULAR_NETWORK_MODE === "proxy" ? "proxy" : "none",
+			})
+		: undefined;
+
 	const controlPlane = new ControlPlane({
 		pool,
 		pulse,
 		ledger,
 		heartd,
 		schema: pulseSchema,
-		workdir: process.env.VASCULAR_WORKDIR ?? process.cwd(),
+		workdir,
 		classifier,
+		goalDispatcher,
 		rexBin: process.env.VASCULAR_REX_BIN,
 		vascularBin: process.env.VASCULAR_CLI_BIN,
 		localLlmUrl: process.env.VASCULAR_LOCAL_LLM_URL ?? "http://127.0.0.1:8001/v1",
@@ -102,6 +140,7 @@ async function main() {
 		chiefExecutor,
 	});
 	await controlPlane.ensureSchema();
+	await ensureFactorySeatsRegistered(pulse, routing);
 
 	const srv = await startManagerServer({
 		pool,

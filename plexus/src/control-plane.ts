@@ -8,6 +8,7 @@ import {
 	isPlanFullyApproved,
 	type MilestoneClassifier,
 	type MilestoneNode,
+	type MilestoneResult,
 	type PlanCard,
 	type PlanDecision,
 } from "./planner.ts";
@@ -96,6 +97,14 @@ export type ChiefExecutor = (input: {
 	history: ChiefMessageRow[];
 }) => Promise<{ reply: string; actions?: ChiefAction[] }>;
 
+export interface GoalDispatchOutcome {
+	ok: boolean;
+	milestoneResults: MilestoneResult[];
+	reason?: string;
+}
+
+export type GoalDispatcher = (goal: GoalRow) => Promise<GoalDispatchOutcome>;
+
 export interface ControlPlaneOptions {
 	pool: pg.Pool;
 	pulse: PulseClient;
@@ -104,6 +113,7 @@ export interface ControlPlaneOptions {
 	schema?: string;
 	workdir?: string;
 	classifier?: MilestoneClassifier;
+	goalDispatcher?: GoalDispatcher;
 	rexLauncher?: RexLauncher;
 	rexBin?: string;
 	vascularBin?: string;
@@ -244,6 +254,8 @@ export class ControlPlane {
 	readonly #schema: string;
 	readonly #workdir: string;
 	readonly #classifier: MilestoneClassifier | undefined;
+	readonly #goalDispatcher: GoalDispatcher | undefined;
+	readonly #activeGoalDispatches = new Map<string, Promise<GoalDispatchOutcome>>();
 	readonly #rexLauncher: RexLauncher | undefined;
 	readonly #rexBin: string | undefined;
 	readonly #vascularBin: string | undefined;
@@ -259,6 +271,7 @@ export class ControlPlane {
 		this.#schema = assertSchemaName(opts.schema ?? opts.pulse.schema);
 		this.#workdir = opts.workdir ?? process.cwd();
 		this.#classifier = opts.classifier;
+		this.#goalDispatcher = opts.goalDispatcher;
 		this.#rexLauncher = opts.rexLauncher;
 		this.#rexBin = opts.rexBin;
 		this.#vascularBin = opts.vascularBin;
@@ -417,6 +430,7 @@ export class ControlPlane {
 			 RETURNING goal_id, project, spec, status, plan_card, milestones, approved_by, created_at::text, updated_at::text`,
 			[goalId, JSON.stringify(acceptedCard), approvedBy],
 		);
+		const approvedGoal = res.rows[0]!;
 		await this.#pulse.emit({
 			ts: new Date().toISOString(),
 			source: "manager",
@@ -425,7 +439,91 @@ export class ControlPlane {
 			run_id: goalId,
 			payload: { goal_id: goalId, approved_by: approvedBy },
 		});
-		return res.rows[0]!;
+		if (this.#goalDispatcher) {
+			void this.dispatchGoal(goalId);
+		}
+		return approvedGoal;
+	}
+
+	/**
+	 * Executes an approved goal through the configured `goalDispatcher`, transitioning
+	 * `approved -> running -> completed | failed` and streaming lifecycle events over Pulse/SSE.
+	 * Idempotent while a dispatch for `goalId` is already in flight.
+	 */
+	async dispatchGoal(goalId: string): Promise<GoalDispatchOutcome> {
+		const existing = this.#activeGoalDispatches.get(goalId);
+		if (existing) return existing;
+
+		if (!this.#goalDispatcher) {
+			return { ok: false, milestoneResults: [], reason: "no goalDispatcher configured" };
+		}
+
+		const dispatcher = this.#goalDispatcher;
+		const runPromise = (async (): Promise<GoalDispatchOutcome> => {
+			const goal = await this.getGoal(goalId);
+			if (!goal) throw new Error(`unknown goal: ${goalId}`);
+			if (goal.status !== "approved" && goal.status !== "failed") {
+				return {
+					ok: goal.status === "completed",
+					milestoneResults: [],
+					reason: `goal ${goalId} is in status ${goal.status}`,
+				};
+			}
+
+			await this.#pool.query(
+				`UPDATE "${this.#schema}".goals SET status = 'running', updated_at = NOW() WHERE goal_id = $1`,
+				[goalId],
+			);
+			await this.#pulse.emit({
+				ts: new Date().toISOString(),
+				source: "plexus",
+				kind: "goal.running",
+				project: goal.project,
+				run_id: goalId,
+				payload: { goal_id: goalId, milestones: goal.milestones.length },
+			});
+
+			let outcome: GoalDispatchOutcome;
+			try {
+				outcome = await dispatcher({ ...goal, status: "running" });
+			} catch (err) {
+				outcome = {
+					ok: false,
+					milestoneResults: [],
+					reason: err instanceof Error ? err.message : String(err),
+				};
+			}
+
+			const terminal = outcome.ok ? "completed" : "failed";
+			await this.#pool.query(
+				`UPDATE "${this.#schema}".goals SET status = $2, updated_at = NOW() WHERE goal_id = $1`,
+				[goalId, terminal],
+			);
+			await this.#pulse.emit({
+				ts: new Date().toISOString(),
+				source: "plexus",
+				kind: outcome.ok ? "goal.completed" : "goal.failed",
+				project: goal.project,
+				run_id: goalId,
+				payload: {
+					goal_id: goalId,
+					ok: outcome.ok,
+					milestone_results: outcome.milestoneResults,
+					reason: outcome.reason ?? null,
+				},
+			});
+			return outcome;
+		})().finally(() => {
+			this.#activeGoalDispatches.delete(goalId);
+		});
+
+		this.#activeGoalDispatches.set(goalId, runPromise);
+		return runPromise;
+	}
+
+	async waitForIdleGoals(): Promise<void> {
+		if (this.#activeGoalDispatches.size === 0) return;
+		await Promise.allSettled([...this.#activeGoalDispatches.values()]);
 	}
 
 	// ---- Durable Queue & Steer (Orca Native Chat Pattern) ----

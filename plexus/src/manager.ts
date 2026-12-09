@@ -233,6 +233,12 @@ async function handleControlPlaneRoute(
 		sendJson(res, 200, approved);
 		return true;
 	}
+	const dispatchGoalMatch = /^\/api\/goals\/([^/]+)\/dispatch$/.exec(path);
+	if (method === "POST" && dispatchGoalMatch) {
+		const outcome = await cp.dispatchGoal(decodeURIComponent(dispatchGoalMatch[1]!));
+		sendJson(res, 200, outcome);
+		return true;
+	}
 	if (method === "GET" && path === "/api/ledger") {
 		const project = url.searchParams.get("project") ?? "vascular";
 		sendJson(res, 200, await cp.listLedger(project));

@@ -483,61 +483,118 @@ export class PulseClient {
 		return bytes;
 	}
 
-	async subscribeRunDone(
-		onDone: (payload: Record<string, unknown>) => void,
+	async #subscribeChannels(
+		channels: readonly string[],
+		onNotification: (channel: string, payload: Record<string, unknown>) => void,
 	): Promise<() => Promise<void>> {
 		if (!this.#pool) {
 			return async () => {};
 		}
-		const client = await this.#pool.connect();
-		const handler = (msg: pg.Notification) => {
-			if (msg.channel !== "heartd_run_done" || !msg.payload) return;
+		const pool = this.#pool;
+		const channelSet = new Set(channels);
+		let closed = false;
+		let client: pg.PoolClient | null = null;
+		let reconnectTimer: NodeJS.Timeout | null = null;
+		let backoffMs = 1_000;
+
+		const notificationHandler = (msg: pg.Notification) => {
+			if (!channelSet.has(msg.channel) || !msg.payload) return;
 			try {
 				const parsed = JSON.parse(msg.payload) as Record<string, unknown>;
-				onDone(parsed);
+				onNotification(msg.channel, parsed);
 			} catch {
 				// Ignore malformed notifications.
 			}
 		};
-		client.on("notification", handler);
-		await client.query("LISTEN heartd_run_done");
-		return async () => {
-			client.off("notification", handler);
-			await client.query("UNLISTEN heartd_run_done").catch(() => {});
-			client.release();
+
+		const detachClient = (dropConnection: boolean) => {
+			const c = client;
+			client = null;
+			if (!c) return;
+			c.off("notification", notificationHandler);
+			c.off("error", onDisconnect);
+			c.off("end", onDisconnect);
+			if (dropConnection) {
+				try {
+					c.release(true);
+				} catch {
+					// Already released.
+				}
+			} else {
+				void Promise.all(channels.map((ch) => c.query(`UNLISTEN ${ch}`).catch(() => {}))).finally(
+					() => {
+						try {
+							c.release();
+						} catch {
+							// Already released.
+						}
+					},
+				);
+			}
 		};
+
+		const scheduleReconnect = () => {
+			if (closed || reconnectTimer) return;
+			const delay = backoffMs;
+			backoffMs = Math.min(backoffMs * 2, 10_000);
+			reconnectTimer = setTimeout(() => {
+				reconnectTimer = null;
+				if (!closed) {
+					void connect().catch(() => scheduleReconnect());
+				}
+			}, delay);
+			reconnectTimer.unref();
+		};
+
+		const onDisconnect = () => {
+			detachClient(true);
+			scheduleReconnect();
+		};
+
+		const connect = async (): Promise<void> => {
+			if (closed) return;
+			const c = await pool.connect();
+			if (closed) {
+				c.release();
+				return;
+			}
+			client = c;
+			c.on("notification", notificationHandler);
+			c.on("error", onDisconnect);
+			c.on("end", onDisconnect);
+			try {
+				for (const ch of channels) {
+					await c.query(`LISTEN ${ch}`);
+				}
+				backoffMs = 1_000;
+			} catch (err) {
+				detachClient(true);
+				throw err;
+			}
+		};
+
+		await connect();
+
+		return async () => {
+			closed = true;
+			if (reconnectTimer) {
+				clearTimeout(reconnectTimer);
+				reconnectTimer = null;
+			}
+			detachClient(false);
+		};
+	}
+
+	async subscribeRunDone(
+		onDone: (payload: Record<string, unknown>) => void,
+	): Promise<() => Promise<void>> {
+		return this.#subscribeChannels(["heartd_run_done"], (_ch, payload) => onDone(payload));
 	}
 
 	async subscribeEvents(
 		onEvent: (channel: string, payload: Record<string, unknown>) => void,
 	): Promise<() => Promise<void>> {
-		if (!this.#pool) {
-			return async () => {};
-		}
-		const client = await this.#pool.connect();
-		const handler = (msg: pg.Notification) => {
-			if (
-				(msg.channel !== "heartd_run_done" && msg.channel !== "vascular_pulse_events") ||
-				!msg.payload
-			) {
-				return;
-			}
-			try {
-				const parsed = JSON.parse(msg.payload) as Record<string, unknown>;
-				onEvent(msg.channel, parsed);
-			} catch {
-				// Ignore malformed notifications.
-			}
-		};
-		client.on("notification", handler);
-		await client.query("LISTEN heartd_run_done");
-		await client.query("LISTEN vascular_pulse_events");
-		return async () => {
-			client.off("notification", handler);
-			await client.query("UNLISTEN heartd_run_done").catch(() => {});
-			await client.query("UNLISTEN vascular_pulse_events").catch(() => {});
-			client.release();
-		};
+		return this.#subscribeChannels(["heartd_run_done", "vascular_pulse_events"], onEvent);
 	}
 
 	async close(): Promise<void> {
