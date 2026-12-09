@@ -33,5 +33,6 @@ fn main() -> iced::Result {
     .title(VascularApp::title)
     .theme(VascularApp::theme)
     .subscription(VascularApp::subscription)
+    .window_size((1360.0, 860.0))
     .run()
 }
