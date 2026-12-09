@@ -124,7 +124,7 @@ export function createLocalLlmReflectionSynthesizer(opts: {
 	model?: string;
 	timeoutMs?: number;
 }): ReflectionSynthesizer {
-	const model = opts.model ?? "qwen3.6-35b-a3b";
+	const model = opts.model ?? "qwen4-35b-a3b";
 	const timeoutMs = opts.timeoutMs ?? 6_000;
 
 	return async ({ run, reportMd, verdicts }) => {

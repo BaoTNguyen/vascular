@@ -46,7 +46,7 @@ model = "claude-sonnet-5-5"
 vendor = "local"
 cli_version = "1.0.0"
 max_concurrency = 2
-model = "qwen3.6-35b-a3b"
+model = "qwen4-35b-a3b"
 endpoint = "http://127.0.0.1:8001/v1"
 
 [seats.local-heavy]

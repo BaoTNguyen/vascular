@@ -192,7 +192,7 @@ fn agy_and_local_adapters_map_events_and_build_resume_cmd() {
 
     let mut local = LocalAdapter::new("loc-1");
     let MapOutcome::Events(ls) = local
-        .map_line(r#"{"type":"started","model":"qwen3.6-35b-a3b"}"#)
+        .map_line(r#"{"type":"started","model":"qwen4-35b-a3b"}"#)
         .unwrap()
     else {
         panic!("expected local started event");

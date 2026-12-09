@@ -98,7 +98,7 @@ async function main() {
 		rexBin: process.env.VASCULAR_REX_BIN,
 		vascularBin: process.env.VASCULAR_CLI_BIN,
 		localLlmUrl: process.env.VASCULAR_LOCAL_LLM_URL ?? "http://127.0.0.1:8001/v1",
-		localLlmModel: process.env.VASCULAR_LOCAL_LLM_MODEL ?? "qwen3.6-35b-a3b",
+		localLlmModel: process.env.VASCULAR_LOCAL_LLM_MODEL ?? "qwen4-35b-a3b",
 		chiefExecutor,
 	});
 	await controlPlane.ensureSchema();
