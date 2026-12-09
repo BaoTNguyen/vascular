@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+
+export const DEFAULT_CAPILLARIES_SKILLS_DIR = resolve(
+	new URL("../../capillaries/skills", import.meta.url).pathname,
+);
 
 export type EquipRunner = "claude-code" | "codex" | "agy" | "local" | "command";
 
@@ -8,6 +12,10 @@ export interface EquipInput {
 	project: string;
 	role: string;
 	runner: EquipRunner;
+	/** Optional directory of offline skills (`<skillsDir>/<skill-name>/SKILL.md` + `references/`, `scripts/`). */
+	skillsDir?: string;
+	/** Optional allowlist of skill folder names to include from `skillsDir` (defaults to all valid skills). */
+	includeSkills?: string[];
 }
 
 export interface RequestedGrants {
@@ -88,14 +96,74 @@ function grantsFor(role: string, runner: EquipRunner): RequestedGrants {
 	};
 }
 
+const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
+
+function hasValidSkillFrontmatter(md: string): boolean {
+	if (!md.startsWith("---\n") && !md.startsWith("---\r\n")) return false;
+	const end = md.indexOf("\n---", 4);
+	if (end === -1) return false;
+	const head = md.slice(4, end);
+	return /^name:\s*\S+/m.test(head) && /^description:\s*\S+/m.test(head);
+}
+
+function collectSkillFiles(rootDir: string, relPrefix: string, out: Record<string, string>): void {
+	const entries = readdirSync(rootDir, { withFileTypes: true }).sort((a, b) =>
+		a.name.localeCompare(b.name),
+	);
+	for (const entry of entries) {
+		if (entry.name.startsWith(".")) continue;
+		const full = join(rootDir, entry.name);
+		const rel = `${relPrefix}/${entry.name}`;
+		if (entry.isDirectory()) {
+			collectSkillFiles(full, rel, out);
+		} else if (entry.isFile()) {
+			out[rel] = readFileSync(full, "utf8");
+		}
+	}
+}
+
+/**
+ * Loads all validated offline skills from `skillsDir` (`<skill-name>/SKILL.md` plus optional
+ * `references/` and `scripts/` files) in deterministic sorted order.
+ */
+export function loadCapillariesSkills(
+	skillsDir = DEFAULT_CAPILLARIES_SKILLS_DIR,
+	includeSkills?: string[],
+): Record<string, string> {
+	if (!existsSync(skillsDir)) return {};
+	const allow = includeSkills ? new Set(includeSkills) : null;
+	const entries = readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) =>
+		a.name.localeCompare(b.name),
+	);
+	const files: Record<string, string> = {};
+	for (const entry of entries) {
+		if (!entry.isDirectory() || !SKILL_NAME_RE.test(entry.name)) continue;
+		if (allow && !allow.has(entry.name)) continue;
+		const skillRoot = join(skillsDir, entry.name);
+		const skillMdPath = join(skillRoot, "SKILL.md");
+		if (!existsSync(skillMdPath)) continue;
+		const skillMd = readFileSync(skillMdPath, "utf8");
+		if (!hasValidSkillFrontmatter(skillMd)) {
+			throw new Error(`invalid SKILL.md frontmatter in ${skillMdPath}`);
+		}
+		collectSkillFiles(skillRoot, entry.name, files);
+	}
+	return files;
+}
+
+function skillPrefixForRunner(runner: EquipRunner): string | null {
+	if (runner === "agy") return ".agents/skills";
+	if (runner === "claude-code") return ".claude/skills";
+	if (runner === "codex") return ".codex/skills";
+	return null;
+}
+
 function renderFiles(input: EquipInput): Record<string, string> {
 	if (input.runner === "command" || input.runner === "local") return {};
-	if (input.runner === "agy") {
-		return {
-			".agents/skills/vascular-core/SKILL.md": CORE_SKILL_MD,
-			".agents/skills/vascular-quality/SKILL.md": QUALITY_SKILL_MD,
-		};
-	}
+	const prefix = skillPrefixForRunner(input.runner);
+	if (!prefix) return {};
+
+	const files: Record<string, string> = {};
 	if (input.runner === "claude-code") {
 		const managedSettings = {
 			permissions: {
@@ -105,16 +173,18 @@ function renderFiles(input: EquipInput): Record<string, string> {
 			allowManagedPermissionRulesOnly: true,
 			vascular: { project: input.project, role: input.role },
 		};
-		return {
-			".claude/managed-settings.json": `${JSON.stringify(managedSettings, null, 2)}\n`,
-			".claude/skills/vascular-core/SKILL.md": CORE_SKILL_MD,
-			".claude/skills/vascular-quality/SKILL.md": QUALITY_SKILL_MD,
-		};
+		files[".claude/managed-settings.json"] = `${JSON.stringify(managedSettings, null, 2)}\n`;
 	}
-	return {
-		".codex/skills/vascular-core/SKILL.md": CORE_SKILL_MD,
-		".codex/skills/vascular-quality/SKILL.md": QUALITY_SKILL_MD,
-	};
+	files[`${prefix}/vascular-core/SKILL.md`] = CORE_SKILL_MD;
+	files[`${prefix}/vascular-quality/SKILL.md`] = QUALITY_SKILL_MD;
+
+	if (input.skillsDir) {
+		const lib = loadCapillariesSkills(input.skillsDir, input.includeSkills);
+		for (const [rel, content] of Object.entries(lib)) {
+			files[`${prefix}/${rel}`] = content;
+		}
+	}
+	return files;
 }
 
 export function equip(input: EquipInput): EquippedKit {
@@ -142,6 +212,9 @@ export function materializeKitDir(kitDir: string, files: Record<string, string>)
 		}
 		mkdirSync(dirname(target), { recursive: true });
 		writeFileSync(target, content, "utf8");
+		if (rel.endsWith(".sh")) {
+			chmodSync(target, 0o755);
+		}
 	}
 }
 

@@ -17,7 +17,12 @@ import {
 	type TaskId,
 } from "@earendil-works/pi-durable";
 import { openNodePostgresStorage } from "@gscode1/pi-durable-postgres";
-import { equip, materializeKitDir, type EquipRunner } from "./capillaries.ts";
+import {
+	DEFAULT_CAPILLARIES_SKILLS_DIR,
+	equip,
+	materializeKitDir,
+	type EquipRunner,
+} from "./capillaries.ts";
 import { HeartdClient } from "./heartd-client.ts";
 import { loadChecksFromMain, runLymphChecks, type LymphCheckResult } from "./lymph.ts";
 import { assertSchemaName, PulseClient } from "./pulse.ts";
@@ -250,7 +255,12 @@ function makeTracerTask(
 					secrets: string[];
 				}>("equip", ctx);
 				if (memo === undefined) {
-					const kit = equip({ project: cfg.project, role: "builder", runner });
+					const kit = equip({
+						project: cfg.project,
+						role: "builder",
+						runner,
+						skillsDir: DEFAULT_CAPILLARIES_SKILLS_DIR,
+					});
 					let kitDir: string | null = null;
 					if (Object.keys(kit.files).length > 0) {
 						kitDir = join(cfg.home, "kits", task.input.workflowId);
