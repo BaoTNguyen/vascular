@@ -222,6 +222,16 @@ export class PulseClient {
 		}
 		try {
 			await this.#insertEvent(this.#pool, env, compact);
+			const summary = JSON.stringify({
+				ts: env.ts,
+				source: env.source,
+				kind: env.kind,
+				project: env.project ?? null,
+				run_id: env.run_id ?? null,
+			});
+			await this.#pool
+				.query("SELECT pg_notify($1, $2)", ["vascular_pulse_events", summary])
+				.catch(() => {});
 			return "stored";
 		} catch {
 			this.#appendSpool(compact);
@@ -494,6 +504,38 @@ export class PulseClient {
 		return async () => {
 			client.off("notification", handler);
 			await client.query("UNLISTEN heartd_run_done").catch(() => {});
+			client.release();
+		};
+	}
+
+	async subscribeEvents(
+		onEvent: (channel: string, payload: Record<string, unknown>) => void,
+	): Promise<() => Promise<void>> {
+		if (!this.#pool) {
+			return async () => {};
+		}
+		const client = await this.#pool.connect();
+		const handler = (msg: pg.Notification) => {
+			if (
+				(msg.channel !== "heartd_run_done" && msg.channel !== "vascular_pulse_events") ||
+				!msg.payload
+			) {
+				return;
+			}
+			try {
+				const parsed = JSON.parse(msg.payload) as Record<string, unknown>;
+				onEvent(msg.channel, parsed);
+			} catch {
+				// Ignore malformed notifications.
+			}
+		};
+		client.on("notification", handler);
+		await client.query("LISTEN heartd_run_done");
+		await client.query("LISTEN vascular_pulse_events");
+		return async () => {
+			client.off("notification", handler);
+			await client.query("UNLISTEN heartd_run_done").catch(() => {});
+			await client.query("UNLISTEN vascular_pulse_events").catch(() => {});
 			client.release();
 		};
 	}

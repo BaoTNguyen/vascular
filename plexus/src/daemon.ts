@@ -1,0 +1,125 @@
+import { execFile } from "node:child_process";
+import { join } from "node:path";
+import pg from "pg";
+import { ControlPlane, type ChiefExecutor } from "./control-plane.ts";
+import { HeartdClient } from "./heartd-client.ts";
+import { LedgerClient } from "./ledger.ts";
+import { PasskeyApprovalStore, startManagerServer } from "./manager.ts";
+import { createSystem1HttpClassifier } from "./planner.ts";
+import { PulseClient } from "./pulse.ts";
+
+/**
+ * Chief-of-Staff executor backed by the official unmodified `agy` CLI
+ * (`gemini-4-neon-high` by default). Falls back cleanly if `agy` is unavailable.
+ */
+function createAgyChiefExecutor(opts: { agyBin: string; model: string }): ChiefExecutor {
+	return async ({ userMessage, briefing, decisionsMd }) => {
+		const prompt = [
+			"You are the Vascular Factory Chief of Staff.",
+			"Respond concisely in JSON: {\"reply\": \"...\", \"actions\": [{\"tool\": \"create_goal|briefing|steer_run|handoff_rex|none\", \"params\": {}}]}",
+			`Current briefing: ${JSON.stringify(briefing.counts)}`,
+			`Needs attention: ${JSON.stringify(briefing.needsAttention.slice(0, 5))}`,
+			`Decisions:\n${decisionsMd.slice(0, 1500)}`,
+			`Operator message: ${userMessage}`,
+		].join("\n\n");
+
+		return new Promise((resolve) => {
+			execFile(
+				opts.agyBin,
+				["-p", "--model", opts.model, "--output-format", "json", prompt],
+				{ timeout: 60_000, maxBuffer: 2 * 1024 * 1024 },
+				(err, stdout) => {
+					if (err) {
+						resolve({
+							reply: `Chief (${opts.model}) unavailable (${err.message}); status: ${briefing.counts.active} active, ${briefing.counts.awaitingApproval} awaiting approval.`,
+							actions: [],
+						});
+						return;
+					}
+					try {
+						const parsed = JSON.parse(stdout.trim()) as { reply?: string; actions?: never[] };
+						resolve({
+							reply: parsed.reply ?? stdout.trim(),
+							actions: Array.isArray(parsed.actions) ? parsed.actions : [],
+						});
+					} catch {
+						resolve({ reply: stdout.trim(), actions: [] });
+					}
+				},
+			);
+		});
+	};
+}
+
+async function main() {
+	const home = process.env.VASCULAR_HOME ?? "/tmp/vascular-home";
+	const pulseSchema = process.env.VASCULAR_PULSE_SCHEMA ?? "pulse";
+	const ledgerSchema = process.env.VASCULAR_LEDGER_SCHEMA ?? "ledger";
+	const host = process.env.PLEXUS_HOST ?? "127.0.0.1";
+	const port = Number(process.env.PLEXUS_PORT ?? "8787");
+	const heartdSocket = process.env.HEARTD_SOCKET ?? join(home, "heartd.sock");
+
+	const pgConfig: pg.PoolConfig = process.env.DATABASE_URL
+		? { connectionString: process.env.DATABASE_URL, max: 12 }
+		: {
+				host: process.env.PGHOST ?? "/var/run/postgresql",
+				database: process.env.PGDATABASE ?? "vascular_test",
+				max: 12,
+			};
+
+	const pool = new pg.Pool(pgConfig);
+	const pulse = new PulseClient({ pool, schema: pulseSchema, home });
+	const ledger = new LedgerClient(pool, ledgerSchema);
+	const heartd = new HeartdClient(heartdSocket);
+	const approvals = new PasskeyApprovalStore();
+
+	const classifier = process.env.VASCULAR_SYSTEM1_URL
+		? createSystem1HttpClassifier({
+				endpoint: process.env.VASCULAR_SYSTEM1_URL,
+				kind: process.env.VASCULAR_SYSTEM1_KIND === "laya" ? "laya" : "gliner",
+			})
+		: undefined;
+
+	const chiefExecutor = process.env.VASCULAR_CHIEF_BIN
+		? createAgyChiefExecutor({
+				agyBin: process.env.VASCULAR_CHIEF_BIN,
+				model: process.env.VASCULAR_CHIEF_MODEL ?? "gemini-4-neon-high",
+			})
+		: undefined;
+
+	const controlPlane = new ControlPlane({
+		pool,
+		pulse,
+		ledger,
+		heartd,
+		schema: pulseSchema,
+		workdir: process.env.VASCULAR_WORKDIR ?? process.cwd(),
+		classifier,
+		rexBin: process.env.VASCULAR_REX_BIN,
+		vascularBin: process.env.VASCULAR_CLI_BIN,
+		localLlmUrl: process.env.VASCULAR_LOCAL_LLM_URL ?? "http://127.0.0.1:8001/v1",
+		localLlmModel: process.env.VASCULAR_LOCAL_LLM_MODEL ?? "qwen3.6-35b-a3b",
+		chiefExecutor,
+	});
+	await controlPlane.ensureSchema();
+
+	const srv = await startManagerServer({
+		pool,
+		pulse,
+		approvals,
+		controlPlane,
+		host,
+		port,
+	});
+	console.log(JSON.stringify({ ok: true, service: "plexus", url: srv.url }));
+
+	const shutdown = async () => {
+		await srv.close();
+		await pulse.close();
+		process.exit(0);
+	};
+	process.on("SIGTERM", () => void shutdown());
+	process.on("SIGINT", () => void shutdown());
+}
+
+void main();

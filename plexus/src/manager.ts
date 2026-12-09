@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomBytes, verify as cryptoVerify, type KeyObject } from "node:crypto";
 import type pg from "pg";
+import type { ControlPlane } from "./control-plane.ts";
 import type { PulseClient } from "./pulse.ts";
 
 export interface QualitySnapshotPoint {
@@ -143,33 +144,227 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 	res.end(raw);
 }
 
+function escapeHtml(raw: string): string {
+	return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
 function renderDashboardHtml(health: CodeHealthReport): string {
 	const badgeClass = health.driftBadge.level === "yellow" ? "#eab308" : "#22c55e";
 	const points = health.points
 		.map((p, i) => `${i * 40 + 10},${100 - Math.min(90, p.p90_cognitive * 3)}`)
 		.join(" ");
+	const proj = escapeHtml(health.project);
 	return `<!doctype html>
-<html><head><meta charset="utf-8"><title>Vascular Manager</title></head>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vascular Manager</title>
+<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:1rem auto;padding:0 1rem;background:#0f172a;color:#e2e8f0}
+section{background:#1e293b;border-radius:10px;padding:1rem;margin:.75rem 0}button{background:#38bdf8;color:#0f172a;border:0;border-radius:6px;padding:.4rem .75rem;font-weight:600;cursor:pointer}
+input{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:.45rem;width:72%}</style></head>
 <body>
 <h1>Vascular Manager</h1>
 <section id="code-health" data-drift="${health.driftBadge.level}">
-  <h2>Code Health: ${health.project} <span style="background:${badgeClass}">${health.driftBadge.level}</span></h2>
-  <svg width="320" height="110"><polyline fill="none" stroke="#2563eb" stroke-width="2" points="${points}"/></svg>
-  <p>${health.driftBadge.reasons.join("; ") || "Within baseline"}</p>
+  <h2>Code Health: ${proj} <span style="background:${badgeClass};color:#0f172a;padding:2px 8px;border-radius:999px">${health.driftBadge.level}</span></h2>
+  <svg width="320" height="110"><polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${points}"/></svg>
+  <p>${escapeHtml(health.driftBadge.reasons.join("; ") || "Within baseline")}</p>
 </section>
+<section id="briefing"><h2>Needs Me &amp; Fleet</h2><pre id="brief-out">Loading live feed...</pre></section>
+<section id="chief"><h2>Chief of Staff</h2>
+  <form id="chief-form"><input id="chief-in" placeholder="Talk to Chief of Staff (plan ..., briefing)..." /> <button type="submit">Send</button></form>
+  <pre id="chief-out"></pre>
+</section>
+<script>
+async function refresh(){const r=await fetch('/api/briefing?project=${encodeURIComponent(health.project)}');if(r.ok)document.getElementById('brief-out').textContent=JSON.stringify(await r.json(),null,2);}
+refresh();
+const es=new EventSource('/api/events');es.onmessage=()=>refresh();
+document.getElementById('chief-form').onsubmit=async(e)=>{e.preventDefault();const inp=document.getElementById('chief-in');const m=inp.value.trim();if(!m)return;inp.value='';
+const r=await fetch('/api/chief/message',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({message:m,project:'${proj}'})});
+document.getElementById('chief-out').textContent=JSON.stringify(await r.json(),null,2);refresh();};
+</script>
 </body></html>`;
+}
+
+async function handleControlPlaneRoute(
+	req: IncomingMessage,
+	res: ServerResponse,
+	url: URL,
+	cp: ControlPlane,
+): Promise<boolean> {
+	const method = req.method ?? "GET";
+	const path = url.pathname;
+
+	if (method === "GET" && path === "/api/briefing") {
+		const project = url.searchParams.get("project") ?? "vascular";
+		sendJson(res, 200, await cp.buildMorningBriefing(project));
+		return true;
+	}
+	if (method === "GET" && path === "/api/goals") {
+		sendJson(res, 200, { goals: await cp.listGoals() });
+		return true;
+	}
+	if (method === "POST" && path === "/api/goals") {
+		const body = await readJsonBody(req);
+		const goal = await cp.createGoal({
+			project: String(body.project ?? "vascular"),
+			spec: String(body.spec ?? ""),
+			decisions: Array.isArray(body.decisions) ? (body.decisions as never) : undefined,
+			milestones: Array.isArray(body.milestones) ? (body.milestones as never) : undefined,
+		});
+		sendJson(res, 201, goal);
+		return true;
+	}
+	const decMatch = /^\/api\/goals\/([^/]+)\/decisions\/([^/]+)$/.exec(path);
+	if (method === "POST" && decMatch) {
+		const body = await readJsonBody(req);
+		const updated = await cp.editGoalDecision(
+			decodeURIComponent(decMatch[1]!),
+			decodeURIComponent(decMatch[2]!),
+			String(body.choice ?? ""),
+		);
+		sendJson(res, 200, updated);
+		return true;
+	}
+	const appGoalMatch = /^\/api\/goals\/([^/]+)\/approve$/.exec(path);
+	if (method === "POST" && appGoalMatch) {
+		const body = await readJsonBody(req);
+		const approved = await cp.approveGoal(
+			decodeURIComponent(appGoalMatch[1]!),
+			String(body.approved_by ?? "operator"),
+		);
+		sendJson(res, 200, approved);
+		return true;
+	}
+	if (method === "GET" && path === "/api/ledger") {
+		const project = url.searchParams.get("project") ?? "vascular";
+		sendJson(res, 200, await cp.listLedger(project));
+		return true;
+	}
+	const ledgerMatch = /^\/api\/ledger\/(\d+)\/(accept|reject)$/.exec(path);
+	if (method === "POST" && ledgerMatch) {
+		const id = Number(ledgerMatch[1]);
+		if (ledgerMatch[2] === "accept") await cp.acceptLedger(id);
+		else await cp.rejectLedger(id);
+		sendJson(res, 200, { ok: true, id, action: ledgerMatch[2] });
+		return true;
+	}
+	if (method === "GET" && path === "/api/chief/messages") {
+		const threadId = url.searchParams.get("thread_id") ?? "default";
+		sendJson(res, 200, { messages: await cp.listChiefMessages(threadId) });
+		return true;
+	}
+	if (method === "POST" && path === "/api/chief/message") {
+		const body = await readJsonBody(req);
+		const out = await cp.sendChiefMessage({
+			message: String(body.message ?? ""),
+			threadId: typeof body.thread_id === "string" ? body.thread_id : "default",
+			project: typeof body.project === "string" ? body.project : "vascular",
+		});
+		sendJson(res, 200, out);
+		return true;
+	}
+	return handleRunControlRoute(req, res, path, cp);
+}
+
+async function handleRunControlRoute(
+	req: IncomingMessage,
+	res: ServerResponse,
+	path: string,
+	cp: ControlPlane,
+): Promise<boolean> {
+	const method = req.method ?? "GET";
+	const runAction = /^\/api\/runs\/([^/]+)\/(queue|queue\/resume|queue\/drain|steer|stop|fork|handoff|reflect)$/.exec(
+		path,
+	);
+	if (!runAction) return false;
+	const runId = decodeURIComponent(runAction[1]!);
+	const action = runAction[2]!;
+
+	if (method === "GET" && action === "queue") {
+		sendJson(res, 200, { items: await cp.listQueue(runId) });
+		return true;
+	}
+	if (method !== "POST") return false;
+	const body = await readJsonBody(req);
+
+	if (action === "queue") {
+		sendJson(res, 201, await cp.enqueueTurn(runId, String(body.message ?? "")));
+		return true;
+	}
+	if (action === "queue/resume") {
+		sendJson(res, 200, { resumed: await cp.resumeQueue(runId) });
+		return true;
+	}
+	if (action === "queue/drain") {
+		sendJson(res, 200, await cp.drainNextQueuedTurn(runId));
+		return true;
+	}
+	if (action === "steer") {
+		sendJson(res, 200, await cp.steerRun(runId, String(body.message ?? "")));
+		return true;
+	}
+	if (action === "stop") {
+		sendJson(res, 200, await cp.stopRun(runId, typeof body.reason === "string" ? body.reason : undefined));
+		return true;
+	}
+	if (action === "fork") {
+		sendJson(res, 200, await cp.forkRun(runId, typeof body.message === "string" ? body.message : undefined));
+		return true;
+	}
+	if (action === "handoff") {
+		const handoff = await cp.handoffToRex(runId, typeof body.cwd === "string" ? body.cwd : undefined);
+		sendJson(res, 200, handoff);
+		return true;
+	}
+	if (action === "reflect") {
+		sendJson(res, 200, await cp.reflectOnRun(runId));
+		return true;
+	}
+	return false;
 }
 
 export async function startManagerServer(opts: {
 	pool: pg.Pool;
 	pulse: PulseClient;
 	approvals: PasskeyApprovalStore;
+	controlPlane?: ControlPlane;
 	host?: string;
 	port?: number;
 	stallThresholdMs?: number;
 }): Promise<{ server: Server; url: string; close: () => Promise<void> }> {
 	const schema = opts.pulse.schema;
 	const stallMs = opts.stallThresholdMs ?? 300_000;
+	const sseClients = new Set<ServerResponse>();
+	let unsubscribeEvents: (() => Promise<void>) | null = null;
+
+	function broadcastSse(event: string, data: unknown): void {
+		const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+		for (const client of sseClients) {
+			if (!client.writableEnded) client.write(frame);
+		}
+	}
+
+	async function ensureEventSub(): Promise<void> {
+		if (unsubscribeEvents) return;
+		unsubscribeEvents = await opts.pulse.subscribeEvents((channel, payload) => {
+			broadcastSse(channel, payload);
+			// Orca rule: automatically pause queued follow-ups when a run fails.
+			if (
+				opts.controlPlane &&
+				channel === "heartd_run_done" &&
+				typeof payload.run_id === "string" &&
+				typeof payload.status === "string" &&
+				["failed", "timeout", "killed", "crashed"].includes(payload.status)
+			) {
+				void opts.controlPlane.pauseQueueOnFailure(payload.run_id, `run ended: ${payload.status}`);
+			}
+		});
+	}
+
+	const heartbeat = setInterval(() => {
+		for (const client of sseClients) {
+			if (!client.writableEnded) client.write(": keepalive\n\n");
+		}
+	}, 15_000);
+	heartbeat.unref();
 
 	async function loadCodeHealth(project: string): Promise<CodeHealthReport> {
 		const res = await opts.pool.query<{ ts: string; envelope: Record<string, unknown> }>(
@@ -178,24 +373,23 @@ export async function startManagerServer(opts: {
 			 ORDER BY ts ASC LIMIT 60`,
 			[project],
 		);
-		const points: QualitySnapshotPoint[] = res.rows
-			.map((row) => {
-				const payload = (row.envelope.payload ?? {}) as Record<string, unknown>;
-				const sum = (payload.summary ?? {}) as Record<string, unknown>;
-				return {
-					ts: row.ts,
-					worst_cognitive: Number(sum.worst_cognitive ?? 0),
-					p90_cognitive: Number(sum.p90_cognitive ?? 0),
-					cognitive_per_ksloc: Number(sum.cognitive_per_ksloc ?? 0),
-					max_nesting: Number(sum.max_nesting ?? 0),
-					worst_log2_npath: Number(sum.worst_log2_npath ?? 0),
-					structural_erosion: Number(sum.structural_erosion ?? 0),
-					dead_functions: Number(sum.dead_functions ?? 0),
-					top_outliers: Array.isArray(sum.top_outliers)
-						? (sum.top_outliers as QualitySnapshotPoint["top_outliers"])
-						: [],
-				};
-			});
+		const points: QualitySnapshotPoint[] = res.rows.map((row) => {
+			const payload = (row.envelope.payload ?? {}) as Record<string, unknown>;
+			const sum = (payload.summary ?? {}) as Record<string, unknown>;
+			return {
+				ts: row.ts,
+				worst_cognitive: Number(sum.worst_cognitive ?? 0),
+				p90_cognitive: Number(sum.p90_cognitive ?? 0),
+				cognitive_per_ksloc: Number(sum.cognitive_per_ksloc ?? 0),
+				max_nesting: Number(sum.max_nesting ?? 0),
+				worst_log2_npath: Number(sum.worst_log2_npath ?? 0),
+				structural_erosion: Number(sum.structural_erosion ?? 0),
+				dead_functions: Number(sum.dead_functions ?? 0),
+				top_outliers: Array.isArray(sum.top_outliers)
+					? (sum.top_outliers as QualitySnapshotPoint["top_outliers"])
+					: [],
+			};
+		});
 		return computeCodeHealth(project, points);
 	}
 
@@ -208,6 +402,36 @@ export async function startManagerServer(opts: {
 				const html = renderDashboardHtml(health);
 				res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
 				res.end(html);
+				return;
+			}
+			if (req.method === "GET" && url.pathname === "/api/events") {
+				await ensureEventSub();
+				res.writeHead(200, {
+					"content-type": "text/event-stream",
+					"cache-control": "no-cache",
+					connection: "keep-alive",
+				});
+				res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, ts: new Date().toISOString() })}\n\n`);
+				sseClients.add(res);
+				req.on("close", () => sseClients.delete(res));
+				return;
+			}
+			if (req.method === "GET" && url.pathname === "/api/runs") {
+				sendJson(res, 200, { runs: await opts.pulse.listRuns(50) });
+				return;
+			}
+			if (req.method === "GET" && /^\/api\/runs\/[^/]+$/.test(url.pathname)) {
+				const runId = decodeURIComponent(url.pathname.slice("/api/runs/".length));
+				const run = await opts.pulse.getRun(runId);
+				if (!run) {
+					sendJson(res, 404, { error: "not_found" });
+					return;
+				}
+				const [events, verdicts] = await Promise.all([
+					opts.pulse.queryEventsByRun(runId),
+					opts.pulse.listVerdicts(runId),
+				]);
+				sendJson(res, 200, { run, events, verdicts });
 				return;
 			}
 			if (req.method === "GET" && url.pathname.startsWith("/api/code-health/")) {
@@ -255,6 +479,9 @@ export async function startManagerServer(opts: {
 				sendJson(res, 200, { ok: true, approval_id: id });
 				return;
 			}
+			if (opts.controlPlane && (await handleControlPlaneRoute(req, res, url, opts.controlPlane))) {
+				return;
+			}
 			sendJson(res, 404, { error: "not_found" });
 		} catch (err) {
 			sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -268,6 +495,15 @@ export async function startManagerServer(opts: {
 	return {
 		server,
 		url: baseUrl,
-		close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+		close: async () => {
+			clearInterval(heartbeat);
+			for (const client of sseClients) client.end();
+			sseClients.clear();
+			if (unsubscribeEvents) {
+				await unsubscribeEvents().catch(() => {});
+				unsubscribeEvents = null;
+			}
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		},
 	};
 }

@@ -67,6 +67,42 @@ export class LedgerClient {
 		);
 	}
 
+	async reject(id: number): Promise<void> {
+		await this.#pool.query(
+			`UPDATE "${this.#schema}".entries
+			 SET status = 'superseded', decided_at = NOW()
+			 WHERE id = $1 AND status = 'proposed'`,
+			[id],
+		);
+	}
+
+	async listProposed(project: string): Promise<LedgerEntryRow[]> {
+		const res = await this.#pool.query<{
+			id: string;
+			project: string;
+			scope: string;
+			title: string;
+			rationale: string;
+			status: "proposed";
+			author_run_id: string | null;
+			supersedes_id: string | null;
+			created_at: string;
+			decided_at: string | null;
+		}>(
+			`SELECT id::text, project, scope, title, rationale, status, author_run_id,
+			        supersedes_id::text, created_at::text, decided_at::text
+			 FROM "${this.#schema}".entries
+			 WHERE project = $1 AND status = 'proposed'
+			 ORDER BY id ASC`,
+			[project],
+		);
+		return res.rows.map((r) => ({
+			...r,
+			id: Number(r.id),
+			supersedes_id: r.supersedes_id ? Number(r.supersedes_id) : null,
+		}));
+	}
+
 	async listAccepted(project: string): Promise<LedgerEntryRow[]> {
 		const res = await this.#pool.query<{
 			id: string;

@@ -33,5 +33,7 @@ export * from "./land.ts";
 export * from "./ledger.ts";
 export * from "./planner.ts";
 export * from "./reviewer.ts";
+export * from "./rex.ts";
+export * from "./control-plane.ts";
 export * from "./manager.ts";
 export * from "./attack-suite.ts";
