@@ -19,7 +19,9 @@ use vascular_policy::{
 };
 use vascular_pulse::{PulseStore, RunRecord, SeatUsageRecord, sha256_prefixed};
 
-use crate::adapters::{claude_resume_command, codex_headless_resume_command, codex_resume_command};
+use crate::adapters::{
+    agy_resume_command, claude_resume_command, codex_headless_resume_command, codex_resume_command,
+};
 use crate::docker::DockerRunner;
 use crate::error::Result;
 use crate::sandbox::{SandboxLaunch, run_sandbox};
@@ -460,8 +462,17 @@ impl HeartdDaemon {
         }
 
         let is_headless = matches!(req.mode, ResumeRunMode::Headless);
-        let resume_cmd =
-            build_resume_command(&vendor, &session_id, is_headless, req.message.as_deref());
+        let model = rec
+            .manifest
+            .pointer("/runner/model")
+            .and_then(Value::as_str);
+        let resume_cmd = build_resume_command(
+            &vendor,
+            &session_id,
+            model,
+            is_headless,
+            req.message.as_deref(),
+        );
 
         if !is_headless {
             let ev = json!({
@@ -659,6 +670,7 @@ impl HeartdDaemon {
 fn build_resume_command(
     vendor: &str,
     session_id: &str,
+    model: Option<&str>,
     headless: bool,
     message: Option<&str>,
 ) -> Vec<String> {
@@ -666,6 +678,7 @@ fn build_resume_command(
         "claude-code" => claude_resume_command(session_id, headless, message),
         "codex" if headless => codex_headless_resume_command(session_id, message),
         "codex" => codex_resume_command(session_id, message),
+        "agy" => agy_resume_command(session_id, model, headless, message),
         _ if headless => vec![
             "sh".into(),
             "-c".into(),
@@ -720,6 +733,11 @@ fn build_resume_launch_specs(
             "proxy",
             json!([{ "host": "api.openai.com", "port": 443 }]),
             json!(["codex-seat"]),
+        ),
+        "agy" => (
+            "proxy",
+            json!([{ "host": "generativelanguage.googleapis.com", "port": 443 }]),
+            json!(["agy-seat"]),
         ),
         _ => ("none", json!([]), json!([])),
     };

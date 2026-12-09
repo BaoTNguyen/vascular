@@ -6,7 +6,7 @@
 export type RunnerEvent = Started | Update | Result | Seat | Exited;
 export type V = 1;
 export type Seq = number;
-export type Vendor = "claude-code" | "codex" | "pi" | "command";
+export type Vendor = "claude-code" | "codex" | "agy" | "local" | "pi" | "command";
 
 export interface Started {
 	v: V;

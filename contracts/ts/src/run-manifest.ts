@@ -32,7 +32,7 @@ export interface RunManifest {
 		[k: string]: string | undefined;
 	};
 	runner: {
-		vendor: "claude-code" | "codex" | "pi" | "command";
+		vendor: "claude-code" | "codex" | "agy" | "local" | "pi" | "command";
 		cli_version: string;
 		/**
 		 * the model the picker selected; the run reports what actually ran

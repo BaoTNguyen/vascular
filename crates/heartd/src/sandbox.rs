@@ -14,7 +14,9 @@ use vascular_contracts::sandbox_profile::{
 use vascular_policy::{PROTECTED_READONLY_PATHS, assert_hard_floor};
 use vascular_pulse::{PulseStore, RunRecord};
 
-use crate::adapters::{ClaudeAdapter, CodexAdapter, CommandAdapter, MapOutcome};
+use crate::adapters::{
+    AgyAdapter, ClaudeAdapter, CodexAdapter, CommandAdapter, LocalAdapter, MapOutcome,
+};
 use crate::docker::DockerRunner;
 use crate::error::{HeartdError, Result};
 
@@ -443,7 +445,7 @@ fn prepare_kit_overlays(
         return Ok(None);
     }
     let mut managed_settings: Option<PathBuf> = None;
-    for top in [".claude", ".codex"] {
+    for top in [".claude", ".codex", ".agents"] {
         let src = kit_dir.join(top);
         if !src.is_dir() {
             continue;
@@ -660,7 +662,10 @@ async fn stream_and_wait(
     let vendor = &launch.manifest.runner.vendor;
     let is_structured = matches!(
         vendor,
-        RunManifestRunnerVendor::ClaudeCode | RunManifestRunnerVendor::Codex
+        RunManifestRunnerVendor::ClaudeCode
+            | RunManifestRunnerVendor::Codex
+            | RunManifestRunnerVendor::Agy
+            | RunManifestRunnerVendor::Local
     );
     let mut logs_child = docker
         .command()
@@ -676,6 +681,8 @@ async fn stream_and_wait(
         let mut stats = StreamStats::default();
         let mut claude = ClaudeAdapter::new();
         let mut codex = CodexAdapter::new();
+        let mut agy = AgyAdapter::new();
+        let mut local = LocalAdapter::new(launch.manifest.run_id.as_str());
         let mut cmd = CommandAdapter::new(launch.manifest.run_id.as_str());
         if !is_structured && let Ok(ev) = cmd.started() {
             record_stream_stats(&ev, pulse, launch.manifest.run_id.as_str(), &mut stats).await;
@@ -709,6 +716,28 @@ async fn stream_and_wait(
                     RunManifestRunnerVendor::Codex => {
                         emit_mapped_outcome(
                             codex.map_line(&line),
+                            &line,
+                            pulse,
+                            &launch.manifest,
+                            &launch.manifest_hash,
+                            &mut stats,
+                        )
+                        .await;
+                    }
+                    RunManifestRunnerVendor::Agy => {
+                        emit_mapped_outcome(
+                            agy.map_line(&line),
+                            &line,
+                            pulse,
+                            &launch.manifest,
+                            &launch.manifest_hash,
+                            &mut stats,
+                        )
+                        .await;
+                    }
+                    RunManifestRunnerVendor::Local => {
+                        emit_mapped_outcome(
+                            local.map_line(&line),
                             &line,
                             pulse,
                             &launch.manifest,

@@ -2,7 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use heartd::adapters::{
-    ClaudeAdapter, CodexAdapter, CommandAdapter, MapOutcome, codex_resume_command,
+    AgyAdapter, ClaudeAdapter, CodexAdapter, CommandAdapter, LocalAdapter, MapOutcome,
+    agy_resume_command, codex_resume_command,
 };
 use serde_json::Value;
 
@@ -145,4 +146,65 @@ fn stage3_5_codex_adapter_replays_spike_c_fixtures_and_builds_resume_cmd() {
         codex_resume_command("01a228f5", Some("continue")),
         vec!["codex", "resume", "01a228f5", "continue"]
     );
+}
+
+#[test]
+fn agy_and_local_adapters_map_events_and_build_resume_cmd() {
+    let mut agy = AgyAdapter::new();
+    let MapOutcome::Events(init) = agy
+        .map_line(r#"{"type":"init","conversation_id":"conv-neon-1","model":"gemini-4-neon-high","cli_version":"1.5.25"}"#)
+        .unwrap()
+    else {
+        panic!("expected agy started event");
+    };
+    let init_v = serde_json::to_value(&init[0]).unwrap();
+    assert_eq!(init_v["kind"], "started");
+    assert_eq!(init_v["vendor"], "agy");
+    assert_eq!(init_v["session_id"], "conv-neon-1");
+
+    let MapOutcome::Events(res) = agy
+        .map_line(r#"{"type":"result","stop_reason":"end_turn","is_error":false,"usage":{"input_tokens":800,"output_tokens":200}}"#)
+        .unwrap()
+    else {
+        panic!("expected agy result event");
+    };
+    let res_v = serde_json::to_value(&res[0]).unwrap();
+    assert_eq!(res_v["usage"]["input_tokens"], 800);
+    assert_eq!(
+        agy_resume_command(
+            "conv-neon-1",
+            Some("gemini-4-neon-high"),
+            true,
+            Some("steer")
+        ),
+        vec![
+            "agy",
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--model",
+            "gemini-4-neon-high",
+            "--resume",
+            "conv-neon-1",
+            "steer"
+        ]
+    );
+
+    let mut local = LocalAdapter::new("loc-1");
+    let MapOutcome::Events(ls) = local
+        .map_line(r#"{"type":"started","model":"qwen3.6-35b-a3b"}"#)
+        .unwrap()
+    else {
+        panic!("expected local started event");
+    };
+    assert_eq!(serde_json::to_value(&ls[0]).unwrap()["vendor"], "local");
+    let MapOutcome::Events(lr) = local
+        .map_line(r#"{"type":"result","usage":{"prompt_tokens":450,"completion_tokens":120}}"#)
+        .unwrap()
+    else {
+        panic!("expected local result event");
+    };
+    let lr_v = serde_json::to_value(&lr[0]).unwrap();
+    assert_eq!(lr_v["cost_usd"], 0.0);
+    assert_eq!(lr_v["usage"]["input_tokens"], 450);
 }

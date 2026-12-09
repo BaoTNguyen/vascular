@@ -13,7 +13,7 @@
   "$defs": {
     "v": { "type": "integer", "const": 1 },
     "seq": { "type": "integer", "minimum": 1 },
-    "vendor": { "enum": ["claude-code", "codex", "pi", "command"] },
+    "vendor": { "enum": ["claude-code", "codex", "agy", "local", "pi", "command"] },
     "started": {
       "type": "object",
       "required": ["v", "seq", "kind", "vendor", "session_id"],

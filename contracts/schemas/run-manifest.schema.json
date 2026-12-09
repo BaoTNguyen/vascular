@@ -33,7 +33,7 @@
       "type": "object",
       "required": ["vendor", "cli_version"],
       "properties": {
-        "vendor": { "enum": ["claude-code", "codex", "pi", "command"] },
+        "vendor": { "enum": ["claude-code", "codex", "agy", "local", "pi", "command"] },
         "cli_version": { "type": "string", "minLength": 1 },
         "model": { "description": "the model the picker selected; the run reports what actually ran", "type": "string" }
       },

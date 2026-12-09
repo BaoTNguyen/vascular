@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-export type EquipRunner = "claude-code" | "codex" | "command";
+export type EquipRunner = "claude-code" | "codex" | "agy" | "local" | "command";
 
 export interface EquipInput {
 	project: string;
@@ -67,6 +67,20 @@ function grantsFor(role: string, runner: EquipRunner): RequestedGrants {
 			writable_paths: ["/work", "/vascular/out"],
 		};
 	}
+	if (runner === "agy") {
+		return {
+			network_allow: [{ host: "generativelanguage.googleapis.com", port: 443 }],
+			secrets: ["agy-seat"],
+			writable_paths: ["/work", "/vascular/out"],
+		};
+	}
+	if (runner === "local") {
+		return {
+			network_allow: [{ host: "127.0.0.1", port: 8001 }],
+			secrets: [],
+			writable_paths: ["/work", "/vascular/out"],
+		};
+	}
 	return {
 		network_allow: [{ host: "api.openai.com", port: 443 }],
 		secrets: ["codex-seat"],
@@ -75,7 +89,13 @@ function grantsFor(role: string, runner: EquipRunner): RequestedGrants {
 }
 
 function renderFiles(input: EquipInput): Record<string, string> {
-	if (input.runner === "command") return {};
+	if (input.runner === "command" || input.runner === "local") return {};
+	if (input.runner === "agy") {
+		return {
+			".agents/skills/vascular-core/SKILL.md": CORE_SKILL_MD,
+			".agents/skills/vascular-quality/SKILL.md": QUALITY_SKILL_MD,
+		};
+	}
 	if (input.runner === "claude-code") {
 		const managedSettings = {
 			permissions: {
@@ -113,7 +133,7 @@ export function materializeKitDir(kitDir: string, files: Record<string, string>)
 	const root = resolve(kitDir);
 	mkdirSync(root, { recursive: true });
 	for (const [rel, content] of Object.entries(files)) {
-		if (!rel.startsWith(".claude/") && !rel.startsWith(".codex/")) {
+		if (!rel.startsWith(".claude/") && !rel.startsWith(".codex/") && !rel.startsWith(".agents/")) {
 			throw new Error(`refusing non-kit file path: ${rel}`);
 		}
 		const target = resolve(root, rel);

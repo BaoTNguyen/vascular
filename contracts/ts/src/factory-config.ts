@@ -14,10 +14,11 @@ export interface FactoryConfig {
 	seats: {
 		[k: string]:
 			| {
-					vendor: "claude-code" | "codex" | "pi";
+					vendor: "claude-code" | "codex" | "agy" | "local" | "pi";
 					cli_version: string;
 					max_concurrency: number;
 					model?: string;
+					endpoint?: string;
 			  }
 			| undefined;
 	};

@@ -52,6 +52,7 @@ pub struct SeatConfig {
     pub cli_version: String,
     pub max_concurrency: u32,
     pub model: Option<String>,
+    pub endpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -787,7 +787,7 @@ async fn exec_seat_login(
     vendor: &str,
     cred_file: Option<&Path>,
 ) -> Result<String> {
-    if !matches!(vendor, "claude-code" | "codex") {
+    if !matches!(vendor, "claude-code" | "codex" | "agy" | "local") {
         return Err(CliError::Usage(format!(
             "unsupported seat vendor: {vendor}"
         )));

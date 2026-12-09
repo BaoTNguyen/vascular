@@ -168,7 +168,7 @@ grep -q "Builder Skill" /work/.claude/skills/vascular-core/SKILL.md
 grep -q "allowManagedPermissionRulesOnly" /run/claude-config/managed-settings.json
 ! sh -c 'echo x >> /work/.claude/managed-settings.json' >/dev/null 2>&1
 echo "changed" >> /work/ALPHA.txt
-printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-d1-42","model":"claude-sonnet-4-6","claude_code_version":"2.1.339"}'
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-d1-42","model":"claude-sonnet-5-5","claude_code_version":"2.1.340"}'
 printf '%s\n' '{"type":"result","subtype":"success","stop_reason":"end_turn","is_error":false,"num_turns":2,"total_cost_usd":0.042,"usage":{"input_tokens":1200,"output_tokens":340}}'
 "#;
     let start_req = json!({
