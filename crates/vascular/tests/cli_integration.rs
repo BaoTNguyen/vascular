@@ -184,6 +184,26 @@ async fn cli_status_seat_login_and_pulse_emit_work_synchronously_against_postgre
     assert!(qual_val["summary"]["functions"].as_u64().unwrap() > 0);
     assert!(qual_val["summary"]["worst_npath_str"].is_string());
 
+    // 7. Phase D4: Verify OSC 7501 formatting and `vascular attach --rex` CLI flag parsing.
+    let osc = vascular::cli::format_osc7501("working", Some("run-1;clean"));
+    assert_eq!(osc, "\x1b]7501;state=working;message=run-1 clean\x07");
+    let parsed_rex = parse_args(&[
+        "attach".into(),
+        "run-cli-1".into(),
+        "--rex".into(),
+        "--cwd".into(),
+        "/tmp".into(),
+    ])
+    .unwrap();
+    assert!(matches!(
+        parsed_rex,
+        vascular::cli::Cmd::Attach {
+            rex: true,
+            release: false,
+            ..
+        }
+    ));
+
     drop_schema(&dsn, &schema).await;
     let _ = fs::remove_dir_all(&home);
 }

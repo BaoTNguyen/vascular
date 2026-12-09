@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -124,6 +124,8 @@ pub enum Cmd {
         steer: Option<String>,
         owner: Option<String>,
         release: bool,
+        rex: bool,
+        cwd: Option<PathBuf>,
     },
 }
 
@@ -439,18 +441,22 @@ fn parse_attach(args: &[String]) -> Result<Cmd> {
         .cloned()
         .ok_or_else(|| {
             CliError::Usage(
-                "vascular attach <run_id> [--steer <message>] [--owner <name>] [--release]".into(),
+                "vascular attach <run_id> [--steer <message>] [--owner <name>] [--release] [--rex] [--cwd <dir>]".into(),
             )
         })?;
     let mut steer = None;
     let mut owner = None;
     let mut release = false;
+    let mut rex = false;
+    let mut cwd = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--steer" => steer = Some(next_arg(args, &mut i, "--steer")?),
             "--owner" => owner = Some(next_arg(args, &mut i, "--owner")?),
             "--release" => release = true,
+            "--rex" => rex = true,
+            "--cwd" => cwd = Some(PathBuf::from(next_arg(args, &mut i, "--cwd")?)),
             other => return Err(CliError::Usage(format!("unexpected attach arg: {other}"))),
         }
         i += 1;
@@ -460,6 +466,8 @@ fn parse_attach(args: &[String]) -> Result<Cmd> {
         steer,
         owner,
         release,
+        rex,
+        cwd,
     })
 }
 
@@ -603,7 +611,17 @@ pub async fn execute(cmd: Cmd, env: &RuntimeEnv) -> Result<String> {
             steer,
             owner,
             release,
-        } => exec_attach(env, &run_id, steer.as_deref(), owner.as_deref(), release),
+            rex,
+            cwd,
+        } => exec_attach(
+            env,
+            &run_id,
+            steer.as_deref(),
+            owner.as_deref(),
+            release,
+            rex,
+            cwd.as_deref(),
+        ),
     }
 }
 
@@ -737,38 +755,35 @@ async fn exec_scan(
     }))?)
 }
 
-fn exec_attach(
-    env: &RuntimeEnv,
-    run_id: &str,
-    steer: Option<&str>,
-    owner: Option<&str>,
-    release: bool,
-) -> Result<String> {
-    let req = if release {
-        json!({
-            "v": 1,
-            "op": "release_writer",
-            "run_id": run_id,
-            "owner": owner.unwrap_or("terminal"),
-        })
-    } else {
-        let mut r = json!({
-            "v": 1,
-            "op": "resume_run",
-            "run_id": run_id,
-            "mode": if steer.is_some() { "headless" } else { "pty" },
-            "owner": owner.unwrap_or(if steer.is_some() { "cli-steer" } else { "terminal" }),
-        });
-        if let Some(msg) = steer {
-            r["message"] = Value::String(msg.to_owned());
+/// Formats an OSC 7501 Program Status Protocol sequence for Rex Activity Mode.
+pub fn format_osc7501(state: &str, message: Option<&str>) -> String {
+    match message {
+        Some(m) if !m.trim().is_empty() => {
+            let clean: String = m
+                .chars()
+                .map(|c| if c.is_control() || c == ';' { ' ' } else { c })
+                .collect();
+            format!("\x1b]7501;state={state};message={}\x07", clean.trim())
         }
-        r
-    };
-    let raw_req = serde_json::to_string(&req)?;
-    let _ = parse_heartd_rpc(&raw_req)
-        .map_err(|e| CliError::Usage(format!("invalid attach request: {e}")))?;
+        _ => format!("\x1b]7501;state={state}\x07"),
+    }
+}
 
-    let mut stream = UnixStream::connect(&env.heartd_socket)?;
+fn emit_osc7501(state: &str, message: Option<&str>) {
+    let forced = std::env::var("VASCULAR_OSC7501").as_deref() == Ok("1");
+    if forced || io::stderr().is_terminal() {
+        let seq = format_osc7501(state, message);
+        let _ = io::stderr().write_all(seq.as_bytes());
+        let _ = io::stderr().flush();
+    }
+}
+
+fn send_heartd_rpc(socket: &Path, req: &Value) -> Result<String> {
+    let raw_req = serde_json::to_string(req)?;
+    let _ = parse_heartd_rpc(&raw_req)
+        .map_err(|e| CliError::Usage(format!("invalid heartd request: {e}")))?;
+
+    let mut stream = UnixStream::connect(socket)?;
     stream.write_all(raw_req.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
@@ -776,9 +791,139 @@ fn exec_attach(
     let mut line = String::new();
     let mut reader = BufReader::new(stream);
     reader.read_line(&mut line)?;
-    let _ = parse_heartd_rpc(line.trim())
+    let trimmed = line.trim().to_owned();
+    let _ = parse_heartd_rpc(&trimmed)
         .map_err(|e| CliError::Workflow(format!("invalid heartd reply: {e}")))?;
-    Ok(line.trim().to_owned())
+    Ok(trimmed)
+}
+
+fn exec_attach(
+    env: &RuntimeEnv,
+    run_id: &str,
+    steer: Option<&str>,
+    owner: Option<&str>,
+    release: bool,
+    rex: bool,
+    cwd: Option<&Path>,
+) -> Result<String> {
+    let effective_owner = owner.unwrap_or(if rex {
+        "rex"
+    } else if steer.is_some() {
+        "cli-steer"
+    } else {
+        "terminal"
+    });
+    let req = if release {
+        json!({
+            "v": 1,
+            "op": "release_writer",
+            "run_id": run_id,
+            "owner": effective_owner,
+        })
+    } else {
+        let mut r = json!({
+            "v": 1,
+            "op": "resume_run",
+            "run_id": run_id,
+            "mode": if steer.is_some() && !rex { "headless" } else { "pty" },
+            "owner": effective_owner,
+        });
+        if let Some(msg) = steer {
+            r["message"] = Value::String(msg.to_owned());
+        }
+        r
+    };
+
+    emit_osc7501("working", Some(&format!("vascular attach {run_id}")));
+    let reply_raw = send_heartd_rpc(&env.heartd_socket, &req)?;
+    if !rex || release {
+        emit_osc7501("done", None);
+        return Ok(reply_raw);
+    }
+
+    let reply_val: Value = serde_json::from_str(&reply_raw)?;
+    if reply_val["op"] != "ok" {
+        emit_osc7501("error", Some("heartd attach rejected"));
+        return Ok(reply_raw);
+    }
+    let resume_cmd: Vec<String> = reply_val["resume_command"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec!["sh".into()]);
+
+    let workdir = cwd
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let rex_bin = std::env::var("VASCULAR_REX_BIN").unwrap_or_else(|_| "rex".into());
+    let vascular_bin = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vascular".into());
+    let label = format!("vascular-{run_id}");
+    let wrapper = concat!(
+        r#"VASCULAR_BIN="$1"; RUN_ID="$2"; OWNER="$3"; shift 3; "#,
+        r#"cleanup() { "$VASCULAR_BIN" attach "$RUN_ID" --owner "$OWNER" --release >/dev/null 2>&1 || true; }; "#,
+        r#"trap cleanup EXIT; "#,
+        r#"printf "\033]7501;state=working;message=Vascular %s\007" "$RUN_ID"; "#,
+        r#""$@"; code=$?; "#,
+        r#"if [ "$code" -eq 0 ]; then printf "\033]7501;state=done\007"; else printf "\033]7501;state=error\007"; fi; "#,
+        r#"exit "$code""#,
+    );
+
+    let mut rex_args = vec![
+        "new".into(),
+        label.chars().take(64).collect::<String>(),
+        "--cwd".into(),
+        workdir.to_string_lossy().into_owned(),
+        "--json".into(),
+        "--".into(),
+        "sh".into(),
+        "-c".into(),
+        wrapper.into(),
+        "_".into(),
+        vascular_bin,
+        run_id.to_owned(),
+        effective_owner.to_owned(),
+    ];
+    rex_args.extend(resume_cmd);
+
+    let out = Command::new(&rex_bin).args(&rex_args).output();
+    match out {
+        Ok(o) if o.status.success() => {
+            emit_osc7501("done", Some(&format!("opened in Rex: {run_id}")));
+            Ok(json!({
+                "ok": true,
+                "run_id": run_id,
+                "writer_owner": effective_owner,
+                "rex_output": String::from_utf8_lossy(&o.stdout).trim(),
+            })
+            .to_string())
+        }
+        other => {
+            // Roll back writer lock cleanly if Rex fails to spawn.
+            let _ = send_heartd_rpc(
+                &env.heartd_socket,
+                &json!({
+                    "v": 1,
+                    "op": "release_writer",
+                    "run_id": run_id,
+                    "owner": effective_owner,
+                }),
+            );
+            emit_osc7501("error", Some("rex launch failed"));
+            let err_msg = match other {
+                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+                Err(e) => e.to_string(),
+            };
+            Err(CliError::Workflow(format!("rex handoff failed: {err_msg}")))
+        }
+    }
 }
 
 async fn exec_seat_login(
