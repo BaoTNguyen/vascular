@@ -1,6 +1,8 @@
 use chrono::Timelike;
+use iced::mouse;
+use iced::widget::canvas::{self, Canvas, Geometry, LineCap, Path, Stroke};
 use iced::widget::{button, container, text_input};
-use iced::{Background, Border, Color, Theme};
+use iced::{Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Theme};
 
 /// Active visual theme mode.
 /// - `Day` (6:00 AM – 5:59 PM): **Midnight Velvet (Matte Dark)**
@@ -66,13 +68,121 @@ impl ThemeSchedule {
         self.manual_override.is_some()
     }
 
-    pub fn button_label(&self) -> &'static str {
+    pub fn tooltip_label(&self) -> &'static str {
         match (self.active_mode(), self.is_manual()) {
-            (ThemeMode::Day, false) => "Day · Auto 6am/6pm",
-            (ThemeMode::Day, true) => "Day · Manual",
-            (ThemeMode::Night, false) => "Night · Auto 6am/6pm",
-            (ThemeMode::Night, true) => "Night · Manual",
+            (ThemeMode::Day, false) => "Day mode (auto 6am–6pm) · Click for Night",
+            (ThemeMode::Day, true) => "Day mode (manual) · Click for Night",
+            (ThemeMode::Night, false) => "Night mode (auto 6pm–6am) · Click for Day",
+            (ThemeMode::Night, true) => "Night mode (manual) · Click for Day",
         }
+    }
+}
+
+/// Crisp vector Sun / Crescent Moon icon drawn with `iced::widget::canvas`
+/// (zero font dependency, transparent cutout, matte contrast).
+pub struct ThemeIcon {
+    mode: ThemeMode,
+    color: Color,
+}
+
+impl ThemeIcon {
+    pub fn new(mode: ThemeMode, color: Color) -> Self {
+        Self { mode, color }
+    }
+
+    pub fn view<'a, Message: 'a>(self) -> Element<'a, Message> {
+        Canvas::new(self)
+            .width(Length::Fixed(16.0))
+            .height(Length::Fixed(16.0))
+            .into()
+    }
+}
+
+impl<Message> canvas::Program<Message> for ThemeIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+
+        match self.mode {
+            ThemeMode::Day => {
+                let core = Path::circle(Point::new(cx, cy), 3.3);
+                frame.fill(&core, self.color);
+                let stroke = Stroke::default()
+                    .with_color(self.color)
+                    .with_width(1.4)
+                    .with_line_cap(LineCap::Round);
+                for i in 0..8 {
+                    let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                    let (sin, cos) = angle.sin_cos();
+                    let ray = Path::line(
+                        Point::new(cx + cos * 5.2, cy + sin * 5.2),
+                        Point::new(cx + cos * 7.1, cy + sin * 7.1),
+                    );
+                    frame.stroke(&ray, stroke);
+                }
+            }
+            ThemeMode::Night => {
+                // True transparent crescent from exact circle-circle intersection.
+                let r1 = 6.2_f32;
+                let cx2 = cx + 2.6;
+                let cy2 = cy - 2.3;
+                let r2 = 5.1_f32;
+                let dx = cx2 - cx;
+                let dy = cy2 - cy;
+                let d = dx.hypot(dy);
+                let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+                let h = (r1 * r1 - a * a).max(0.0).sqrt();
+                let xm = cx + a * dx / d;
+                let ym = cy + a * dy / d;
+                let p1 = Point::new(xm + h * dy / d, ym - h * dx / d);
+                let p2 = Point::new(xm - h * dy / d, ym + h * dx / d);
+
+                let a1_start = (p1.y - cy).atan2(p1.x - cx);
+                let mut a1_end = (p2.y - cy).atan2(p2.x - cx);
+                while a1_end >= a1_start {
+                    a1_end -= std::f32::consts::TAU;
+                }
+
+                let a2_start = (p2.y - cy2).atan2(p2.x - cx2);
+                let mut a2_end = (p1.y - cy2).atan2(p1.x - cx2);
+                while a2_end <= a2_start {
+                    a2_end += std::f32::consts::TAU;
+                }
+
+                let crescent = Path::new(|b| {
+                    let steps = 20;
+                    for i in 0..=steps {
+                        let t = i as f32 / steps as f32;
+                        let ang = a1_start + (a1_end - a1_start) * t;
+                        let pt = Point::new(cx + r1 * ang.cos(), cy + r1 * ang.sin());
+                        if i == 0 {
+                            b.move_to(pt);
+                        } else {
+                            b.line_to(pt);
+                        }
+                    }
+                    for i in 1..=steps {
+                        let t = i as f32 / steps as f32;
+                        let ang = a2_start + (a2_end - a2_start) * t;
+                        b.line_to(Point::new(cx2 + r2 * ang.cos(), cy2 + r2 * ang.sin()));
+                    }
+                    b.close();
+                });
+                frame.fill(&crescent, self.color);
+            }
+        }
+
+        vec![frame.into_geometry()]
     }
 }
 

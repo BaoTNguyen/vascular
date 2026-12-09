@@ -3,6 +3,7 @@ use std::time::Duration;
 use iced::alignment::Horizontal;
 use iced::widget::{
     Column, Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+    tooltip,
 };
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use tokio::sync::mpsc;
@@ -11,7 +12,7 @@ use crate::client::PlexusClient;
 use crate::models::{FleetSnapshot, GoalRow, QueuedTurn, RexHandoffReply, RunDetail, RunRow};
 use crate::sparkline::HealthSparkline;
 use crate::state::{DashboardState, DrawerTab, FleetFilter, Lens};
-use crate::theme::{self, Palette};
+use crate::theme::{self, Palette, ThemeIcon};
 
 #[derive(Clone, Debug)]
 pub enum Message {
@@ -783,11 +784,22 @@ impl VascularApp {
             p.ok
         };
 
-        let right = row![
-            button(text(self.state.theme_schedule.button_label()).size(12))
-                .padding([5, 10])
+        let theme_icon_btn = tooltip(
+            button(ThemeIcon::new(self.state.theme_schedule.active_mode(), p.accent).view())
+                .padding([6, 8])
                 .style(theme::matte_btn(p))
                 .on_press(Message::ToggleTheme),
+            container(
+                text(self.state.theme_schedule.tooltip_label())
+                    .size(11)
+                    .color(p.text_strong),
+            )
+            .padding([5, 9])
+            .style(theme::card_style(p)),
+            tooltip::Position::Bottom,
+        );
+
+        let right = row![
             button(
                 text(if self.state.briefing_open {
                     "Hide Briefing"
@@ -822,6 +834,7 @@ impl VascularApp {
                 .padding([5, 9])
                 .style(theme::chip_btn(p))
                 .on_press(Message::Refresh),
+            theme_icon_btn,
         ]
         .spacing(8)
         .align_y(Alignment::Center);
