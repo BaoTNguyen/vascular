@@ -294,11 +294,71 @@ export interface SeatQuotaRow {
 	note?: string;
 }
 
+let quotaCache: { at: number; rows: SeatQuotaRow[] } | null = null;
+
+function pollSingleProvider(bin: string, provider: { id: string; label: string }): Promise<SeatQuotaRow> {
+	return new Promise((resolve) => {
+		execFile(
+			bin,
+			["usage", "--provider", provider.id, "--json-only"],
+			{ timeout: 10_000, maxBuffer: 1024 * 1024 },
+			(_err, stdout) => {
+				const raw = stdout.trim();
+				if (!raw) {
+					resolve({
+						provider: provider.id,
+						label: provider.label,
+						remainingPct: null,
+						resetsIn: null,
+						available: false,
+						note: "session inactive",
+					});
+					return;
+				}
+				try {
+					const doc = JSON.parse(raw);
+					const entry = (Array.isArray(doc) ? doc[0] : doc) as Record<string, unknown> | undefined;
+					const usage = (entry?.usage ?? {}) as Record<string, unknown>;
+					const bucket = ((usage.primary ?? usage.secondary) ?? {}) as Record<string, unknown>;
+					const usedPct = typeof bucket.usedPercent === "number" ? bucket.usedPercent : null;
+					const remainingPct = usedPct !== null ? Math.max(0, Math.min(100, Math.round(100 - usedPct))) : null;
+					const resetsIn =
+						typeof bucket.resetDescription === "string"
+							? bucket.resetDescription
+							: typeof bucket.resetsAt === "string"
+								? bucket.resetsAt
+								: null;
+					resolve({
+						provider: provider.id,
+						label: provider.label,
+						remainingPct,
+						resetsIn,
+						available: remainingPct !== null,
+						note: remainingPct === null ? "session inactive" : undefined,
+					});
+				} catch {
+					resolve({
+						provider: provider.id,
+						label: provider.label,
+						remainingPct: null,
+						resetsIn: null,
+						available: false,
+						note: "parse unavailable",
+					});
+				}
+			},
+		);
+	});
+}
+
 /**
- * Polls live cloud-seat quotas via `codexbar usage --json-only` (if installed).
- * Local models are strictly excluded since they have zero subscription quota limits.
+ * Polls live cloud-seat quotas via `codexbar usage --provider <id> --json-only` in parallel
+ * with a 30s cache. Local models are strictly excluded since they have zero quota limits.
  */
 export async function pollCodexBarQuotas(binOverride?: string): Promise<SeatQuotaRow[]> {
+	if (!binOverride && quotaCache && Date.now() - quotaCache.at < 30_000) {
+		return quotaCache.rows;
+	}
 	const bin =
 		binOverride ??
 		resolveExecutableOnPath("codexbar") ??
@@ -322,55 +382,9 @@ export async function pollCodexBarQuotas(binOverride?: string): Promise<SeatQuot
 		}));
 	}
 
-	const raw = await new Promise<string | null>((resolve) => {
-		execFile(bin, ["usage", "--json-only"], { timeout: 12_000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
-			if (err || !stdout.trim()) resolve(null);
-			else resolve(stdout.trim());
-		});
-	});
-
-	if (!raw) {
-		return providers.map((p) => ({
-			provider: p.id,
-			label: p.label,
-			remainingPct: null,
-			resetsIn: null,
-			available: false,
-			note: "quota poll unavailable",
-		}));
-	}
-
-	let parsed: unknown[] = [];
-	try {
-		const doc = JSON.parse(raw);
-		parsed = Array.isArray(doc) ? doc : [doc];
-	} catch {
-		parsed = [];
-	}
-
-	return providers.map((p) => {
-		const entry = parsed.find(
-			(item) => typeof item === "object" && item !== null && String((item as Record<string, unknown>).provider ?? "").toLowerCase() === p.id,
-		) as Record<string, unknown> | undefined;
-		const usage = (entry?.usage ?? {}) as Record<string, unknown>;
-		const primary = (usage.primary ?? {}) as Record<string, unknown>;
-		const usedPct = typeof primary.usedPercent === "number" ? primary.usedPercent : null;
-		const remainingPct = usedPct !== null ? Math.max(0, Math.min(100, Math.round(100 - usedPct))) : null;
-		const resetsIn =
-			typeof primary.resetDescription === "string"
-				? primary.resetDescription
-				: typeof primary.resetsAt === "string"
-					? primary.resetsAt
-					: null;
-		return {
-			provider: p.id,
-			label: p.label,
-			remainingPct,
-			resetsIn,
-			available: remainingPct !== null,
-			note: remainingPct === null ? "session inactive" : undefined,
-		};
-	});
+	const rows = await Promise.all(providers.map((p) => pollSingleProvider(bin, p)));
+	if (!binOverride) quotaCache = { at: Date.now(), rows };
+	return rows;
 }
 
 export interface RiskGateInput {
