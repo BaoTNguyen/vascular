@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomBytes, verify as cryptoVerify, type KeyObject } from "node:crypto";
 import type pg from "pg";
 import type { ControlPlane } from "./control-plane.ts";
+import { handleExtendedApiRoute } from "./api-extended.ts";
 import type { PulseClient } from "./pulse.ts";
 
 export interface QualitySnapshotPoint {
@@ -332,6 +333,7 @@ export async function startManagerServer(opts: {
 	pulse: PulseClient;
 	approvals: PasskeyApprovalStore;
 	controlPlane?: ControlPlane;
+	defaultWorkdir?: string;
 	host?: string;
 	port?: number;
 	stallThresholdMs?: number;
@@ -483,6 +485,18 @@ export async function startManagerServer(opts: {
 					payload: { approval_id: id, user_id: String(body.user_id ?? "") },
 				});
 				sendJson(res, 200, { ok: true, approval_id: id });
+				return;
+			}
+			if (
+				await handleExtendedApiRoute(req, res, url, {
+					pool: opts.pool,
+					pulse: opts.pulse,
+					controlPlane: opts.controlPlane,
+					defaultWorkdir: opts.defaultWorkdir ?? process.cwd(),
+					readJsonBody,
+					sendJson,
+				})
+			) {
 				return;
 			}
 			if (opts.controlPlane && (await handleControlPlaneRoute(req, res, url, opts.controlPlane))) {

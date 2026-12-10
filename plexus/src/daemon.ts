@@ -147,6 +147,7 @@ async function main() {
 		pulse,
 		approvals,
 		controlPlane,
+		defaultWorkdir: workdir,
 		host,
 		port,
 	});

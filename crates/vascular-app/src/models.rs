@@ -229,6 +229,264 @@ pub struct SseFrame {
     pub data: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ModelCostRow {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub seat: String,
+    #[serde(rename = "inTokens", default)]
+    pub in_tokens: f64,
+    #[serde(rename = "cachedTokens", default)]
+    pub cached_tokens: f64,
+    #[serde(rename = "outTokens", default)]
+    pub out_tokens: f64,
+    #[serde(rename = "inRatePerM", default)]
+    pub in_rate_per_m: f64,
+    #[serde(rename = "outRatePerM", default)]
+    pub out_rate_per_m: f64,
+    #[serde(rename = "tokenEqUsd", default)]
+    pub token_eq_usd: f64,
+    #[serde(rename = "realApiUsd", default)]
+    pub real_api_usd: f64,
+    #[serde(rename = "totalUsd", default)]
+    pub total_usd: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CodeQualityMetricRow {
+    #[serde(default)]
+    pub metric: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CodeQualitySummary {
+    #[serde(default)]
+    pub headline: String,
+    #[serde(rename = "goodCount", default)]
+    pub good_count: usize,
+    #[serde(rename = "warnCount", default)]
+    pub warn_count: usize,
+    #[serde(rename = "badCount", default)]
+    pub bad_count: usize,
+    #[serde(default)]
+    pub rows: Vec<CodeQualityMetricRow>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LiveOperationsMetrics {
+    #[serde(default)]
+    pub project: String,
+    #[serde(rename = "generatedAt", default)]
+    pub generated_at: String,
+    #[serde(rename = "tokenEquivalentCostUsd", default)]
+    pub token_equivalent_cost_usd: f64,
+    #[serde(rename = "realApiSpendUsd", default)]
+    pub real_api_spend_usd: f64,
+    #[serde(rename = "hasRealApiSpend", default)]
+    pub has_real_api_spend: bool,
+    #[serde(rename = "totalTokens", default)]
+    pub total_tokens: f64,
+    #[serde(rename = "cloudInputTokens", default)]
+    pub cloud_input_tokens: f64,
+    #[serde(rename = "cloudCachedTokens", default)]
+    pub cloud_cached_tokens: f64,
+    #[serde(rename = "cloudOutputTokens", default)]
+    pub cloud_output_tokens: f64,
+    #[serde(rename = "localFreeTokens", default)]
+    pub local_free_tokens: f64,
+    #[serde(rename = "localFreeSharePct", default)]
+    pub local_free_share_pct: u32,
+    #[serde(rename = "totalRuns", default)]
+    pub total_runs: usize,
+    #[serde(rename = "completedRuns", default)]
+    pub completed_runs: usize,
+    #[serde(rename = "failedRuns", default)]
+    pub failed_runs: usize,
+    #[serde(rename = "runSuccessRatePct", default)]
+    pub run_success_rate_pct: u32,
+    #[serde(rename = "wastedTokenPct", default)]
+    pub wasted_token_pct: f64,
+    #[serde(rename = "modelBreakdown", default)]
+    pub model_breakdown: Vec<ModelCostRow>,
+    #[serde(rename = "codeQuality", default)]
+    pub code_quality: CodeQualitySummary,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SeatQuotaRow {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(rename = "remainingPct")]
+    pub remaining_pct: Option<u32>,
+    #[serde(rename = "resetsIn")]
+    pub resets_in: Option<String>,
+    #[serde(default)]
+    pub available: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EditorDescriptor {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub kind: String,
+}
+
+impl std::fmt::Display for EditorDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.available {
+            write!(f, "{}", self.label)
+        } else {
+            write!(f, "{} (not installed)", self.label)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditorLaunchReply {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(rename = "editorId", default)]
+    pub editor_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(rename = "worktreePath", default)]
+    pub worktree_path: String,
+    pub pid: Option<u32>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RegisteredProject {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub repo_path: String,
+    #[serde(default)]
+    pub default_branch: String,
+    #[serde(default)]
+    pub symbol_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunDiffFile {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub added: usize,
+    #[serde(default)]
+    pub removed: usize,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    #[serde(rename = "hunkDiff", default)]
+    pub hunk_diff: String,
+    #[serde(rename = "fullContextDiff", default)]
+    pub full_context_diff: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunDiffReply {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub worktree: String,
+    #[serde(default)]
+    pub files: Vec<RunDiffFile>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EvalExperimentRow {
+    #[serde(default)]
+    pub experiment_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub eval_type: String,
+    #[serde(default)]
+    pub arm_a_label: String,
+    #[serde(default)]
+    pub arm_b_label: String,
+    #[serde(default)]
+    pub metrics: Value,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TaskSnapshotRow {
+    #[serde(default)]
+    pub snapshot_id: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub base_commit_sha: String,
+    #[serde(default)]
+    pub goal_spec: String,
+    #[serde(default)]
+    pub arteries_as_of_ts: String,
+    #[serde(default)]
+    pub outcome: String,
+    pub risk_label: Option<String>,
+    #[serde(default)]
+    pub golden: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FileLeaseRow {
+    #[serde(default)]
+    pub lease_id: i64,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LabOverview {
+    #[serde(default)]
+    pub experiments: Vec<EvalExperimentRow>,
+    #[serde(default)]
+    pub snapshots: Vec<TaskSnapshotRow>,
+    #[serde(rename = "failureTaxonomy", default)]
+    pub failure_taxonomy: std::collections::BTreeMap<String, usize>,
+    #[serde(rename = "riskLabelsCollected", default)]
+    pub risk_labels_collected: usize,
+    #[serde(rename = "riskLabelTarget", default)]
+    pub risk_label_target: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FleetSnapshot {
     pub briefing: MorningBriefing,
@@ -237,4 +495,10 @@ pub struct FleetSnapshot {
     pub code_health: CodeHealthReport,
     pub ledger: LedgerState,
     pub chief_messages: Vec<ChiefMessage>,
+    pub metrics: LiveOperationsMetrics,
+    pub quotas: Vec<SeatQuotaRow>,
+    pub editors: Vec<EditorDescriptor>,
+    pub projects: Vec<RegisteredProject>,
+    pub leases: Vec<FileLeaseRow>,
+    pub lab: LabOverview,
 }

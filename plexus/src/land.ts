@@ -21,6 +21,7 @@ export type LandResult =
 	| { status: "landed"; commitSha: string; alreadyLanded: false }
 	| { status: "already_landed"; commitSha: string; alreadyLanded: true }
 	| { status: "conflict"; conflictingFiles: string[] }
+	| { status: "held_by_lease"; heldFiles: string[]; holderRunId: string; holderOwner: string }
 	| { status: "check_failed"; reason: string };
 
 function gitExec(cwd: string, args: string[], envExtra?: Record<string, string>): string {
@@ -76,6 +77,41 @@ export async function landBranch(
 		gitExec(workDir, ["config", "user.name", "vascular-lander"]);
 		gitExec(workDir, ["config", "user.email", "lander@vascular.invalid"]);
 		gitExec(workDir, ["checkout", "-q", "-B", "landing", `origin/${req.branch}`]);
+
+		// Soft File-Scope Lease Hold: pause landing if an engineer actively holds an Editor/Rex lease on any touched file.
+		let touchedFiles: string[] = [];
+		try {
+			touchedFiles = gitExec(workDir, ["diff", "--name-only", "origin/main...HEAD"])
+				.split("\n")
+				.map((s) => s.trim())
+				.filter(Boolean);
+		} catch {
+			touchedFiles = [];
+		}
+		const leaseCheck = await pulse.checkFileLeaseConflict(req.project, req.runId, touchedFiles);
+		if (leaseCheck.conflict && leaseCheck.holder) {
+			await pulse.emit({
+				ts: new Date().toISOString(),
+				source: "plexus",
+				kind: "land.held_by_lease",
+				project: req.project,
+				run_id: req.runId,
+				vascular_commit: vascularCommit,
+				payload: {
+					branch: req.branch,
+					held_files: leaseCheck.heldFiles,
+					holder_run_id: leaseCheck.holder.run_id,
+					holder_owner: leaseCheck.holder.owner,
+					holder_mode: leaseCheck.holder.mode,
+				},
+			});
+			return {
+				status: "held_by_lease",
+				heldFiles: leaseCheck.heldFiles,
+				holderRunId: leaseCheck.holder.run_id,
+				holderOwner: leaseCheck.holder.owner,
+			};
+		}
 
 		try {
 			gitExec(workDir, ["rebase", "-q", "origin/main"]);

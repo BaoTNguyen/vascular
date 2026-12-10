@@ -198,6 +198,139 @@ pub fn current_local_hour() -> u32 {
     chrono::Local::now().hour()
 }
 
+/// Crisp vector navigation icons drawn with `iced::widget::canvas`
+/// (Head/Chief, Dashboard/Ops, Flask/Lab, Sidebar, Swap).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NavGlyph {
+    Head,
+    Dashboard,
+    Flask,
+    Sidebar,
+    Swap,
+}
+
+pub struct NavIcon {
+    glyph: NavGlyph,
+    color: Color,
+}
+
+impl NavIcon {
+    pub fn new(glyph: NavGlyph, color: Color) -> Self {
+        Self { glyph, color }
+    }
+
+    pub fn view<'a, Message: 'a>(self) -> Element<'a, Message> {
+        Canvas::new(self)
+            .width(Length::Fixed(16.0))
+            .height(Length::Fixed(16.0))
+            .into()
+    }
+}
+
+impl<Message> canvas::Program<Message> for NavIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let stroke = Stroke::default()
+            .with_color(self.color)
+            .with_width(1.5)
+            .with_line_cap(LineCap::Round);
+
+        match self.glyph {
+            NavGlyph::Head => {
+                frame.stroke(&Path::circle(Point::new(8.0, 5.5), 2.8), stroke);
+                let shoulders = Path::new(|b| {
+                    b.move_to(Point::new(3.0, 14.0));
+                    b.quadratic_curve_to(Point::new(8.0, 9.2), Point::new(13.0, 14.0));
+                });
+                frame.stroke(&shoulders, stroke);
+            }
+            NavGlyph::Dashboard => {
+                let outer = Path::rounded_rectangle(
+                    Point::new(2.0, 2.5),
+                    iced::Size::new(12.0, 11.0),
+                    2.0.into(),
+                );
+                frame.stroke(&outer, stroke);
+                frame.stroke(
+                    &Path::line(Point::new(2.0, 6.2), Point::new(14.0, 6.2)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(6.8, 6.2), Point::new(6.8, 13.5)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(9.5, 11.4), Point::new(9.5, 9.6)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(11.8, 11.4), Point::new(11.8, 8.2)),
+                    stroke,
+                );
+            }
+            NavGlyph::Flask => {
+                frame.stroke(
+                    &Path::line(Point::new(5.8, 2.2), Point::new(10.2, 2.2)),
+                    stroke,
+                );
+                let body = Path::new(|b| {
+                    b.move_to(Point::new(6.6, 2.2));
+                    b.line_to(Point::new(6.6, 6.4));
+                    b.line_to(Point::new(3.0, 13.4));
+                    b.line_to(Point::new(13.0, 13.4));
+                    b.line_to(Point::new(9.4, 6.4));
+                    b.line_to(Point::new(9.4, 2.2));
+                });
+                frame.stroke(&body, stroke);
+                frame.stroke(
+                    &Path::line(Point::new(4.8, 10.4), Point::new(11.2, 10.4)),
+                    stroke,
+                );
+            }
+            NavGlyph::Sidebar => {
+                let outer = Path::rounded_rectangle(
+                    Point::new(2.0, 2.5),
+                    iced::Size::new(12.0, 11.0),
+                    2.0.into(),
+                );
+                frame.stroke(&outer, stroke);
+                frame.stroke(
+                    &Path::line(Point::new(6.0, 2.5), Point::new(6.0, 13.5)),
+                    stroke,
+                );
+            }
+            NavGlyph::Swap => {
+                frame.stroke(
+                    &Path::line(Point::new(2.5, 8.0), Point::new(13.5, 8.0)),
+                    stroke,
+                );
+                let left = Path::new(|b| {
+                    b.move_to(Point::new(5.2, 5.2));
+                    b.line_to(Point::new(2.4, 8.0));
+                    b.line_to(Point::new(5.2, 10.8));
+                });
+                let right = Path::new(|b| {
+                    b.move_to(Point::new(10.8, 5.2));
+                    b.line_to(Point::new(13.6, 8.0));
+                    b.line_to(Point::new(10.8, 10.8));
+                });
+                frame.stroke(&left, stroke);
+                frame.stroke(&right, stroke);
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
 /// Glare-free matte color tokens for both Day (Midnight Velvet) and Night (Modern Charcoal).
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -503,6 +636,25 @@ pub fn pill_style(bg: Color, fg: Color, border: Color) -> impl Fn(&Theme) -> con
             width: 1.0,
             radius: 999.0.into(),
         },
+        ..Default::default()
+    }
+}
+
+pub fn soft_pill_style(bg: Color, border: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn divider_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.border)),
         ..Default::default()
     }
 }

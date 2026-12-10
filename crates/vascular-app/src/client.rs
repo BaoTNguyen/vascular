@@ -5,8 +5,10 @@ use tokio::sync::mpsc;
 
 use crate::error::{AppError, Result};
 use crate::models::{
-    ChiefMessage, CodeHealthReport, FleetSnapshot, GoalRow, LedgerState, MorningBriefing,
-    QueuedTurn, RexHandoffReply, RunDetail, RunRow, SseFrame,
+    ChiefMessage, CodeHealthReport, EditorDescriptor, EditorLaunchReply, FileLeaseRow,
+    FleetSnapshot, GoalRow, LabOverview, LedgerState, LiveOperationsMetrics, MorningBriefing,
+    QueuedTurn, RegisteredProject, RexHandoffReply, RunDetail, RunDiffReply, RunRow, SeatQuotaRow,
+    SseFrame,
 };
 
 #[derive(Clone)]
@@ -60,10 +62,37 @@ impl PlexusClient {
         struct ChiefWrap {
             messages: Vec<ChiefMessage>,
         }
+        #[derive(serde::Deserialize, Default)]
+        struct QuotasWrap {
+            #[serde(default)]
+            quotas: Vec<SeatQuotaRow>,
+        }
+        #[derive(serde::Deserialize, Default)]
+        struct EditorsWrap {
+            #[serde(default)]
+            editors: Vec<EditorDescriptor>,
+        }
+        #[derive(serde::Deserialize, Default)]
+        struct ProjectsWrap {
+            #[serde(default)]
+            projects: Vec<RegisteredProject>,
+        }
+        #[derive(serde::Deserialize, Default)]
+        struct LeasesWrap {
+            #[serde(default)]
+            leases: Vec<FileLeaseRow>,
+        }
 
-        let briefing_path = format!("/api/briefing?project={project}");
-        let health_path = format!("/api/code-health/{project}");
-        let ledger_path = format!("/api/ledger?project={project}");
+        let health_proj = if project == "all" {
+            "vascular"
+        } else {
+            project
+        };
+        let briefing_path = format!("/api/briefing?project={health_proj}");
+        let health_path = format!("/api/code-health/{health_proj}");
+        let ledger_path = format!("/api/ledger?project={health_proj}");
+        let metrics_path = format!("/api/metrics?project={project}");
+        let lab_path = format!("/api/lab/overview?project={project}");
         let (briefing, goals, runs, code_health, ledger, chief) = tokio::try_join!(
             self.get_json::<MorningBriefing>(&briefing_path),
             self.get_json::<GoalsWrap>("/api/goals"),
@@ -73,6 +102,16 @@ impl PlexusClient {
             self.get_json::<ChiefWrap>("/api/chief/messages?thread_id=default"),
         )?;
 
+        // Extended endpoints are fetched concurrently with graceful fallback so older daemons still connect.
+        let (metrics, quotas, editors, projects, leases, lab) = tokio::join!(
+            self.get_json::<LiveOperationsMetrics>(&metrics_path),
+            self.get_json::<QuotasWrap>("/api/quotas"),
+            self.get_json::<EditorsWrap>("/api/editors"),
+            self.get_json::<ProjectsWrap>("/api/projects"),
+            self.get_json::<LeasesWrap>("/api/leases"),
+            self.get_json::<LabOverview>(&lab_path),
+        );
+
         Ok(FleetSnapshot {
             briefing,
             goals: goals.goals,
@@ -80,21 +119,77 @@ impl PlexusClient {
             code_health,
             ledger,
             chief_messages: chief.messages,
+            metrics: metrics.unwrap_or_default(),
+            quotas: quotas.map(|w| w.quotas).unwrap_or_default(),
+            editors: editors.map(|w| w.editors).unwrap_or_default(),
+            projects: projects.map(|w| w.projects).unwrap_or_default(),
+            leases: leases.map(|w| w.leases).unwrap_or_default(),
+            lab: lab.unwrap_or_default(),
         })
     }
 
-    pub async fn fetch_run_detail(&self, run_id: &str) -> Result<(RunDetail, Vec<QueuedTurn>)> {
+    pub async fn fetch_run_detail(
+        &self,
+        run_id: &str,
+    ) -> Result<(RunDetail, Vec<QueuedTurn>, RunDiffReply)> {
         #[derive(serde::Deserialize)]
         struct QueueWrap {
             items: Vec<QueuedTurn>,
         }
         let run_path = format!("/api/runs/{run_id}");
         let queue_path = format!("/api/runs/{run_id}/queue");
+        let diff_path = format!("/api/runs/{run_id}/diff");
         let (detail, queue) = tokio::try_join!(
             self.get_json::<RunDetail>(&run_path),
             self.get_json::<QueueWrap>(&queue_path),
         )?;
-        Ok((detail, queue.items))
+        let diff = self
+            .get_json::<RunDiffReply>(&diff_path)
+            .await
+            .unwrap_or_default();
+        Ok((detail, queue.items, diff))
+    }
+
+    pub async fn open_in_editor(
+        &self,
+        run_id: &str,
+        editor_id: &str,
+        target_file: Option<&str>,
+    ) -> Result<EditorLaunchReply> {
+        let mut body = json!({ "editor_id": editor_id });
+        if let Some(f) = target_file {
+            body["target_file"] = json!(f);
+        }
+        self.post_json(&format!("/api/runs/{run_id}/editor/open"), &body)
+            .await
+    }
+
+    pub async fn return_from_editor(&self, run_id: &str) -> Result<Value> {
+        self.post_json(&format!("/api/runs/{run_id}/editor/return"), &json!({}))
+            .await
+    }
+
+    pub async fn return_from_rex(&self, run_id: &str) -> Result<Value> {
+        self.post_json(&format!("/api/runs/{run_id}/rex/return"), &json!({}))
+            .await
+    }
+
+    pub async fn register_project(&self, repo_path: &str, name: Option<&str>) -> Result<Value> {
+        let mut body = json!({ "repo_path": repo_path });
+        if let Some(n) = name
+            && !n.trim().is_empty()
+        {
+            body["name"] = json!(n.trim());
+        }
+        self.post_json("/api/projects", &body).await
+    }
+
+    pub async fn set_snapshot_golden(&self, snapshot_id: &str, golden: bool) -> Result<Value> {
+        self.post_json(
+            &format!("/api/lab/snapshots/{snapshot_id}/golden"),
+            &json!({ "golden": golden }),
+        )
+        .await
     }
 
     pub async fn send_chief_message(&self, project: &str, message: &str) -> Result<Value> {

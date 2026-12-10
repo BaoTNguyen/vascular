@@ -289,6 +289,29 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 
 	return async (goal: GoalRow): Promise<GoalDispatchOutcome> => {
 		const orderedResults: MilestoneResult[] = [];
+		let baseCommitSha = "HEAD";
+		try {
+			baseCommitSha = execFileSync("git", ["-C", opts.workdir, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+			}).trim();
+		} catch {
+			// Non-git test workdir fallback.
+		}
+		await opts.pulse
+			.recordTaskSnapshot({
+				snapshotId: `snap-${goal.goal_id}`,
+				runId: goal.goal_id,
+				goalId: goal.goal_id,
+				project: goal.project,
+				repoPath: opts.workdir,
+				baseCommitSha,
+				goalSpec: goal.spec,
+				milestonesDag: goal.milestones,
+				sandboxImageDigest: opts.image ?? opts.routing.defaultImage,
+				outcome: "running",
+			})
+			.catch(() => {});
 
 		try {
 			const resultMap = await executeMilestoneGraph(
@@ -366,6 +389,22 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 							},
 						});
 
+						await opts.pulse.emitModelTrace({
+							kind: "model.request",
+							project: goal.project,
+							runId: goal.goal_id,
+							seatId,
+							model: seatCfg.model ?? seatId,
+							attempt,
+							payload: {
+								goal_id: goal.goal_id,
+								milestone_id: node.id,
+								tier,
+								role,
+								reviewer_candidates: reviewerCandidates,
+							},
+						});
+
 						let execRes: MilestoneExecutionResult;
 						try {
 							if (opts.milestoneExecutor) {
@@ -424,7 +463,9 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 										const reason =
 											landRes.status === "conflict"
 												? `merge conflict in ${landRes.conflictingFiles.join(", ")}`
-												: landRes.reason;
+												: landRes.status === "held_by_lease"
+													? `landing held by human lease (${landRes.holderOwner} on ${landRes.heldFiles.join(", ")})`
+													: landRes.reason;
 										throw new Error(reason);
 									}
 								}
@@ -519,11 +560,13 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 				maxParallel,
 			);
 
+			await opts.pulse.updateTaskSnapshotOutcome(goal.goal_id, { outcome: "completed" }).catch(() => {});
 			return {
 				ok: true,
 				milestoneResults: [...resultMap.values()],
 			};
 		} catch (err) {
+			await opts.pulse.updateTaskSnapshotOutcome(goal.goal_id, { outcome: "failed" }).catch(() => {});
 			return {
 				ok: false,
 				milestoneResults: orderedResults,

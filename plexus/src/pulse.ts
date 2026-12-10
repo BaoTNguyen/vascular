@@ -32,8 +32,74 @@ export interface PulseRunRow {
 	writer_owner: string | null;
 	writer_since: string | null;
 	tokens_in: number;
+	tokens_cached?: number;
 	tokens_out: number;
 	cost_usd: number;
+}
+
+export interface TaskSnapshotRow {
+	snapshot_id: string;
+	run_id: string;
+	goal_id: string | null;
+	project: string;
+	repo_path: string;
+	base_commit_sha: string;
+	goal_spec: string;
+	milestones_dag: unknown[];
+	sandbox_image_digest: string | null;
+	kit_lock_hash: string | null;
+	arteries_as_of_ts: string;
+	outcome: string;
+	risk_label: string | null;
+	human_steer_note: string | null;
+	golden: boolean;
+	created_at: string;
+}
+
+export interface FileLeaseRow {
+	lease_id: number;
+	project: string;
+	run_id: string;
+	owner: string;
+	mode: "editor" | "rex";
+	files: string[];
+	acquired_at: string;
+	released_at: string | null;
+}
+
+export interface RegisteredProjectRow {
+	project_id: string;
+	name: string;
+	repo_path: string;
+	default_branch: string;
+	registered_at: string;
+	last_indexed_at: string | null;
+	symbol_count: number;
+}
+
+export interface KnowledgeSearchHit {
+	chunk_id: string;
+	project: string;
+	source_kind: string;
+	path: string;
+	symbol: string | null;
+	content: string;
+	score: number;
+	created_at: string;
+}
+
+export interface EvalExperimentRow {
+	experiment_id: string;
+	name: string;
+	eval_type: string;
+	arm_a_label: string;
+	arm_b_label: string;
+	config_a: Record<string, unknown>;
+	config_b: Record<string, unknown>;
+	metrics: Record<string, unknown>;
+	verdict: string;
+	status: string;
+	created_at: string;
 }
 
 export interface PulseVerdictRow {
@@ -98,6 +164,7 @@ ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS session_id TEXT;
 ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS writer_owner TEXT;
 ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS writer_since TIMESTAMPTZ;
 ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS tokens_in BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS tokens_cached BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS tokens_out BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE "${s}".runs ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS runs_status_idx ON "${s}".runs (status, updated_at DESC);
@@ -135,11 +202,78 @@ CREATE TABLE IF NOT EXISTS "${s}".seat_usage (
 	run_id TEXT NOT NULL,
 	project TEXT NOT NULL,
 	tokens_in BIGINT NOT NULL DEFAULT 0,
+	tokens_cached BIGINT NOT NULL DEFAULT 0,
 	tokens_out BIGINT NOT NULL DEFAULT 0,
 	cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
 	recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE "${s}".seat_usage ADD COLUMN IF NOT EXISTS tokens_cached BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS seat_usage_seat_ts_idx ON "${s}".seat_usage (seat_id, recorded_at DESC);
+CREATE TABLE IF NOT EXISTS "${s}".task_snapshots (
+	snapshot_id TEXT PRIMARY KEY,
+	run_id TEXT NOT NULL,
+	goal_id TEXT,
+	project TEXT NOT NULL,
+	repo_path TEXT NOT NULL,
+	base_commit_sha TEXT NOT NULL,
+	goal_spec TEXT NOT NULL,
+	milestones_dag JSONB NOT NULL DEFAULT '[]'::jsonb,
+	sandbox_image_digest TEXT,
+	kit_lock_hash TEXT,
+	arteries_as_of_ts TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	outcome TEXT NOT NULL DEFAULT 'running',
+	risk_label TEXT,
+	human_steer_note TEXT,
+	golden BOOLEAN NOT NULL DEFAULT FALSE,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS task_snapshots_project_idx ON "${s}".task_snapshots (project, created_at DESC);
+CREATE TABLE IF NOT EXISTS "${s}".file_leases (
+	lease_id BIGSERIAL PRIMARY KEY,
+	project TEXT NOT NULL,
+	run_id TEXT NOT NULL,
+	owner TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	files JSONB NOT NULL DEFAULT '[]'::jsonb,
+	acquired_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	released_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS file_leases_active_idx ON "${s}".file_leases (project, released_at);
+CREATE TABLE IF NOT EXISTS "${s}".projects (
+	project_id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	repo_path TEXT NOT NULL,
+	default_branch TEXT NOT NULL DEFAULT 'main',
+	registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	last_indexed_at TIMESTAMPTZ,
+	symbol_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS "${s}".knowledge_chunks (
+	chunk_id TEXT PRIMARY KEY,
+	project TEXT NOT NULL,
+	source_kind TEXT NOT NULL,
+	path TEXT NOT NULL,
+	symbol TEXT,
+	content TEXT NOT NULL,
+	tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', coalesce(path, '') || ' ' || coalesce(symbol, '') || ' ' || content)) STORED,
+	embedding DOUBLE PRECISION[],
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS knowledge_chunks_tsv_idx ON "${s}".knowledge_chunks USING GIN (tsv);
+CREATE INDEX IF NOT EXISTS knowledge_chunks_proj_ts_idx ON "${s}".knowledge_chunks (project, created_at DESC);
+CREATE TABLE IF NOT EXISTS "${s}".eval_experiments (
+	experiment_id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	eval_type TEXT NOT NULL,
+	arm_a_label TEXT NOT NULL,
+	arm_b_label TEXT NOT NULL,
+	config_a JSONB NOT NULL DEFAULT '{}'::jsonb,
+	config_b JSONB NOT NULL DEFAULT '{}'::jsonb,
+	metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+	verdict TEXT NOT NULL DEFAULT 'running',
+	status TEXT NOT NULL DEFAULT 'running',
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 `;
 }
 
@@ -597,7 +731,397 @@ export class PulseClient {
 		return this.#subscribeChannels(["heartd_run_done", "vascular_pulse_events"], onEvent);
 	}
 
+	async emitModelTrace(input: {
+		kind: "model.request" | "model.thinking" | "tool.call" | "tool.result" | "model.usage";
+		project: string;
+		runId: string;
+		seatId?: string;
+		model?: string;
+		attempt?: number;
+		payload: Record<string, unknown>;
+	}): Promise<EmitOutcome> {
+		return this.emit({
+			ts: new Date().toISOString(),
+			source: "plexus",
+			kind: input.kind,
+			project: input.project,
+			run_id: input.runId,
+			payload: {
+				...(input.seatId ? { seat_id: input.seatId } : {}),
+				...(input.model ? { model: input.model } : {}),
+				...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
+				...input.payload,
+			},
+		});
+	}
+
+	async recordTaskSnapshot(input: {
+		snapshotId: string;
+		runId: string;
+		goalId?: string | null;
+		project: string;
+		repoPath: string;
+		baseCommitSha: string;
+		goalSpec: string;
+		milestonesDag?: unknown[];
+		sandboxImageDigest?: string | null;
+		kitLockHash?: string | null;
+		arteriesAsOfTs?: string;
+		outcome?: string;
+	}): Promise<TaskSnapshotRow> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<TaskSnapshotRow>(
+			`INSERT INTO "${this.#schema}".task_snapshots (
+				snapshot_id, run_id, goal_id, project, repo_path, base_commit_sha, goal_spec,
+				milestones_dag, sandbox_image_digest, kit_lock_hash, arteries_as_of_ts, outcome
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, COALESCE($11::timestamptz, NOW()), $12)
+			ON CONFLICT (snapshot_id) DO UPDATE SET
+				outcome = EXCLUDED.outcome,
+				milestones_dag = EXCLUDED.milestones_dag
+			RETURNING snapshot_id, run_id, goal_id, project, repo_path, base_commit_sha, goal_spec,
+				milestones_dag, sandbox_image_digest, kit_lock_hash, arteries_as_of_ts::text,
+				outcome, risk_label, human_steer_note, golden, created_at::text`,
+			[
+				input.snapshotId,
+				input.runId,
+				input.goalId ?? null,
+				input.project,
+				input.repoPath,
+				input.baseCommitSha,
+				input.goalSpec,
+				JSON.stringify(input.milestonesDag ?? []),
+				input.sandboxImageDigest ?? null,
+				input.kitLockHash ?? null,
+				input.arteriesAsOfTs ?? null,
+				input.outcome ?? "running",
+			],
+		);
+		return res.rows[0]!;
+	}
+
+	async updateTaskSnapshotOutcome(
+		runId: string,
+		patch: { outcome?: string; riskLabel?: string; humanSteerNote?: string },
+	): Promise<void> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		await this.#pool.query(
+			`UPDATE "${this.#schema}".task_snapshots
+			 SET outcome = COALESCE($2, outcome),
+				 risk_label = COALESCE($3, risk_label),
+				 human_steer_note = COALESCE($4, human_steer_note)
+			 WHERE run_id = $1`,
+			[runId, patch.outcome ?? null, patch.riskLabel ?? null, patch.humanSteerNote ?? null],
+		);
+	}
+
+	async setTaskSnapshotGolden(snapshotId: string, golden: boolean): Promise<boolean> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query(
+			`UPDATE "${this.#schema}".task_snapshots SET golden = $2 WHERE snapshot_id = $1`,
+			[snapshotId, golden],
+		);
+		return (res.rowCount ?? 0) > 0;
+	}
+
+	async listTaskSnapshots(opts?: { project?: string; goldenOnly?: boolean; limit?: number }): Promise<TaskSnapshotRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const where: string[] = [];
+		const params: unknown[] = [];
+		if (opts?.project && opts.project !== "all") {
+			params.push(opts.project);
+			where.push(`project = $${params.length}`);
+		}
+		if (opts?.goldenOnly) where.push("golden = TRUE");
+		params.push(opts?.limit ?? 100);
+		const sqlWhere = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+		const res = await this.#pool.query<TaskSnapshotRow>(
+			`SELECT snapshot_id, run_id, goal_id, project, repo_path, base_commit_sha, goal_spec,
+				milestones_dag, sandbox_image_digest, kit_lock_hash, arteries_as_of_ts::text,
+				outcome, risk_label, human_steer_note, golden, created_at::text
+			 FROM "${this.#schema}".task_snapshots ${sqlWhere}
+			 ORDER BY created_at DESC LIMIT $${params.length}`,
+			params,
+		);
+		return res.rows;
+	}
+
+	async acquireFileLease(input: {
+		project: string;
+		runId: string;
+		owner: string;
+		mode: "editor" | "rex";
+		files: string[];
+	}): Promise<FileLeaseRow> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		await this.releaseFileLease(input.runId, input.owner);
+		const uniqueFiles = [...new Set(input.files.map((f) => f.trim()).filter(Boolean))];
+		const res = await this.#pool.query<FileLeaseRow>(
+			`INSERT INTO "${this.#schema}".file_leases (project, run_id, owner, mode, files)
+			 VALUES ($1, $2, $3, $4, $5::jsonb)
+			 RETURNING lease_id, project, run_id, owner, mode, files, acquired_at::text, released_at::text`,
+			[input.project, input.runId, input.owner, input.mode, JSON.stringify(uniqueFiles)],
+		);
+		return res.rows[0]!;
+	}
+
+	async releaseFileLease(runId: string, owner?: string): Promise<number> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = owner
+			? await this.#pool.query(
+					`UPDATE "${this.#schema}".file_leases SET released_at = NOW()
+					 WHERE run_id = $1 AND owner = $2 AND released_at IS NULL`,
+					[runId, owner],
+				)
+			: await this.#pool.query(
+					`UPDATE "${this.#schema}".file_leases SET released_at = NOW()
+					 WHERE run_id = $1 AND released_at IS NULL`,
+					[runId],
+				);
+		return res.rowCount ?? 0;
+	}
+
+	async listActiveFileLeases(project?: string): Promise<FileLeaseRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res =
+			project && project !== "all"
+				? await this.#pool.query<FileLeaseRow>(
+						`SELECT lease_id, project, run_id, owner, mode, files, acquired_at::text, released_at::text
+						 FROM "${this.#schema}".file_leases WHERE project = $1 AND released_at IS NULL
+						 ORDER BY acquired_at ASC`,
+						[project],
+					)
+				: await this.#pool.query<FileLeaseRow>(
+						`SELECT lease_id, project, run_id, owner, mode, files, acquired_at::text, released_at::text
+						 FROM "${this.#schema}".file_leases WHERE released_at IS NULL
+						 ORDER BY acquired_at ASC`,
+					);
+		return res.rows;
+	}
+
+	async checkFileLeaseConflict(
+		project: string,
+		excludeRunId: string,
+		files: string[],
+	): Promise<{ conflict: boolean; heldFiles: string[]; holder?: FileLeaseRow }> {
+		if (files.length === 0) return { conflict: false, heldFiles: [] };
+		const active = await this.listActiveFileLeases(project);
+		const targetSet = new Set(files.map((f) => f.trim()));
+		for (const lease of active) {
+			if (lease.run_id === excludeRunId) continue;
+			const leaseFiles = Array.isArray(lease.files) ? lease.files : [];
+			const overlap = leaseFiles.filter((f) => targetSet.has(f));
+			if (overlap.length > 0) {
+				return { conflict: true, heldFiles: overlap, holder: lease };
+			}
+		}
+		return { conflict: false, heldFiles: [] };
+	}
+
+	async registerProject(input: {
+		name: string;
+		repoPath: string;
+		defaultBranch?: string;
+		symbolCount?: number;
+	}): Promise<RegisteredProjectRow> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const projectId = createHash("sha256").update(input.name).digest("hex").slice(0, 16);
+		const res = await this.#pool.query<RegisteredProjectRow>(
+			`INSERT INTO "${this.#schema}".projects (project_id, name, repo_path, default_branch, last_indexed_at, symbol_count)
+			 VALUES ($1, $2, $3, $4, NOW(), $5)
+			 ON CONFLICT (name) DO UPDATE SET
+				repo_path = EXCLUDED.repo_path,
+				default_branch = EXCLUDED.default_branch,
+				last_indexed_at = NOW(),
+				symbol_count = EXCLUDED.symbol_count
+			 RETURNING project_id, name, repo_path, default_branch, registered_at::text, last_indexed_at::text, symbol_count`,
+			[projectId, input.name, input.repoPath, input.defaultBranch ?? "main", input.symbolCount ?? 0],
+		);
+		return res.rows[0]!;
+	}
+
+	async listProjects(): Promise<RegisteredProjectRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<RegisteredProjectRow>(
+			`SELECT project_id, name, repo_path, default_branch, registered_at::text, last_indexed_at::text, symbol_count
+			 FROM "${this.#schema}".projects ORDER BY name ASC`,
+		);
+		return res.rows;
+	}
+
+	async upsertKnowledgeChunks(
+		chunks: {
+			chunkId: string;
+			project: string;
+			sourceKind: "code" | "doc" | "arteries" | "ledger";
+			path: string;
+			symbol?: string | null;
+			content: string;
+			embedding?: number[] | null;
+		}[],
+	): Promise<number> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		for (const c of chunks) {
+			await this.#pool.query(
+				`INSERT INTO "${this.#schema}".knowledge_chunks (chunk_id, project, source_kind, path, symbol, content, embedding)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7)
+				 ON CONFLICT (chunk_id) DO UPDATE SET
+					content = EXCLUDED.content,
+					symbol = EXCLUDED.symbol,
+					embedding = EXCLUDED.embedding`,
+				[c.chunkId, c.project, c.sourceKind, c.path, c.symbol ?? null, c.content, c.embedding ?? null],
+			);
+		}
+		return chunks.length;
+	}
+
+	/**
+	 * Cerebras narrow-waist hybrid search: fuses Postgres FTS (`ts_rank_cd`) + cosine vector
+	 * similarity via Reciprocal Rank Fusion (`RRF k=60`), with optional `asOfTs` cutoff for
+	 * leak-free historical eval replay.
+	 */
+	async searchKnowledgeHybrid(opts: {
+		query: string;
+		project?: string;
+		queryEmbedding?: number[];
+		asOfTs?: string;
+		limit?: number;
+	}): Promise<KnowledgeSearchHit[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const limit = opts.limit ?? 10;
+		const where: string[] = [];
+		const params: unknown[] = [opts.query];
+		if (opts.project && opts.project !== "all") {
+			params.push(opts.project);
+			where.push(`project = $${params.length}`);
+		}
+		if (opts.asOfTs) {
+			params.push(opts.asOfTs);
+			where.push(`created_at <= $${params.length}::timestamptz`);
+		}
+		const sqlWhere = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+		const res = await this.#pool.query<{
+			chunk_id: string;
+			project: string;
+			source_kind: string;
+			path: string;
+			symbol: string | null;
+			content: string;
+			embedding: number[] | null;
+			fts_rank: number;
+			created_at: string;
+		}>(
+			`SELECT chunk_id, project, source_kind, path, symbol, content, embedding,
+				ts_rank_cd(tsv, plainto_tsquery('english', $1)) AS fts_rank,
+				created_at::text
+			 FROM "${this.#schema}".knowledge_chunks
+			 ${sqlWhere}
+			 ORDER BY fts_rank DESC, created_at DESC
+			 LIMIT 200`,
+			params,
+		);
+
+		const rrfK = 60;
+		const ftsOrdered = [...res.rows].sort((a, b) => Number(b.fts_rank) - Number(a.fts_rank));
+		const ftsRankMap = new Map<string, number>();
+		ftsOrdered.forEach((row, idx) => {
+			if (Number(row.fts_rank) > 0) ftsRankMap.set(row.chunk_id, idx + 1);
+		});
+
+		const vecRankMap = new Map<string, number>();
+		if (opts.queryEmbedding && opts.queryEmbedding.length > 0) {
+			const qVec = opts.queryEmbedding;
+			const scored = res.rows
+				.filter((r) => Array.isArray(r.embedding) && r.embedding.length === qVec.length)
+				.map((r) => ({ id: r.chunk_id, sim: cosineSimilarity(qVec, r.embedding!) }))
+				.sort((a, b) => b.sim - a.sim);
+			scored.forEach((s, idx) => {
+				if (s.sim > 0) vecRankMap.set(s.id, idx + 1);
+			});
+		}
+
+		const hits: KnowledgeSearchHit[] = [];
+		for (const row of res.rows) {
+			const rf = ftsRankMap.get(row.chunk_id);
+			const rv = vecRankMap.get(row.chunk_id);
+			if (rf === undefined && rv === undefined) continue;
+			const score = (rf ? 1 / (rrfK + rf) : 0) + (rv ? 1 / (rrfK + rv) : 0);
+			hits.push({
+				chunk_id: row.chunk_id,
+				project: row.project,
+				source_kind: row.source_kind,
+				path: row.path,
+				symbol: row.symbol,
+				content: row.content,
+				score,
+				created_at: row.created_at,
+			});
+		}
+		hits.sort((a, b) => b.score - a.score);
+		return hits.slice(0, limit);
+	}
+
+	async recordEvalExperiment(input: {
+		experimentId: string;
+		name: string;
+		evalType: string;
+		armALabel: string;
+		armBLabel: string;
+		configA?: Record<string, unknown>;
+		configB?: Record<string, unknown>;
+		metrics?: Record<string, unknown>;
+		verdict?: string;
+		status?: string;
+	}): Promise<EvalExperimentRow> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<EvalExperimentRow>(
+			`INSERT INTO "${this.#schema}".eval_experiments (
+				experiment_id, name, eval_type, arm_a_label, arm_b_label, config_a, config_b, metrics, verdict, status
+			) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10)
+			ON CONFLICT (experiment_id) DO UPDATE SET
+				metrics = EXCLUDED.metrics,
+				verdict = EXCLUDED.verdict,
+				status = EXCLUDED.status
+			RETURNING experiment_id, name, eval_type, arm_a_label, arm_b_label, config_a, config_b, metrics, verdict, status, created_at::text`,
+			[
+				input.experimentId,
+				input.name,
+				input.evalType,
+				input.armALabel,
+				input.armBLabel,
+				JSON.stringify(input.configA ?? {}),
+				JSON.stringify(input.configB ?? {}),
+				JSON.stringify(input.metrics ?? {}),
+				input.verdict ?? "running",
+				input.status ?? "running",
+			],
+		);
+		return res.rows[0]!;
+	}
+
+	async listEvalExperiments(limit = 50): Promise<EvalExperimentRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<EvalExperimentRow>(
+			`SELECT experiment_id, name, eval_type, arm_a_label, arm_b_label, config_a, config_b, metrics, verdict, status, created_at::text
+			 FROM "${this.#schema}".eval_experiments ORDER BY created_at DESC LIMIT $1`,
+			[limit],
+		);
+		return res.rows;
+	}
+
 	async close(): Promise<void> {
 		if (this.#pool) await this.#pool.end();
 	}
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+	let dot = 0;
+	let normA = 0;
+	let normB = 0;
+	for (let i = 0; i < a.length; i++) {
+		dot += a[i]! * b[i]!;
+		normA += a[i]! * a[i]!;
+		normB += b[i]! * b[i]!;
+	}
+	if (normA === 0 || normB === 0) return 0;
+	return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }

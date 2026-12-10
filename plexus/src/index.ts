@@ -38,3 +38,7 @@ export * from "./control-plane.ts";
 export * from "./dispatcher.ts";
 export * from "./manager.ts";
 export * from "./attack-suite.ts";
+export * from "./editors.ts";
+export * from "./metrics.ts";
+export * from "./evals.ts";
+export * from "./api-extended.ts";
