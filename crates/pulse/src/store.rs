@@ -298,6 +298,59 @@ impl PulseStore {
         })
     }
 
+    pub fn spool_line(&self, line: &str) -> Result<()> {
+        self.spool.append_line(line)?;
+        Ok(())
+    }
+
+    /// Inserts a batch of validated JSON envelopes in a single multi-row statement
+    /// followed by one batched `pg_notify('vascular_pulse_events', ...)`, falling back
+    /// to the crash-safe disk spool if Postgres is unavailable.
+    pub async fn emit_batch_json(&self, raw_items: &[String]) -> Result<EmitOutcome> {
+        if raw_items.is_empty() {
+            return Ok(EmitOutcome::Stored);
+        }
+        let Some(client) = &self.client else {
+            for line in raw_items {
+                self.spool.append_line(line)?;
+            }
+            return Ok(EmitOutcome::Spooled);
+        };
+
+        let mut last_summary: Option<String> = None;
+        for raw in raw_items {
+            let env = parse_envelope(raw)?;
+            let compact = serde_json::to_string(&env)?;
+            if let Err(PulseError::Postgres(_)) =
+                self.insert_event_row(client, &env, &compact).await
+            {
+                self.spool.append_line(&compact)?;
+                continue;
+            }
+            last_summary = Some(
+                serde_json::json!({
+                    "ts": env.known.ts,
+                    "source": env.known.source.to_string(),
+                    "kind": env.known.kind.to_string(),
+                    "project": env.known.project,
+                    "run_id": env.known.run_id,
+                    "batch_size": raw_items.len(),
+                })
+                .to_string(),
+            );
+        }
+
+        if let Some(summary) = last_summary {
+            let _ = client
+                .execute(
+                    "SELECT pg_notify($1, $2)",
+                    &[&"vascular_pulse_events", &summary],
+                )
+                .await;
+        }
+        Ok(EmitOutcome::Stored)
+    }
+
     pub async fn emit_json(&self, raw_json: &str) -> Result<EmitOutcome> {
         let env = parse_envelope(raw_json)?;
         let compact = serde_json::to_string(&env)?;

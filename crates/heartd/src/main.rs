@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use heartd::daemon::{HeartdConfig, HeartdDaemon};
+use vascular_pulse::{
+    PulseBatchConfig, PulseBatchWriter, bind_pulse_socket, serve_pulse_connection,
+};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_owned())
@@ -22,6 +25,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let socket = PathBuf::from(env_or(
         "HEARTD_SOCKET",
         &home.join("heartd.sock").to_string_lossy(),
+    ));
+    let pulse_socket = PathBuf::from(env_or(
+        "PULSE_SOCKET",
+        &home.join("pulse.sock").to_string_lossy(),
     ));
     let cfg = HeartdConfig {
         instance: env_or("VASCULAR_INSTANCE", "default"),
@@ -57,6 +64,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let daemon = HeartdDaemon::start(cfg).await?;
     let listener = HeartdDaemon::bind_socket(&socket).await?;
+    let pulse_writer =
+        PulseBatchWriter::spawn(Arc::clone(daemon.pulse()), PulseBatchConfig::default());
+    let pulse_listener = bind_pulse_socket(&pulse_socket).await?;
 
     // Background spool drain loop.
     let pulse_drain = Arc::clone(daemon.pulse());
@@ -76,11 +86,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tokio::spawn(d.serve_connection(stream));
                 }
             }
+            pulse_acc = pulse_listener.accept() => {
+                if let Ok((stream, _)) = pulse_acc {
+                    let w = pulse_writer.clone();
+                    tokio::spawn(serve_pulse_connection(stream, w));
+                }
+            }
             _ = tokio::signal::ctrl_c() => {
                 break;
             }
         }
     }
+    let _ = pulse_writer.flush().await;
     let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&pulse_socket);
     Ok(())
 }

@@ -140,7 +140,10 @@ export async function handleExtendedApiRoute(
 	}
 
 	if (method === "GET" && path === "/api/pulse/stats") {
-		ctx.sendJson(res, 200, { flush: ctx.pulse.getFlushStats() });
+		ctx.sendJson(res, 200, {
+			backend: ctx.pulse.usesRustSocket ? "rust_socket" : "ts_direct",
+			flush: await ctx.pulse.fetchFlushStats(),
+		});
 		return true;
 	}
 

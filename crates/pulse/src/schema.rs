@@ -182,12 +182,101 @@ CREATE TABLE IF NOT EXISTS "{s}".seat_usage (
     run_id TEXT NOT NULL,
     project TEXT NOT NULL,
     tokens_in BIGINT NOT NULL DEFAULT 0,
+    tokens_cached BIGINT NOT NULL DEFAULT 0,
     tokens_out BIGINT NOT NULL DEFAULT 0,
     cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
     recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE "{s}".runs ADD COLUMN IF NOT EXISTS tokens_cached BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE "{s}".seat_usage ADD COLUMN IF NOT EXISTS tokens_cached BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS seat_usage_seat_ts_idx ON "{s}".seat_usage (seat_id, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS "{s}".task_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    goal_id TEXT,
+    project TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    base_commit_sha TEXT NOT NULL,
+    goal_spec TEXT NOT NULL,
+    milestones_dag JSONB NOT NULL DEFAULT '[]'::jsonb,
+    sandbox_image_digest TEXT,
+    kit_lock_hash TEXT,
+    arteries_as_of_ts TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    outcome TEXT NOT NULL DEFAULT 'running',
+    risk_label TEXT,
+    human_steer_note TEXT,
+    golden BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS task_snapshots_project_idx ON "{s}".task_snapshots (project, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS "{s}".file_leases (
+    lease_id BIGSERIAL PRIMARY KEY,
+    project TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    files JSONB NOT NULL DEFAULT '[]'::jsonb,
+    acquired_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    released_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS file_leases_active_idx ON "{s}".file_leases (project, released_at);
+
+CREATE TABLE IF NOT EXISTS "{s}".projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    repo_path TEXT NOT NULL,
+    default_branch TEXT NOT NULL DEFAULT 'main',
+    registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_indexed_at TIMESTAMPTZ,
+    symbol_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS "{s}".knowledge_chunks (
+    chunk_id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    path TEXT NOT NULL,
+    symbol TEXT,
+    content TEXT NOT NULL,
+    tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', coalesce(path, '') || ' ' || coalesce(symbol, '') || ' ' || content)) STORED,
+    embedding DOUBLE PRECISION[],
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS knowledge_chunks_tsv_idx ON "{s}".knowledge_chunks USING GIN (tsv);
+CREATE INDEX IF NOT EXISTS knowledge_chunks_proj_ts_idx ON "{s}".knowledge_chunks (project, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS "{s}".eval_experiments (
+    experiment_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    eval_type TEXT NOT NULL,
+    arm_a_label TEXT NOT NULL,
+    arm_b_label TEXT NOT NULL,
+    config_a JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    config_b JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    metrics JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    verdict TEXT NOT NULL DEFAULT 'running',
+    status TEXT NOT NULL DEFAULT 'running',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+"#
+    )
+}
+
+/// Generates strict least-privilege SQL grants for a dedicated runtime role
+/// (e.g. `vascular_writer`) that has only SELECT/INSERT on `events` and cannot
+/// mutate rows, truncate the table, or drop immutability triggers.
+pub fn least_privilege_role_ddl(schema: &SchemaName, role: &SchemaName) -> String {
+    let s = schema.as_str();
+    let r = role.as_str();
+    format!(
+        r#"
+GRANT USAGE ON SCHEMA "{s}" TO "{r}";
+REVOKE ALL ON TABLE "{s}".events FROM "{r}";
+GRANT SELECT, INSERT ON TABLE "{s}".events TO "{r}";
+GRANT USAGE, SELECT ON SEQUENCE "{s}".events_id_seq TO "{r}";
 "#
     )
 }

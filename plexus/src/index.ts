@@ -22,6 +22,7 @@ export {
 };
 
 export * from "./pulse.ts";
+export * from "./pulse-socket.ts";
 export * from "./capillaries.ts";
 export * from "./heartd-client.ts";
 export * from "./lymph.ts";

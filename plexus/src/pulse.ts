@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { join } from "node:path";
 import pg from "pg";
 import { parseEnvelope, type Envelope } from "@vascular/contracts";
+import { PulseSocketClient } from "./pulse-socket.ts";
 
 export type EmitOutcome = "stored" | "spooled";
 
@@ -415,6 +416,7 @@ export class PulseClient {
 	readonly #schema: string;
 	readonly #home: string;
 	readonly #spoolDir: string;
+	readonly #socketClient: PulseSocketClient | null;
 	readonly #flushIntervalMs: number;
 	readonly #batchSize: number;
 	readonly #maxBufferSize: number;
@@ -426,11 +428,13 @@ export class PulseClient {
 	#batchesFlushed = 0;
 	#eventsFlushed = 0;
 	#droppedCount = 0;
+	#lastRustStats: PulseFlushStats | null = null;
 
 	constructor(options: {
 		pool?: pg.Pool | null;
 		schema?: string;
 		home: string;
+		pulseSocketPath?: string;
 		flushIntervalMs?: number;
 		batchSize?: number;
 		maxBufferSize?: number;
@@ -439,9 +443,14 @@ export class PulseClient {
 		this.#schema = assertSchemaName(options.schema ?? "pulse");
 		this.#home = options.home;
 		this.#spoolDir = join(options.home, "spool");
+		this.#socketClient = options.pulseSocketPath ? new PulseSocketClient(options.pulseSocketPath) : null;
 		this.#flushIntervalMs = options.flushIntervalMs ?? 15;
 		this.#batchSize = options.batchSize ?? 64;
 		this.#maxBufferSize = options.maxBufferSize ?? 4096;
+	}
+
+	get usesRustSocket(): boolean {
+		return this.#socketClient !== null;
 	}
 
 	get schema(): string {
@@ -461,6 +470,7 @@ export class PulseClient {
 	}
 
 	getFlushStats(): PulseFlushStats {
+		if (this.#lastRustStats) return this.#lastRustStats;
 		const sorted = [...this.#flushSamplesUs].sort((a, b) => a - b);
 		const p95Idx = sorted.length > 0 ? Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95)) : 0;
 		return {
@@ -471,6 +481,15 @@ export class PulseClient {
 			bufferedCount: this.#ringBuffer.length,
 			droppedCount: this.#droppedCount,
 		};
+	}
+
+	async fetchFlushStats(): Promise<PulseFlushStats> {
+		if (this.#socketClient) {
+			const stats = await this.#socketClient.stats();
+			this.#lastRustStats = stats;
+			return stats;
+		}
+		return this.getFlushStats();
 	}
 
 	async ensureSchema(): Promise<void> {
@@ -548,6 +567,10 @@ export class PulseClient {
 	emitBuffered(input: Envelope | string): void {
 		const raw = typeof input === "string" ? input : JSON.stringify(input);
 		const env = parseEnvelope(raw);
+		if (this.#socketClient) {
+			this.#socketClient.emitFireAndForget(env);
+			return;
+		}
 		const compact = JSON.stringify(env);
 		if (!this.#pool) {
 			this.#appendSpool(compact);
@@ -580,6 +603,11 @@ export class PulseClient {
 	 * and self-instruments monotonic `pulse.flush_us` latency.
 	 */
 	async flush(): Promise<number> {
+		if (this.#socketClient) {
+			const res = await this.#socketClient.flush();
+			this.#lastRustStats = res.stats;
+			return res.flushed;
+		}
 		if (this.#flushTimer) {
 			clearTimeout(this.#flushTimer);
 			this.#flushTimer = null;
@@ -635,6 +663,14 @@ export class PulseClient {
 		const raw = typeof input === "string" ? input : JSON.stringify(input);
 		const env = parseEnvelope(raw);
 		const compact = JSON.stringify(env);
+		if (this.#socketClient) {
+			try {
+				return await this.#socketClient.emitSync(env);
+			} catch {
+				this.#appendSpool(compact);
+				return "spooled";
+			}
+		}
 		if (!this.#pool) {
 			this.#appendSpool(compact);
 			return "spooled";
@@ -1463,6 +1499,9 @@ export class PulseClient {
 	 * and verifies both `prev_hash` linkage and `sha256(prev_hash|id|event_key|envelope::text)`.
 	 */
 	async verifyHashChain(): Promise<HashChainVerifyResult> {
+		if (this.#socketClient) {
+			return this.#socketClient.verify();
+		}
 		if (!this.#pool) throw new Error("postgres unavailable");
 		await this.flush();
 		const res = await this.#pool.query<{
@@ -1522,6 +1561,7 @@ export class PulseClient {
 
 	async close(): Promise<void> {
 		await this.flush().catch(() => {});
+		if (this.#socketClient) await this.#socketClient.close().catch(() => {});
 		if (this.#pool) await this.#pool.end();
 	}
 }

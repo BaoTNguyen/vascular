@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -248,6 +248,76 @@ test("Part 2: 4-layer Pulse immutability (trigger, least-privilege DDL, SHA-256 
 	} finally {
 		await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
 		await pulse.close();
+		rmSync(scratch, { recursive: true, force: true });
+	}
+});
+
+test("Option A: Rust heartd pulse.sock ingests 200 streamed TS spans with FIFO flush barrier and verified hash chain", async () => {
+	const heartdBin = resolve(process.cwd(), "../target/debug/heartd");
+	if (!existsSync(heartdBin)) return;
+
+	const schema = `p_rustsock_${Date.now().toString(36)}`;
+	const scratch = mkdtempSync(join(tmpdir(), "vascular-rustsock-"));
+	const home = join(scratch, "home");
+	const heartdSock = join(home, "heartd.sock");
+	const pulseSock = join(home, "pulse.sock");
+	const pool = new pg.Pool({ host: "/var/run/postgresql", database: "vascular_test", max: 6 });
+
+	const child = spawn(heartdBin, [], {
+		env: {
+			...process.env,
+			VASCULAR_HOME: home,
+			VASCULAR_PG_DSN: "host=/var/run/postgresql dbname=vascular_test",
+			VASCULAR_PULSE_SCHEMA: schema,
+			HEARTD_SOCKET: heartdSock,
+			PULSE_SOCKET: pulseSock,
+		},
+		stdio: "ignore",
+	});
+
+	let pulse: PulseClient | null = null;
+	try {
+		// Wait for Rust heartd to create pulse.sock
+		for (let i = 0; i < 100; i++) {
+			if (existsSync(pulseSock)) break;
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		assert.ok(existsSync(pulseSock), "Rust heartd must expose pulse.sock");
+
+		pulse = new PulseClient({ pool, schema, home, pulseSocketPath: pulseSock });
+		assert.equal(pulse.usesRustSocket, true);
+
+		const runId = "run-rust-sock-1";
+		const timer = new TraceTimer({ pulse, project: "vascular", runId });
+		const root = timer.startSpan("goal.span", null, { goal_id: "g-sock" });
+		for (let i = 0; i < 199; i++) {
+			const s = timer.startSpan("tool.exec", root.spanId, { step: i });
+			s.end({ step: i });
+		}
+		root.end({ ok: true });
+
+		// FIFO flush barrier guarantees all 200 spans are committed before subsequent reads
+		await pulse.flush();
+
+		const stats = await pulse.fetchFlushStats();
+		assert.equal(stats.eventsFlushed, 200);
+		assert.ok(stats.batchesFlushed >= 1);
+		assert.ok(stats.lastFlushUs > 0);
+
+		const spans = await pulse.queryTraceSpansByRun(runId);
+		assert.equal(spans.length, 200);
+
+		// Verify cryptographic hash chain via Rust pulse.sock
+		const verified = await pulse.verifyHashChain();
+		assert.equal(verified.ok, true);
+		assert.equal(verified.checkedRows, 200);
+	} finally {
+		if (pulse) await pulse.close();
+		child.kill("SIGINT");
+		await new Promise((r) => setTimeout(r, 200));
+		if (!child.killed) child.kill("SIGKILL");
+		await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+		await pool.end().catch(() => {});
 		rmSync(scratch, { recursive: true, force: true });
 	}
 });

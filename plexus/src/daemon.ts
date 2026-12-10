@@ -64,6 +64,8 @@ async function main() {
 	const host = process.env.PLEXUS_HOST ?? "127.0.0.1";
 	const port = Number(process.env.PLEXUS_PORT ?? "8787");
 	const heartdSocket = process.env.HEARTD_SOCKET ?? join(home, "heartd.sock");
+	const pulseSocketCandidate = process.env.PULSE_SOCKET ?? join(home, "pulse.sock");
+	const pulseSocketPath = existsSync(pulseSocketCandidate) ? pulseSocketCandidate : undefined;
 
 	const pgConfig: pg.PoolConfig = process.env.DATABASE_URL
 		? { connectionString: process.env.DATABASE_URL, max: 12 }
@@ -77,7 +79,7 @@ async function main() {
 	pool.on("error", (err) => {
 		console.error(JSON.stringify({ service: "plexus", event: "pg_pool_error", error: err.message }));
 	});
-	const pulse = new PulseClient({ pool, schema: pulseSchema, home });
+	const pulse = new PulseClient({ pool, schema: pulseSchema, home, pulseSocketPath });
 	const ledger = new LedgerClient(pool, ledgerSchema);
 	const heartd = new HeartdClient(heartdSocket);
 	const approvals = new PasskeyApprovalStore();

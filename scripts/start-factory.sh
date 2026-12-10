@@ -70,12 +70,14 @@ echo "[factory] starting heartd (home=$VASCULAR_HOME)..."
 PIDS+=($!)
 
 HEARTD_SOCK="$VASCULAR_HOME/heartd.sock"
+PULSE_SOCK="$VASCULAR_HOME/pulse.sock"
+export PULSE_SOCKET="$PULSE_SOCK"
 for _ in $(seq 1 100); do
-  [[ -S "$HEARTD_SOCK" ]] && break
+  [[ -S "$HEARTD_SOCK" && -S "$PULSE_SOCK" ]] && break
   sleep 0.1
 done
-if [[ ! -S "$HEARTD_SOCK" ]]; then
-  echo "[factory] error: heartd socket did not appear at $HEARTD_SOCK" >&2
+if [[ ! -S "$HEARTD_SOCK" || ! -S "$PULSE_SOCK" ]]; then
+  echo "[factory] error: heartd/pulse sockets did not appear in $VASCULAR_HOME" >&2
   exit 1
 fi
 
