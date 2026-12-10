@@ -9,12 +9,14 @@ import { discoverInstalledEditors, launchEditor, loadWorktreeGitDiff } from "./e
 import { buildLabOverview, exportTaskSnapshotsJsonl } from "./evals.ts";
 import { computeLiveOperationsMetrics, pollCodexBarQuotas } from "./metrics.ts";
 import type { PulseClient } from "./pulse.ts";
+import type { WormCheckpointerHandle } from "./pulse-worm.ts";
 import { buildPerfettoChromeTrace, classifySpanCategory, computeSpanDepths } from "./tracer.ts";
 
 export interface ExtendedApiContext {
 	pool: pg.Pool;
 	pulse: PulseClient;
 	controlPlane?: ControlPlane;
+	wormCheckpointer?: WormCheckpointerHandle;
 	defaultWorkdir: string;
 	readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
 	sendJson: (res: ServerResponse, status: number, body: unknown) => void;
@@ -150,6 +152,26 @@ export async function handleExtendedApiRoute(
 	if (method === "GET" && path === "/api/pulse/verify") {
 		const verified = await ctx.pulse.verifyHashChain();
 		ctx.sendJson(res, verified.ok ? 200 : 409, verified);
+		return true;
+	}
+
+	if (method === "POST" && path === "/api/pulse/checkpoint") {
+		if (!ctx.wormCheckpointer) {
+			ctx.sendJson(res, 503, { ok: false, error: "worm checkpointer not configured" });
+			return true;
+		}
+		const cp = await ctx.wormCheckpointer.checkpointNow();
+		ctx.sendJson(res, 200, { ok: true, checkpoint: cp, archivePath: ctx.wormCheckpointer.archivePath });
+		return true;
+	}
+
+	if (method === "GET" && path === "/api/pulse/worm/verify") {
+		if (!ctx.wormCheckpointer) {
+			ctx.sendJson(res, 503, { ok: false, error: "worm checkpointer not configured" });
+			return true;
+		}
+		const report = await ctx.wormCheckpointer.verifyNow();
+		ctx.sendJson(res, report.ok ? 200 : 409, { ...report, archivePath: ctx.wormCheckpointer.archivePath });
 		return true;
 	}
 

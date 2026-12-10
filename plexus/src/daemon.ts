@@ -13,6 +13,7 @@ import { LedgerClient } from "./ledger.ts";
 import { PasskeyApprovalStore, startManagerServer } from "./manager.ts";
 import { createSystem1HttpClassifier } from "./planner.ts";
 import { PulseClient } from "./pulse.ts";
+import { startPeriodicWormCheckpointer } from "./pulse-worm.ts";
 
 /**
  * Chief-of-Staff executor backed by the official unmodified `agy` CLI
@@ -144,11 +145,17 @@ async function main() {
 	await controlPlane.ensureSchema();
 	await ensureFactorySeatsRegistered(pulse, routing);
 
+	const wormCheckpointer = startPeriodicWormCheckpointer({
+		pulse,
+		wormDir: process.env.VASCULAR_WORM_DIR ?? join(home, "worm"),
+	});
+
 	const srv = await startManagerServer({
 		pool,
 		pulse,
 		approvals,
 		controlPlane,
+		wormCheckpointer,
 		defaultWorkdir: workdir,
 		host,
 		port,
@@ -156,6 +163,7 @@ async function main() {
 	console.log(JSON.stringify({ ok: true, service: "plexus", url: srv.url }));
 
 	const shutdown = async () => {
+		wormCheckpointer.stop();
 		await srv.close();
 		await pulse.close();
 		process.exit(0);

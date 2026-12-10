@@ -4,6 +4,7 @@ import type pg from "pg";
 import type { ControlPlane } from "./control-plane.ts";
 import { handleExtendedApiRoute } from "./api-extended.ts";
 import type { PulseClient } from "./pulse.ts";
+import type { WormCheckpointerHandle } from "./pulse-worm.ts";
 
 export interface QualitySnapshotPoint {
 	ts: string;
@@ -333,6 +334,7 @@ export async function startManagerServer(opts: {
 	pulse: PulseClient;
 	approvals: PasskeyApprovalStore;
 	controlPlane?: ControlPlane;
+	wormCheckpointer?: WormCheckpointerHandle;
 	defaultWorkdir?: string;
 	host?: string;
 	port?: number;
@@ -492,6 +494,7 @@ export async function startManagerServer(opts: {
 					pool: opts.pool,
 					pulse: opts.pulse,
 					controlPlane: opts.controlPlane,
+					wormCheckpointer: opts.wormCheckpointer,
 					defaultWorkdir: opts.defaultWorkdir ?? process.cwd(),
 					readJsonBody,
 					sendJson,

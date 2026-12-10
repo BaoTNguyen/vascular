@@ -1,11 +1,13 @@
 import {
+	createPrivateKey,
+	createPublicKey,
 	generateKeyPairSync,
 	sign as cryptoSign,
 	verify as cryptoVerify,
 	type KeyObject,
 } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { PulseClient } from "./pulse.ts";
 
 export interface SignedCheckpoint {
@@ -26,6 +28,125 @@ export interface WormVerifyResult {
 
 export function generateWormKeyPair(): { publicKey: KeyObject; privateKey: KeyObject } {
 	return generateKeyPairSync("ed25519");
+}
+
+/**
+ * Loads an existing Ed25519 checkpoint keypair from `wormDir` or creates one (`0600` private key).
+ */
+export function loadOrCreateWormKeyPair(wormDir: string): {
+	publicKey: KeyObject;
+	privateKey: KeyObject;
+	archivePath: string;
+} {
+	mkdirSync(wormDir, { recursive: true });
+	const privPath = join(wormDir, "checkpoint.key.pem");
+	const pubPath = join(wormDir, "checkpoint.pub.pem");
+	const archivePath = join(wormDir, "checkpoints.ndjson");
+
+	if (existsSync(privPath) && existsSync(pubPath)) {
+		return {
+			privateKey: createPrivateKey(readFileSync(privPath, "utf8")),
+			publicKey: createPublicKey(readFileSync(pubPath, "utf8")),
+			archivePath,
+		};
+	}
+
+	const { publicKey, privateKey } = generateWormKeyPair();
+	writeFileSync(privPath, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+	chmodSync(privPath, 0o600);
+	writeFileSync(pubPath, publicKey.export({ type: "spki", format: "pem" }), { mode: 0o644 });
+	return { publicKey, privateKey, archivePath };
+}
+
+export interface WormCheckpointerHandle {
+	checkpointNow: () => Promise<SignedCheckpoint | null>;
+	verifyNow: () => Promise<WormVerifyResult>;
+	stop: () => void;
+	archivePath: string;
+}
+
+/**
+ * Runs periodic Ed25519 WORM checkpointing on the live Pulse ledger:
+ * - Signs immediately on startup if new rows exist since the last WORM checkpoint
+ * - Re-checks periodically and signs whenever >= `eventInterval` (default 1,000) new events
+ *   have arrived OR >= `maxAgeMs` (default 6h) elapsed with new events.
+ */
+export function startPeriodicWormCheckpointer(opts: {
+	pulse: PulseClient;
+	wormDir: string;
+	eventInterval?: number;
+	checkIntervalMs?: number;
+	maxAgeMs?: number;
+}): WormCheckpointerHandle {
+	const { publicKey, privateKey, archivePath } = loadOrCreateWormKeyPair(opts.wormDir);
+	const eventInterval = opts.eventInterval ?? 1000;
+	const checkIntervalMs = opts.checkIntervalMs ?? 60_000;
+	const maxAgeMs = opts.maxAgeMs ?? 6 * 3600_000;
+
+	let lastSignedId = 0;
+	let lastSignedAt = 0;
+	if (existsSync(archivePath)) {
+		const lines = readFileSync(archivePath, "utf8")
+			.split("\n")
+			.map((l) => l.trim())
+			.filter(Boolean);
+		const lastLine = lines.at(-1);
+		if (lastLine) {
+			try {
+				const parsed = JSON.parse(lastLine) as SignedCheckpoint;
+				lastSignedId = parsed.max_id ?? 0;
+				lastSignedAt = Date.parse(parsed.ts) || 0;
+			} catch {
+				// Ignore malformed tail; verify will flag it.
+			}
+		}
+	}
+
+	const checkpointNow = async (): Promise<SignedCheckpoint | null> => {
+		const live = await opts.pulse.verifyHashChain();
+		if (!live.ok || live.headId === null || live.headId <= lastSignedId) {
+			return null;
+		}
+		const cp = await writeSignedCheckpoint({
+			pulse: opts.pulse,
+			privateKey,
+			archivePath,
+			sealReadOnly: true,
+		});
+		lastSignedId = cp.max_id;
+		lastSignedAt = Date.now();
+		return cp;
+	};
+
+	const verifyNow = async (): Promise<WormVerifyResult> =>
+		verifySignedCheckpointArchive({ archivePath, publicKey, pulse: opts.pulse });
+
+	// Initial startup checkpoint if rows exist beyond last signed checkpoint
+	void checkpointNow().catch(() => {});
+
+	const timer = setInterval(() => {
+		void (async () => {
+			try {
+				const live = await opts.pulse.verifyHashChain();
+				if (!live.ok || live.headId === null || live.headId <= lastSignedId) return;
+				const delta = live.headId - lastSignedId;
+				const age = Date.now() - lastSignedAt;
+				if (delta >= eventInterval || age >= maxAgeMs) {
+					await checkpointNow();
+				}
+			} catch {
+				// Retry on next tick.
+			}
+		})();
+	}, checkIntervalMs);
+	timer.unref();
+
+	return {
+		checkpointNow,
+		verifyNow,
+		stop: () => clearInterval(timer),
+		archivePath,
+	};
 }
 
 function canonicalCheckpointMessage(cp: Omit<SignedCheckpoint, "signature">): Buffer {
