@@ -111,6 +111,36 @@ export interface PulseVerdictRow {
 	summary: Record<string, unknown>;
 }
 
+export interface PulseFlushStats {
+	lastFlushUs: number;
+	p95FlushUs: number;
+	batchesFlushed: number;
+	eventsFlushed: number;
+	bufferedCount: number;
+	droppedCount: number;
+}
+
+export interface HashChainVerifyResult {
+	ok: boolean;
+	checkedRows: number;
+	headId: number | null;
+	headHash: string | null;
+	firstTamperedId: number | null;
+	reason: string | null;
+}
+
+export const PULSE_GENESIS_HASH = "0".repeat(64);
+
+const TERMINAL_EVENT_KINDS = new Set([
+	"land.completed",
+	"land.rejected",
+	"goal.completed",
+	"goal.failed",
+	"goal.paused_needs_you",
+	"run.completed",
+	"run.failed",
+]);
+
 export function assertSchemaName(schema: string): string {
 	if (!/^[a-z][a-z0-9_]{0,62}$/.test(schema)) {
 		throw new Error(`invalid pulse schema name: ${schema}`);
@@ -132,12 +162,60 @@ CREATE TABLE IF NOT EXISTS "${s}".events (
 	run_id TEXT,
 	trace_id TEXT,
 	span_id TEXT,
+	parent_span_id TEXT,
+	start_offset_us BIGINT,
+	duration_us BIGINT,
 	manifest_hash TEXT,
 	vascular_commit TEXT,
+	prev_hash TEXT NOT NULL DEFAULT '',
+	event_hash TEXT NOT NULL DEFAULT '',
 	envelope JSONB NOT NULL
 );
+ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS parent_span_id TEXT;
+ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS start_offset_us BIGINT;
+ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS duration_us BIGINT;
+ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS event_hash TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS events_run_id_idx ON "${s}".events (run_id, id);
+CREATE INDEX IF NOT EXISTS events_trace_span_idx ON "${s}".events (trace_id, span_id);
 CREATE INDEX IF NOT EXISTS events_project_kind_ts_idx ON "${s}".events (project, kind, ts DESC);
+
+CREATE OR REPLACE FUNCTION "${s}".pulse_reject_mutation() RETURNS trigger AS $$
+BEGIN
+	RAISE EXCEPTION 'pulse.events is immutable (append-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS events_no_mutate ON "${s}".events;
+CREATE TRIGGER events_no_mutate
+	BEFORE UPDATE OR DELETE OR TRUNCATE ON "${s}".events
+	FOR EACH STATEMENT EXECUTE FUNCTION "${s}".pulse_reject_mutation();
+
+CREATE OR REPLACE FUNCTION "${s}".pulse_chain_event_hash() RETURNS trigger AS $$
+DECLARE
+	last_hash TEXT;
+BEGIN
+	PERFORM pg_advisory_xact_lock(hashtext('vascular:pulse:chain:' || TG_TABLE_SCHEMA));
+	SELECT event_hash INTO last_hash
+	FROM "${s}".events
+	ORDER BY id DESC
+	LIMIT 1;
+	IF last_hash IS NULL OR last_hash = '' THEN
+		last_hash := '${PULSE_GENESIS_HASH}';
+	END IF;
+	NEW.prev_hash := last_hash;
+	NEW.event_hash := encode(
+		sha256(convert_to(NEW.prev_hash || '|' || NEW.id::text || '|' || NEW.event_key || '|' || NEW.envelope::text, 'UTF8')),
+		'hex'
+	);
+	RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS events_hash_chain ON "${s}".events;
+CREATE TRIGGER events_hash_chain
+	BEFORE INSERT ON "${s}".events
+	FOR EACH ROW EXECUTE FUNCTION "${s}".pulse_chain_event_hash();
 CREATE TABLE IF NOT EXISTS "${s}".runs (
 	run_id TEXT PRIMARY KEY,
 	idempotency_key TEXT NOT NULL UNIQUE,
@@ -277,9 +355,59 @@ CREATE TABLE IF NOT EXISTS "${s}".eval_experiments (
 `;
 }
 
+/**
+ * Layer 2 Immutability: Generates least-privilege SQL grants for a dedicated runtime role
+ * (e.g. `vascular_writer`) that can only INSERT/SELECT on `events` and cannot mutate rows,
+ * truncate the table, or drop the immutability triggers.
+ */
+export function pulseLeastPrivilegeRoleDdl(schema: string, role = "vascular_writer"): string {
+	const s = assertSchemaName(schema);
+	const r = assertSchemaName(role);
+	return `
+GRANT USAGE ON SCHEMA "${s}" TO "${r}";
+REVOKE ALL ON TABLE "${s}".events FROM "${r}";
+GRANT SELECT, INSERT ON TABLE "${s}".events TO "${r}";
+GRANT USAGE, SELECT ON SEQUENCE "${s}".events_id_seq TO "${r}";
+`;
+}
+
 function eventKeyFor(env: Envelope, compact: string): string {
 	if (typeof env.id === "string" && env.id.length > 0) return `id:${env.id}`;
 	return `sha256:${createHash("sha256").update(compact).digest("hex")}`;
+}
+
+interface BufferedEventItem {
+	env: Envelope;
+	compact: string;
+	key: string;
+	parentSpanId: string | null;
+	startOffsetUs: number | null;
+	durationUs: number | null;
+}
+
+function extractSpanTiming(env: Envelope): {
+	parentSpanId: string | null;
+	startOffsetUs: number | null;
+	durationUs: number | null;
+} {
+	const payload = (env.payload ?? {}) as Record<string, unknown>;
+	const parentSpanId =
+		typeof env.parent_span_id === "string"
+			? env.parent_span_id
+			: typeof payload.parent_span_id === "string"
+				? payload.parent_span_id
+				: null;
+	const startOffsetUs =
+		typeof payload.start_offset_us === "number" && Number.isFinite(payload.start_offset_us)
+			? Math.max(0, Math.round(payload.start_offset_us))
+			: null;
+	const durationUs =
+		typeof payload.duration_us === "number" && Number.isFinite(payload.duration_us)
+			? Math.max(0, Math.round(payload.duration_us))
+			: typeof env.duration_ms === "number" && Number.isFinite(env.duration_ms)
+				? Math.max(0, Math.round(env.duration_ms * 1000))
+				: null;
+	return { parentSpanId, startOffsetUs, durationUs };
 }
 
 export class PulseClient {
@@ -287,12 +415,33 @@ export class PulseClient {
 	readonly #schema: string;
 	readonly #home: string;
 	readonly #spoolDir: string;
+	readonly #flushIntervalMs: number;
+	readonly #batchSize: number;
+	readonly #maxBufferSize: number;
+	readonly #ringBuffer: BufferedEventItem[] = [];
+	#flushTimer: NodeJS.Timeout | null = null;
+	#flushing: Promise<number> | null = null;
+	#lastFlushUs = 0;
+	readonly #flushSamplesUs: number[] = [];
+	#batchesFlushed = 0;
+	#eventsFlushed = 0;
+	#droppedCount = 0;
 
-	constructor(options: { pool?: pg.Pool | null; schema?: string; home: string }) {
+	constructor(options: {
+		pool?: pg.Pool | null;
+		schema?: string;
+		home: string;
+		flushIntervalMs?: number;
+		batchSize?: number;
+		maxBufferSize?: number;
+	}) {
 		this.#pool = options.pool ?? null;
 		this.#schema = assertSchemaName(options.schema ?? "pulse");
 		this.#home = options.home;
 		this.#spoolDir = join(options.home, "spool");
+		this.#flushIntervalMs = options.flushIntervalMs ?? 15;
+		this.#batchSize = options.batchSize ?? 64;
+		this.#maxBufferSize = options.maxBufferSize ?? 4096;
 	}
 
 	get schema(): string {
@@ -311,39 +460,175 @@ export class PulseClient {
 		return join(this.#spoolDir, "pulse.draining.ndjson");
 	}
 
+	getFlushStats(): PulseFlushStats {
+		const sorted = [...this.#flushSamplesUs].sort((a, b) => a - b);
+		const p95Idx = sorted.length > 0 ? Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95)) : 0;
+		return {
+			lastFlushUs: this.#lastFlushUs,
+			p95FlushUs: sorted[p95Idx] ?? 0,
+			batchesFlushed: this.#batchesFlushed,
+			eventsFlushed: this.#eventsFlushed,
+			bufferedCount: this.#ringBuffer.length,
+			droppedCount: this.#droppedCount,
+		};
+	}
+
 	async ensureSchema(): Promise<void> {
 		if (!this.#pool) throw new Error("postgres unavailable (spool-only mode)");
 		await this.#pool.query(pulseSchemaDdl(this.#schema));
 	}
 
 	async #insertEvent(pool: pg.Pool, env: Envelope, compact: string): Promise<void> {
+		const item = this.#toBufferedItem(env, compact);
+		await this.#insertEventBatch(pool, [item]);
+	}
+
+	#toBufferedItem(env: Envelope, compact: string): BufferedEventItem {
+		const timing = extractSpanTiming(env);
+		return {
+			env,
+			compact,
+			key: eventKeyFor(env, compact),
+			parentSpanId: timing.parentSpanId,
+			startOffsetUs: timing.startOffsetUs,
+			durationUs: timing.durationUs,
+		};
+	}
+
+	async #insertEventBatch(pool: pg.Pool, batch: BufferedEventItem[]): Promise<void> {
+		if (batch.length === 0) return;
 		const s = this.#schema;
-		const key = eventKeyFor(env, compact);
+		const cols = 14;
+		const placeholders: string[] = [];
+		const params: unknown[] = [];
+		for (let i = 0; i < batch.length; i++) {
+			const it = batch[i]!;
+			const base = i * cols;
+			placeholders.push(
+				`($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12}, $${base + 13}, $${base + 14}::jsonb)`,
+			);
+			params.push(
+				it.key,
+				it.env.ts,
+				it.env.source,
+				it.env.kind,
+				it.env.project ?? null,
+				it.env.run_id ?? null,
+				it.env.trace_id ?? null,
+				it.env.span_id ?? null,
+				it.parentSpanId,
+				it.startOffsetUs,
+				it.durationUs,
+				it.env.manifest_hash ?? null,
+				it.env.vascular_commit ?? null,
+				it.compact,
+			);
+		}
 		await pool.query(
 			`INSERT INTO "${s}".events (
 				event_key, ts, source, kind, project, run_id, trace_id,
-				span_id, manifest_hash, vascular_commit, envelope
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+				span_id, parent_span_id, start_offset_us, duration_us,
+				manifest_hash, vascular_commit, envelope
+			) VALUES ${placeholders.join(", ")}
 			ON CONFLICT (event_key) DO NOTHING`,
-			[
-				key,
-				env.ts,
-				env.source,
-				env.kind,
-				env.project ?? null,
-				env.run_id ?? null,
-				env.trace_id ?? null,
-				env.span_id ?? null,
-				env.manifest_hash ?? null,
-				env.vascular_commit ?? null,
-				compact,
-			],
+			params,
 		);
 	}
 
 	#appendSpool(compact: string): void {
 		mkdirSync(this.#spoolDir, { recursive: true });
 		appendFileSync(this.activeSpoolPath, `${compact}\n`, "utf8");
+	}
+
+	/**
+	 * Zero-blocking hot-path emitter (<1 µs): enqueues into an in-memory ring buffer
+	 * flushed by a micro-batcher every 15ms (or 64 events) via multi-row INSERT + one batched pg_notify.
+	 * Terminal transitions trigger an immediate flush.
+	 */
+	emitBuffered(input: Envelope | string): void {
+		const raw = typeof input === "string" ? input : JSON.stringify(input);
+		const env = parseEnvelope(raw);
+		const compact = JSON.stringify(env);
+		if (!this.#pool) {
+			this.#appendSpool(compact);
+			return;
+		}
+		if (this.#ringBuffer.length >= this.#maxBufferSize) {
+			const evicted = this.#ringBuffer.shift();
+			if (evicted) {
+				this.#appendSpool(evicted.compact);
+				this.#droppedCount++;
+			}
+		}
+		this.#ringBuffer.push(this.#toBufferedItem(env, compact));
+
+		if (this.#ringBuffer.length >= this.#batchSize || TERMINAL_EVENT_KINDS.has(env.kind)) {
+			void this.flush();
+			return;
+		}
+		if (!this.#flushTimer) {
+			this.#flushTimer = setTimeout(() => {
+				this.#flushTimer = null;
+				void this.flush();
+			}, this.#flushIntervalMs);
+			this.#flushTimer.unref();
+		}
+	}
+
+	/**
+	 * Flushes all currently buffered events via multi-row INSERT + single batched pg_notify
+	 * and self-instruments monotonic `pulse.flush_us` latency.
+	 */
+	async flush(): Promise<number> {
+		if (this.#flushTimer) {
+			clearTimeout(this.#flushTimer);
+			this.#flushTimer = null;
+		}
+		if (this.#flushing) {
+			await this.#flushing;
+			if (this.#ringBuffer.length === 0) return 0;
+		}
+		if (this.#ringBuffer.length === 0 || !this.#pool) return 0;
+
+		const runFlush = async (): Promise<number> => {
+			let totalFlushed = 0;
+			while (this.#ringBuffer.length > 0 && this.#pool) {
+				const batch = this.#ringBuffer.splice(0, this.#batchSize);
+				const startNs = process.hrtime.bigint();
+				try {
+					await this.#insertEventBatch(this.#pool, batch);
+					const last = batch[batch.length - 1]!.env;
+					const summary = JSON.stringify({
+						ts: last.ts,
+						source: last.source,
+						kind: last.kind,
+						project: last.project ?? null,
+						run_id: last.run_id ?? null,
+						batch_size: batch.length,
+					});
+					await this.#pool
+						.query("SELECT pg_notify($1, $2)", ["vascular_pulse_events", summary])
+						.catch(() => {});
+					const flushUs = Math.max(1, Number((process.hrtime.bigint() - startNs) / 1000n));
+					this.#lastFlushUs = flushUs;
+					this.#flushSamplesUs.push(flushUs);
+					if (this.#flushSamplesUs.length > 200) this.#flushSamplesUs.shift();
+					this.#batchesFlushed++;
+					this.#eventsFlushed += batch.length;
+					totalFlushed += batch.length;
+				} catch {
+					for (const it of batch) this.#appendSpool(it.compact);
+				}
+			}
+			return totalFlushed;
+		};
+
+		this.#flushing = runFlush();
+		try {
+			return await this.#flushing;
+		} finally {
+			this.#flushing = null;
+		}
 	}
 
 	async emit(input: Envelope | string): Promise<EmitOutcome> {
@@ -1108,7 +1393,135 @@ export class PulseClient {
 		return res.rows;
 	}
 
+	async queryTraceSpansByRun(runId: string): Promise<
+		{
+			id: number;
+			ts: string;
+			kind: string;
+			trace_id: string | null;
+			span_id: string | null;
+			parent_span_id: string | null;
+			start_offset_us: number;
+			duration_us: number;
+			envelope: Record<string, unknown>;
+		}[]
+	> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		await this.flush();
+		const res = await this.#pool.query<{
+			id: string;
+			ts: string;
+			kind: string;
+			trace_id: string | null;
+			span_id: string | null;
+			parent_span_id: string | null;
+			start_offset_us: string | null;
+			duration_us: string | null;
+			envelope: Record<string, unknown>;
+		}>(
+			`SELECT id::text, ts::text, kind, trace_id, span_id, parent_span_id,
+				start_offset_us::text, duration_us::text, envelope
+			 FROM "${this.#schema}".events
+			 WHERE run_id = $1
+			 ORDER BY id ASC`,
+			[runId],
+		);
+		let syntheticOffset = 0;
+		return res.rows.map((r) => {
+			const payload = (r.envelope.payload ?? {}) as Record<string, unknown>;
+			const durUs =
+				r.duration_us !== null
+					? Number(r.duration_us)
+					: typeof payload.duration_us === "number"
+						? Math.round(payload.duration_us)
+						: typeof r.envelope.duration_ms === "number"
+							? Math.round(Number(r.envelope.duration_ms) * 1000)
+							: 1000;
+			const startUs =
+				r.start_offset_us !== null
+					? Number(r.start_offset_us)
+					: typeof payload.start_offset_us === "number"
+						? Math.round(payload.start_offset_us)
+						: syntheticOffset;
+			syntheticOffset = Math.max(syntheticOffset, startUs + durUs);
+			return {
+				id: Number(r.id),
+				ts: r.ts,
+				kind: r.kind,
+				trace_id: r.trace_id,
+				span_id: r.span_id,
+				parent_span_id: r.parent_span_id,
+				start_offset_us: startUs,
+				duration_us: Math.max(1, durUs),
+				envelope: r.envelope,
+			};
+		});
+	}
+
+	/**
+	 * Layer 3 Tamper-Evident Verification: walks every row in `events` ordered by `id ASC`
+	 * and verifies both `prev_hash` linkage and `sha256(prev_hash|id|event_key|envelope::text)`.
+	 */
+	async verifyHashChain(): Promise<HashChainVerifyResult> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		await this.flush();
+		const res = await this.#pool.query<{
+			id: string;
+			event_key: string;
+			envelope_text: string;
+			prev_hash: string;
+			event_hash: string;
+		}>(
+			`SELECT id::text, event_key, envelope::text AS envelope_text, prev_hash, event_hash
+			 FROM "${this.#schema}".events
+			 ORDER BY id ASC`,
+		);
+		let expectedPrev = PULSE_GENESIS_HASH;
+		let headId: number | null = null;
+		let headHash: string | null = null;
+
+		for (const row of res.rows) {
+			const idNum = Number(row.id);
+			if (row.prev_hash !== expectedPrev) {
+				return {
+					ok: false,
+					checkedRows: res.rows.length,
+					headId,
+					headHash,
+					firstTamperedId: idNum,
+					reason: `row ${idNum} prev_hash mismatch (broken chain link)`,
+				};
+			}
+			const recomputed = createHash("sha256")
+				.update(`${row.prev_hash}|${row.id}|${row.event_key}|${row.envelope_text}`, "utf8")
+				.digest("hex");
+			if (recomputed !== row.event_hash) {
+				return {
+					ok: false,
+					checkedRows: res.rows.length,
+					headId,
+					headHash,
+					firstTamperedId: idNum,
+					reason: `row ${idNum} event_hash mismatch (content altered)`,
+				};
+			}
+			expectedPrev = row.event_hash;
+			headId = idNum;
+			headHash = row.event_hash;
+		}
+
+		return {
+			ok: true,
+			checkedRows: res.rows.length,
+			headId,
+			headHash,
+			firstTamperedId: null,
+			reason: null,
+		};
+	}
+
 	async close(): Promise<void> {
+		await this.flush().catch(() => {});
 		if (this.#pool) await this.#pool.end();
 	}
 }

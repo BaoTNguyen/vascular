@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use crate::models::{FleetSnapshot, GoalRow, QueuedTurn, RunDetail, RunDiffReply, RunRow};
+use crate::models::{
+    FleetSnapshot, GoalRow, QueuedTurn, RunDetail, RunDiffReply, RunRow, RunTraceReply,
+};
 use crate::theme::ThemeSchedule;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +37,7 @@ pub enum LabSubTab {
 pub enum TaskRightTab {
     Logs,
     Diff,
+    FlameGraph,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,6 +91,8 @@ pub struct DashboardState {
     pub run_detail: Option<RunDetail>,
     pub run_queue: Vec<QueuedTurn>,
     pub run_diff: RunDiffReply,
+    pub run_trace: RunTraceReply,
+    pub selected_span_idx: Option<usize>,
     pub task_right_tab: TaskRightTab,
     pub log_filter: LogFilter,
     pub expanded_log_idx: Option<usize>,
@@ -138,6 +143,8 @@ impl DashboardState {
             run_detail: None,
             run_queue: Vec::new(),
             run_diff: RunDiffReply::default(),
+            run_trace: RunTraceReply::default(),
+            selected_span_idx: None,
             task_right_tab: TaskRightTab::Logs,
             log_filter: LogFilter::All,
             expanded_log_idx: None,
@@ -227,6 +234,7 @@ impl DashboardState {
         self.drawer_open = true;
         self.task_right_tab = TaskRightTab::Logs;
         self.expanded_log_idx = None;
+        self.selected_span_idx = None;
         self.diff_file_idx = 0;
         self.diff_full_context = false;
         self.drawer_tab = match lens {

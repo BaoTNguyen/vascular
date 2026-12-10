@@ -11,6 +11,6 @@ pub use ledger::{LedgerEntry, LedgerStore};
 pub use schema::{SchemaName, ensure_schema, schema_ddl};
 pub use spool::Spool;
 pub use store::{
-    EmitOutcome, PulseStore, RunRecord, SeatRecord, SeatUsageRecord, SeatUsageSummary,
-    VerdictRecord,
+    EmitOutcome, HashChainVerification, MonotonicTimer, PULSE_GENESIS_HASH, PulseStore, RunRecord,
+    SeatRecord, SeatUsageRecord, SeatUsageSummary, VerdictRecord,
 };

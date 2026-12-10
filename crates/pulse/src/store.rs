@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,38 @@ use crate::artifacts::{ArtifactStore, StoredArtifact, sha256_prefixed};
 use crate::error::{PulseError, Result};
 use crate::schema::{SchemaName, ensure_schema};
 use crate::spool::Spool;
+
+pub const PULSE_GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Monotonic microsecond timer backed by `std::time::Instant::now()`.
+/// Never subtracts wall-clock timestamps, preventing NTP skew or negative span bars.
+#[derive(Clone, Copy, Debug)]
+pub struct MonotonicTimer {
+    root: Instant,
+}
+
+impl MonotonicTimer {
+    pub fn start() -> Self {
+        Self {
+            root: Instant::now(),
+        }
+    }
+
+    pub fn offset_us(&self) -> u64 {
+        self.root.elapsed().as_micros() as u64
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HashChainVerification {
+    pub ok: bool,
+    pub checked_rows: usize,
+    pub head_id: Option<i64>,
+    pub head_hash: Option<String>,
+    pub first_tampered_id: Option<i64>,
+    pub reason: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EmitOutcome {
@@ -144,13 +177,35 @@ impl PulseStore {
         let key = event_key_for(env, raw);
         let ts = env.known.ts;
         let value: Value = serde_json::from_str(raw)?;
+        let parent_span_id = value
+            .get("parent_span_id")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                value
+                    .pointer("/payload/parent_span_id")
+                    .and_then(Value::as_str)
+            })
+            .map(ToOwned::to_owned);
+        let start_offset_us = value
+            .pointer("/payload/start_offset_us")
+            .and_then(Value::as_i64);
+        let duration_us = value
+            .pointer("/payload/duration_us")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                value
+                    .get("duration_ms")
+                    .and_then(Value::as_f64)
+                    .map(|ms| (ms * 1000.0).round() as i64)
+            });
         let sql = format!(
             r#"
             INSERT INTO "{s}".events (
                 event_key, ts, source, kind, project, run_id, trace_id,
-                span_id, manifest_hash, vascular_commit, envelope
+                span_id, parent_span_id, start_offset_us, duration_us,
+                manifest_hash, vascular_commit, envelope
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             ON CONFLICT (event_key) DO NOTHING
             "#
         );
@@ -166,6 +221,9 @@ impl PulseStore {
                     &env.known.run_id,
                     &env.known.trace_id,
                     &env.known.span_id,
+                    &parent_span_id,
+                    &start_offset_us,
+                    &duration_us,
                     &value
                         .get("manifest_hash")
                         .and_then(Value::as_str)
@@ -179,6 +237,65 @@ impl PulseStore {
             )
             .await?;
         Ok(())
+    }
+
+    /// Walks every row in `events` ordered by `id ASC` and cryptographically verifies
+    /// both `prev_hash` linkage and `sha256(prev_hash|id|event_key|envelope::text)`.
+    pub async fn verify_hash_chain(&self) -> Result<HashChainVerification> {
+        let client = self.require_client()?;
+        let s = self.schema.as_str();
+        let sql = format!(
+            r#"SELECT id, event_key, envelope::text, prev_hash, event_hash
+               FROM "{s}".events ORDER BY id ASC"#
+        );
+        let rows = client.query(&sql, &[]).await?;
+        let mut expected_prev = PULSE_GENESIS_HASH.to_owned();
+        let mut head_id: Option<i64> = None;
+        let mut head_hash: Option<String> = None;
+
+        for row in &rows {
+            let id: i64 = row.get(0);
+            let event_key: String = row.get(1);
+            let envelope_text: String = row.get(2);
+            let prev_hash: String = row.get(3);
+            let event_hash: String = row.get(4);
+
+            if prev_hash != expected_prev {
+                return Ok(HashChainVerification {
+                    ok: false,
+                    checked_rows: rows.len(),
+                    head_id,
+                    head_hash,
+                    first_tampered_id: Some(id),
+                    reason: Some(format!("row {id} prev_hash mismatch (broken chain link)")),
+                });
+            }
+            let preimage = format!("{prev_hash}|{id}|{event_key}|{envelope_text}");
+            let prefixed = sha256_prefixed(preimage.as_bytes());
+            let recomputed = prefixed.strip_prefix("sha256:").unwrap_or(&prefixed);
+            if recomputed != event_hash {
+                return Ok(HashChainVerification {
+                    ok: false,
+                    checked_rows: rows.len(),
+                    head_id,
+                    head_hash,
+                    first_tampered_id: Some(id),
+                    reason: Some(format!("row {id} event_hash mismatch (content altered)")),
+                });
+            }
+            expected_prev = event_hash.clone();
+            head_id = Some(id);
+            head_hash = Some(event_hash);
+        }
+
+        Ok(HashChainVerification {
+            ok: true,
+            checked_rows: rows.len(),
+            head_id,
+            head_hash,
+            first_tampered_id: None,
+            reason: None,
+        })
     }
 
     pub async fn emit_json(&self, raw_json: &str) -> Result<EmitOutcome> {

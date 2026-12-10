@@ -55,13 +55,62 @@ CREATE TABLE IF NOT EXISTS "{s}".events (
     run_id TEXT,
     trace_id TEXT,
     span_id TEXT,
+    parent_span_id TEXT,
+    start_offset_us BIGINT,
+    duration_us BIGINT,
     manifest_hash TEXT,
     vascular_commit TEXT,
+    prev_hash TEXT NOT NULL DEFAULT '',
+    event_hash TEXT NOT NULL DEFAULT '',
     envelope JSONB NOT NULL
 );
 
+ALTER TABLE "{s}".events ADD COLUMN IF NOT EXISTS parent_span_id TEXT;
+ALTER TABLE "{s}".events ADD COLUMN IF NOT EXISTS start_offset_us BIGINT;
+ALTER TABLE "{s}".events ADD COLUMN IF NOT EXISTS duration_us BIGINT;
+ALTER TABLE "{s}".events ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE "{s}".events ADD COLUMN IF NOT EXISTS event_hash TEXT NOT NULL DEFAULT '';
+
 CREATE INDEX IF NOT EXISTS events_run_id_idx ON "{s}".events (run_id, id);
+CREATE INDEX IF NOT EXISTS events_trace_span_idx ON "{s}".events (trace_id, span_id);
 CREATE INDEX IF NOT EXISTS events_project_kind_ts_idx ON "{s}".events (project, kind, ts DESC);
+
+CREATE OR REPLACE FUNCTION "{s}".pulse_reject_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'pulse.events is immutable (append-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS events_no_mutate ON "{s}".events;
+CREATE TRIGGER events_no_mutate
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON "{s}".events
+    FOR EACH STATEMENT EXECUTE FUNCTION "{s}".pulse_reject_mutation();
+
+CREATE OR REPLACE FUNCTION "{s}".pulse_chain_event_hash() RETURNS trigger AS $$
+DECLARE
+    last_hash TEXT;
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('vascular:pulse:chain:' || TG_TABLE_SCHEMA));
+    SELECT event_hash INTO last_hash
+    FROM "{s}".events
+    ORDER BY id DESC
+    LIMIT 1;
+    IF last_hash IS NULL OR last_hash = '' THEN
+        last_hash := '0000000000000000000000000000000000000000000000000000000000000000';
+    END IF;
+    NEW.prev_hash := last_hash;
+    NEW.event_hash := encode(
+        sha256(convert_to(NEW.prev_hash || '|' || NEW.id::text || '|' || NEW.event_key || '|' || NEW.envelope::text, 'UTF8')),
+        'hex'
+    );
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS events_hash_chain ON "{s}".events;
+CREATE TRIGGER events_hash_chain
+    BEFORE INSERT ON "{s}".events
+    FOR EACH ROW EXECUTE FUNCTION "{s}".pulse_chain_event_hash();
 
 CREATE TABLE IF NOT EXISTS "{s}".runs (
     run_id TEXT PRIMARY KEY,

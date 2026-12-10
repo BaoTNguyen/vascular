@@ -4,6 +4,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 use serde_json::Value;
 
+use crate::flamegraph::{FlameGraphCanvas, format_us};
 use crate::models::{EditorDescriptor, RunDetail};
 use crate::state::{DashboardState, LogFilter, SteerMode, TaskRightTab};
 use crate::theme::{self, Palette};
@@ -419,6 +420,21 @@ fn view_task_right<'a>(
                 p,
                 state.task_right_tab == TaskRightTab::Diff
             )),
+            button(
+                text(format!("Flame Graph ({})", state.run_trace.spans.len()))
+                    .size(13)
+                    .color(if state.task_right_tab == TaskRightTab::FlameGraph {
+                        p.text_strong
+                    } else {
+                        p.text_muted
+                    }),
+            )
+            .on_press(Message::SetTaskRightTab(TaskRightTab::FlameGraph))
+            .padding([5, 12])
+            .style(theme::tab_btn(
+                p,
+                state.task_right_tab == TaskRightTab::FlameGraph
+            )),
         ]
         .spacing(4),
     )
@@ -462,6 +478,7 @@ fn view_task_right<'a>(
     let content: Element<'a, Message> = match state.task_right_tab {
         TaskRightTab::Logs => view_compact_logs(state, &detail.events, p),
         TaskRightTab::Diff => view_full_diff_preview(state, p),
+        TaskRightTab::FlameGraph => view_flame_graph(state, detail, p),
     };
 
     column![top, content]
@@ -661,6 +678,108 @@ fn view_full_diff_preview(state: &DashboardState, p: Palette) -> Element<'_, Mes
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
+}
+
+fn view_flame_graph<'a>(
+    state: &'a DashboardState,
+    detail: &'a RunDetail,
+    p: Palette,
+) -> Element<'a, Message> {
+    let trace = &state.run_trace;
+    let perf_url = format!(
+        "{}/api/runs/{}/trace.perfetto.json",
+        state.plexus_url, detail.run.run_id
+    );
+
+    let header = container(
+        row![
+            text(format!(
+                "Total: {} · {} spans · pulse.flush p95: {}",
+                format_us(trace.total_duration_us),
+                trace.spans.len(),
+                format_us(trace.flush_stats.p95_flush_us)
+            ))
+            .size(13)
+            .color(p.text_strong),
+            Space::new().width(Length::Fill),
+            text(format!("Perfetto JSON: {perf_url}"))
+                .size(12)
+                .color(p.text_dim),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .style(theme::card_style(p));
+
+    if trace.spans.is_empty() {
+        return column![
+            header,
+            container(
+                text("No monotonic spans recorded yet for this run. New runs emit nested goal -> milestone -> attempt -> seat/model/tool/lymph/land spans automatically.")
+                    .size(14)
+                    .color(p.text_muted),
+            )
+            .padding(18)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::canvas_style(p)),
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
+    }
+
+    let canvas = FlameGraphCanvas::new(
+        &trace.spans,
+        trace.total_duration_us,
+        state.selected_span_idx,
+        p,
+    )
+    .view(Message::SelectFlameSpan);
+
+    let mut body = column![
+        header,
+        container(scrollable(canvas).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::canvas_style(p)),
+    ]
+    .spacing(10)
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    if let Some(sel) = state.selected_span_idx.and_then(|i| trace.spans.get(i)) {
+        body = body.push(
+            container(
+                column![
+                    text(format!(
+                        "{} [{}] · offset +{} · duration {}",
+                        sel.label,
+                        sel.category,
+                        format_us(sel.start_offset_us),
+                        format_us(sel.duration_us)
+                    ))
+                    .size(13.5)
+                    .color(p.text_strong),
+                    text(format!(
+                        "span_id: {} · parent: {}",
+                        sel.span_id.as_deref().unwrap_or("-"),
+                        sel.parent_span_id.as_deref().unwrap_or("root")
+                    ))
+                    .size(12)
+                    .color(p.text_muted),
+                ]
+                .spacing(4),
+            )
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(theme::card_style(p)),
+        );
+    }
+
+    body.into()
 }
 
 fn matches_log_filter(kind: &str, ev: &Value, filter: LogFilter) -> bool {

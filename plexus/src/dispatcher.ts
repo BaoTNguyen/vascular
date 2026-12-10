@@ -16,6 +16,7 @@ import {
 } from "./planner.ts";
 import type { PulseClient } from "./pulse.ts";
 import { selectSeat } from "./seats.ts";
+import { TraceTimer } from "./tracer.ts";
 import { runTracerWorkflow } from "./workflow.ts";
 
 export interface FactorySeatConfig {
@@ -313,25 +314,48 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 			})
 			.catch(() => {});
 
+		const timer = new TraceTimer({
+			pulse: opts.pulse,
+			project: goal.project,
+			runId: goal.goal_id,
+		});
+		const goalSpan = timer.startSpan("goal.span", null, { goal_id: goal.goal_id });
+
 		try {
 			const resultMap = await executeMilestoneGraph(
 				goal.milestones,
 				async (node, upstream) => {
+					const milestoneSpan = timer.startSpan("milestone.span", goalSpan.spanId, {
+						goal_id: goal.goal_id,
+						milestone_id: node.id,
+					});
 					let tier: MilestoneTier = node.tier ?? "mid";
 					let attempt = 0;
 
+					try {
 					for (;;) {
 						attempt++;
+						const attemptSpan = timer.startSpan("attempt.span", milestoneSpan.spanId, {
+							milestone_id: node.id,
+							tier,
+							attempt,
+						});
 						const role = roleForTier(tier);
 						const roleCfg = opts.routing.roles[role] ?? opts.routing.roles.builder;
 						const chain = roleCfg?.fallbackChain ?? Object.keys(opts.routing.seats);
 
+						const queueSpan = timer.startSpan("seat.queue_wait", attemptSpan.spanId, {
+							role,
+							tier,
+						});
 						const picked = await selectSeat(
 							opts.pulse,
 							chain,
 							opts.routing.maxConcurrencyBySeat,
 						);
+						queueSpan.end({ ok: picked.ok });
 						if (!picked.ok) {
+							attemptSpan.end({ ok: false, reason: picked.reason });
 							const escalated = escalateTier(tier);
 							if (escalated) {
 								await opts.pulse.emit({
@@ -495,6 +519,7 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 						}
 
 						if (execRes.ok) {
+							attemptSpan.end({ ok: true, seat_id: seatId });
 							const res: MilestoneResult = {
 								milestoneId: node.id,
 								commitSha: execRes.commitSha ?? "0000000000000000000000000000000000000000",
@@ -520,6 +545,7 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 							return res;
 						}
 
+						attemptSpan.end({ ok: false, seat_id: seatId, reason: execRes.reason ?? "milestone failed" });
 						const escalated = escalateTier(tier);
 						if (escalated) {
 							await opts.pulse.emit({
@@ -556,16 +582,23 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 						});
 						throw new Error(`milestone ${node.id} failed on tier ${tier}: ${execRes.reason ?? "unknown"}`);
 					}
+					} finally {
+						milestoneSpan.end({ milestone_id: node.id });
+					}
 				},
 				maxParallel,
 			);
 
+			goalSpan.end({ ok: true });
+			await opts.pulse.flush();
 			await opts.pulse.updateTaskSnapshotOutcome(goal.goal_id, { outcome: "completed" }).catch(() => {});
 			return {
 				ok: true,
 				milestoneResults: [...resultMap.values()],
 			};
 		} catch (err) {
+			goalSpan.end({ ok: false });
+			await opts.pulse.flush();
 			await opts.pulse.updateTaskSnapshotOutcome(goal.goal_id, { outcome: "failed" }).catch(() => {});
 			return {
 				ok: false,

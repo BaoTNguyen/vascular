@@ -7,8 +7,8 @@ use crate::error::{AppError, Result};
 use crate::models::{
     ChiefMessage, CodeHealthReport, EditorDescriptor, EditorLaunchReply, FileLeaseRow,
     FleetSnapshot, GoalRow, LabOverview, LedgerState, LiveOperationsMetrics, MorningBriefing,
-    QueuedTurn, RegisteredProject, RexHandoffReply, RunDetail, RunDiffReply, RunRow, SeatQuotaRow,
-    SseFrame,
+    QueuedTurn, RegisteredProject, RexHandoffReply, RunDetail, RunDiffReply, RunRow, RunTraceReply,
+    SeatQuotaRow, SseFrame,
 };
 
 #[derive(Clone)]
@@ -131,7 +131,7 @@ impl PlexusClient {
     pub async fn fetch_run_detail(
         &self,
         run_id: &str,
-    ) -> Result<(RunDetail, Vec<QueuedTurn>, RunDiffReply)> {
+    ) -> Result<(RunDetail, Vec<QueuedTurn>, RunDiffReply, RunTraceReply)> {
         #[derive(serde::Deserialize)]
         struct QueueWrap {
             items: Vec<QueuedTurn>,
@@ -139,15 +139,21 @@ impl PlexusClient {
         let run_path = format!("/api/runs/{run_id}");
         let queue_path = format!("/api/runs/{run_id}/queue");
         let diff_path = format!("/api/runs/{run_id}/diff");
+        let trace_path = format!("/api/runs/{run_id}/trace");
         let (detail, queue) = tokio::try_join!(
             self.get_json::<RunDetail>(&run_path),
             self.get_json::<QueueWrap>(&queue_path),
         )?;
-        let diff = self
-            .get_json::<RunDiffReply>(&diff_path)
-            .await
-            .unwrap_or_default();
-        Ok((detail, queue.items, diff))
+        let (diff, trace) = tokio::join!(
+            self.get_json::<RunDiffReply>(&diff_path),
+            self.get_json::<RunTraceReply>(&trace_path),
+        );
+        Ok((
+            detail,
+            queue.items,
+            diff.unwrap_or_default(),
+            trace.unwrap_or_default(),
+        ))
     }
 
     pub async fn open_in_editor(

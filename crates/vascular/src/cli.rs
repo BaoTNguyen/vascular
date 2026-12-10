@@ -86,6 +86,7 @@ pub enum Cmd {
     PulseEmit {
         raw: String,
     },
+    PulseVerify,
     Run(RunArgs),
     ConfigCheck {
         factory: PathBuf,
@@ -239,14 +240,19 @@ fn parse_seat(args: &[String]) -> Result<Cmd> {
 }
 
 fn parse_pulse(args: &[String]) -> Result<Cmd> {
-    if args.first().map(String::as_str) != Some("emit") {
-        return Err(CliError::Usage("vascular pulse emit <json|->".into()));
+    match args.first().map(String::as_str) {
+        Some("emit") => {
+            let raw = args
+                .get(1)
+                .cloned()
+                .ok_or_else(|| CliError::Usage("vascular pulse emit <json|->".into()))?;
+            Ok(Cmd::PulseEmit { raw })
+        }
+        Some("verify") => Ok(Cmd::PulseVerify),
+        _ => Err(CliError::Usage(
+            "vascular pulse <emit <json|-> | verify>".into(),
+        )),
     }
-    let raw = args
-        .get(1)
-        .cloned()
-        .ok_or_else(|| CliError::Usage("vascular pulse emit <json|->".into()))?;
-    Ok(Cmd::PulseEmit { raw })
 }
 
 fn parse_run(args: &[String]) -> Result<Cmd> {
@@ -519,6 +525,7 @@ pub async fn execute(cmd: Cmd, env: &RuntimeEnv) -> Result<String> {
             cred_file,
         } => exec_seat_login(env, &seat_id, &vendor, cred_file.as_deref()).await,
         Cmd::PulseEmit { raw } => exec_pulse_emit(env, &raw).await,
+        Cmd::PulseVerify => exec_pulse_verify(env).await,
         Cmd::Run(run_args) => exec_run(env, &run_args).await,
         Cmd::ConfigCheck { factory, project } => {
             let f = load_factory_toml(&factory)?;
@@ -989,6 +996,16 @@ async fn exec_pulse_emit(env: &RuntimeEnv, raw: &str) -> Result<String> {
     Ok(serde_json::to_string(
         &json!({ "ok": true, "outcome": label }),
     )?)
+}
+
+async fn exec_pulse_verify(env: &RuntimeEnv) -> Result<String> {
+    let pulse = connect_pulse(env).await?;
+    let report = pulse.verify_hash_chain().await?;
+    let rendered = serde_json::to_string_pretty(&report)?;
+    if !report.ok {
+        return Err(CliError::CheckFailed(rendered));
+    }
+    Ok(rendered)
 }
 
 async fn exec_run(env: &RuntimeEnv, args: &RunArgs) -> Result<String> {

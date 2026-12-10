@@ -42,3 +42,5 @@ export * from "./editors.ts";
 export * from "./metrics.ts";
 export * from "./evals.ts";
 export * from "./api-extended.ts";
+export * from "./tracer.ts";
+export * from "./pulse-worm.ts";

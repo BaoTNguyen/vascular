@@ -113,6 +113,7 @@ export async function landBranch(
 			};
 		}
 
+		const rebaseStartNs = process.hrtime.bigint();
 		try {
 			gitExec(workDir, ["rebase", "-q", "origin/main"]);
 		} catch {
@@ -139,6 +140,18 @@ export async function landBranch(
 			});
 			return { status: "conflict", conflictingFiles: conflicts };
 		}
+
+		const rebaseDurationUs = Math.max(1, Number((process.hrtime.bigint() - rebaseStartNs) / 1000n));
+		await pulse.emit({
+			ts: new Date().toISOString(),
+			source: "plexus",
+			kind: "land.rebase",
+			project: req.project,
+			run_id: req.runId,
+			vascular_commit: vascularCommit,
+			duration_ms: Math.round((rebaseDurationUs / 1000) * 1000) / 1000,
+			payload: { branch: req.branch, duration_us: rebaseDurationUs },
+		});
 
 		const candidateSha = gitExec(workDir, ["rev-parse", "HEAD"]);
 		if (req.preLandCheck) {

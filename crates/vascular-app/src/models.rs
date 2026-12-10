@@ -487,6 +487,59 @@ pub struct LabOverview {
     pub risk_label_target: usize,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TraceSpanRow {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub ts: String,
+    #[serde(default)]
+    pub kind: String,
+    pub trace_id: Option<String>,
+    pub span_id: Option<String>,
+    pub parent_span_id: Option<String>,
+    #[serde(default)]
+    pub start_offset_us: u64,
+    #[serde(default)]
+    pub duration_us: u64,
+    #[serde(default)]
+    pub depth: usize,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PulseFlushStats {
+    #[serde(rename = "lastFlushUs", default)]
+    pub last_flush_us: u64,
+    #[serde(rename = "p95FlushUs", default)]
+    pub p95_flush_us: u64,
+    #[serde(rename = "batchesFlushed", default)]
+    pub batches_flushed: u64,
+    #[serde(rename = "eventsFlushed", default)]
+    pub events_flushed: u64,
+    #[serde(rename = "bufferedCount", default)]
+    pub buffered_count: usize,
+    #[serde(rename = "droppedCount", default)]
+    pub dropped_count: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunTraceReply {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(rename = "totalDurationUs", default)]
+    pub total_duration_us: u64,
+    #[serde(default)]
+    pub spans: Vec<TraceSpanRow>,
+    #[serde(rename = "flushStats", default)]
+    pub flush_stats: PulseFlushStats,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FleetSnapshot {
     pub briefing: MorningBriefing,

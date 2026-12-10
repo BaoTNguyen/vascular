@@ -9,6 +9,7 @@ import { discoverInstalledEditors, launchEditor, loadWorktreeGitDiff } from "./e
 import { buildLabOverview, exportTaskSnapshotsJsonl } from "./evals.ts";
 import { computeLiveOperationsMetrics, pollCodexBarQuotas } from "./metrics.ts";
 import type { PulseClient } from "./pulse.ts";
+import { buildPerfettoChromeTrace, classifySpanCategory, computeSpanDepths } from "./tracer.ts";
 
 export interface ExtendedApiContext {
 	pool: pg.Pool;
@@ -138,6 +139,17 @@ export async function handleExtendedApiRoute(
 		return true;
 	}
 
+	if (method === "GET" && path === "/api/pulse/stats") {
+		ctx.sendJson(res, 200, { flush: ctx.pulse.getFlushStats() });
+		return true;
+	}
+
+	if (method === "GET" && path === "/api/pulse/verify") {
+		const verified = await ctx.pulse.verifyHashChain();
+		ctx.sendJson(res, verified.ok ? 200 : 409, verified);
+		return true;
+	}
+
 	if (method === "GET" && path === "/api/projects") {
 		const projects = await ctx.pulse.listProjects();
 		if (projects.length === 0) {
@@ -261,6 +273,61 @@ async function handleRunExtendedRoutes(
 	ctx: ExtendedApiContext,
 ): Promise<boolean> {
 	const method = req.method ?? "GET";
+
+	const traceMatch = /^\/api\/runs\/([^/]+)\/trace(\.perfetto\.json)?$/.exec(path);
+	if (method === "GET" && traceMatch) {
+		const runId = decodeURIComponent(traceMatch[1]!);
+		const isPerfetto = Boolean(traceMatch[2]);
+		const rawSpans = await ctx.pulse.queryTraceSpansByRun(runId);
+		const spans = computeSpanDepths(
+			rawSpans.map((s) => {
+				const payload = (s.envelope.payload ?? {}) as Record<string, unknown>;
+				const detail =
+					typeof payload.milestone_id === "string"
+						? `${s.kind} (${payload.milestone_id})`
+						: typeof payload.file === "string"
+							? `${s.kind} · ${payload.file}`
+							: typeof payload.model === "string"
+								? `${s.kind} · ${payload.model}`
+								: s.kind;
+				return {
+					id: s.id,
+					ts: s.ts,
+					kind: s.kind,
+					trace_id: s.trace_id,
+					span_id: s.span_id,
+					parent_span_id: s.parent_span_id,
+					start_offset_us: s.start_offset_us,
+					duration_us: s.duration_us,
+					category: classifySpanCategory(s.kind),
+					label: detail,
+					payload,
+				};
+			}),
+		);
+		if (isPerfetto) {
+			const perfetto = buildPerfettoChromeTrace(runId, spans);
+			const raw = JSON.stringify(perfetto);
+			res.writeHead(200, {
+				"content-type": "application/json",
+				"content-disposition": `attachment; filename="${runId}.perfetto.json"`,
+				"content-length": Buffer.byteLength(raw),
+			});
+			res.end(raw);
+			return true;
+		}
+		const totalDurationUs = spans.reduce(
+			(max, s) => Math.max(max, s.start_offset_us + s.duration_us),
+			0,
+		);
+		ctx.sendJson(res, 200, {
+			run_id: runId,
+			totalDurationUs,
+			spans,
+			flushStats: ctx.pulse.getFlushStats(),
+		});
+		return true;
+	}
 
 	const diffMatch = /^\/api\/runs\/([^/]+)\/diff$/.exec(path);
 	if (method === "GET" && diffMatch) {

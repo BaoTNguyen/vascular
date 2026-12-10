@@ -13,9 +13,12 @@ use tokio::sync::mpsc;
 use crate::client::PlexusClient;
 use crate::models::{
     EditorLaunchReply, FleetSnapshot, QueuedTurn, RexHandoffReply, RunDetail, RunDiffReply,
+    RunTraceReply,
 };
 use crate::state::{DashboardState, LabSubTab, Lens, LogFilter, SteerMode, TaskRightTab};
 use crate::theme::{self, NavGlyph, NavIcon, Palette, ThemeIcon};
+
+pub type RunWorkspacePayload = (RunDetail, Vec<QueuedTurn>, RunDiffReply, RunTraceReply);
 
 #[derive(Clone, Debug)]
 pub enum Message {
@@ -23,7 +26,7 @@ pub enum Message {
     ClockTick,
     ToggleTheme,
     SnapshotLoaded(Result<Box<FleetSnapshot>, String>),
-    RunDetailLoaded(Result<Box<(RunDetail, Vec<QueuedTurn>, RunDiffReply)>, String>),
+    RunDetailLoaded(Result<Box<RunWorkspacePayload>, String>),
     SseConnected,
     SseEvent(String),
     SseDisconnected(String),
@@ -53,6 +56,7 @@ pub enum Message {
     ToggleLogPayload(usize),
     SelectDiffFile(usize),
     ToggleDiffFullContext,
+    SelectFlameSpan(usize),
     SetSteerMode(SteerMode),
     SelectEditor(String),
     OpenInEditor(String),
@@ -168,10 +172,11 @@ impl VascularApp {
                 Task::none()
             }
             Message::RunDetailLoaded(Ok(loaded)) => {
-                let (detail, queue, diff) = *loaded;
+                let (detail, queue, diff, trace) = *loaded;
                 self.state.run_detail = Some(detail);
                 self.state.run_queue = queue;
                 self.state.run_diff = diff;
+                self.state.run_trace = trace;
                 Task::none()
             }
             Message::RunDetailLoaded(Err(e)) => {
@@ -295,6 +300,14 @@ impl VascularApp {
             }
             Message::ToggleDiffFullContext => {
                 self.state.diff_full_context = !self.state.diff_full_context;
+                Task::none()
+            }
+            Message::SelectFlameSpan(idx) => {
+                self.state.selected_span_idx = if self.state.selected_span_idx == Some(idx) {
+                    None
+                } else {
+                    Some(idx)
+                };
                 Task::none()
             }
             Message::SetSteerMode(mode) => {
