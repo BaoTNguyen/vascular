@@ -8,14 +8,15 @@ import {
 } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { PulseClient } from "./pulse.ts";
+import type { ProjectChainHead, PulseClient } from "./pulse.ts";
 
 export interface SignedCheckpoint {
-	version: 1;
+	version: 1 | 2;
 	schema: string;
 	max_id: number;
 	event_hash: string;
 	ts: string;
+	project_heads?: Record<string, ProjectChainHead>;
 	signature: string;
 }
 
@@ -85,6 +86,7 @@ export function startPeriodicWormCheckpointer(opts: {
 
 	let lastSignedId = 0;
 	let lastSignedAt = 0;
+	let lastProjectHeads: Record<string, string> = {};
 	if (existsSync(archivePath)) {
 		const lines = readFileSync(archivePath, "utf8")
 			.split("\n")
@@ -96,6 +98,11 @@ export function startPeriodicWormCheckpointer(opts: {
 				const parsed = JSON.parse(lastLine) as SignedCheckpoint;
 				lastSignedId = parsed.max_id ?? 0;
 				lastSignedAt = Date.parse(parsed.ts) || 0;
+				if (parsed.project_heads) {
+					for (const [k, v] of Object.entries(parsed.project_heads)) {
+						lastProjectHeads[k] = v.event_hash;
+					}
+				}
 			} catch {
 				// Ignore malformed tail; verify will flag it.
 			}
@@ -103,7 +110,9 @@ export function startPeriodicWormCheckpointer(opts: {
 	}
 
 	const checkpointNow = async (): Promise<SignedCheckpoint | null> => {
-		const live = await opts.pulse.verifyHashChain();
+		const live = await opts.pulse.verifyHashChain(
+			lastSignedId > 0 ? { afterId: lastSignedId, projectHeads: lastProjectHeads } : undefined,
+		);
 		if (!live.ok || live.headId === null || live.headId <= lastSignedId) {
 			return null;
 		}
@@ -112,9 +121,18 @@ export function startPeriodicWormCheckpointer(opts: {
 			privateKey,
 			archivePath,
 			sealReadOnly: true,
+			previousCheckpoint:
+				lastSignedId > 0
+					? { max_id: lastSignedId, project_heads: lastProjectHeads }
+					: undefined,
 		});
 		lastSignedId = cp.max_id;
 		lastSignedAt = Date.now();
+		if (cp.project_heads) {
+			for (const [k, v] of Object.entries(cp.project_heads)) {
+				lastProjectHeads[k] = v.event_hash;
+			}
+		}
 		return cp;
 	};
 
@@ -127,7 +145,9 @@ export function startPeriodicWormCheckpointer(opts: {
 	const timer = setInterval(() => {
 		void (async () => {
 			try {
-				const live = await opts.pulse.verifyHashChain();
+				const live = await opts.pulse.verifyHashChain(
+					lastSignedId > 0 ? { afterId: lastSignedId, projectHeads: lastProjectHeads } : undefined,
+				);
 				if (!live.ok || live.headId === null || live.headId <= lastSignedId) return;
 				const delta = live.headId - lastSignedId;
 				const age = Date.now() - lastSignedAt;
@@ -149,13 +169,28 @@ export function startPeriodicWormCheckpointer(opts: {
 	};
 }
 
+function canonicalProjectHeads(heads?: Record<string, ProjectChainHead>): string {
+	if (!heads) return "";
+	return Object.keys(heads)
+		.sort()
+		.map((k) => `${k}:${heads[k]!.max_id}:${heads[k]!.event_hash}`)
+		.join(",");
+}
+
 function canonicalCheckpointMessage(cp: Omit<SignedCheckpoint, "signature">): Buffer {
+	if (cp.version === 2) {
+		return Buffer.from(
+			`checkpoint_v2|${cp.schema}|${cp.max_id}|${cp.event_hash}|${cp.ts}|${canonicalProjectHeads(cp.project_heads)}`,
+			"utf8",
+		);
+	}
 	return Buffer.from(`checkpoint_v1|${cp.schema}|${cp.max_id}|${cp.event_hash}|${cp.ts}`, "utf8");
 }
 
 /**
  * Layer 4 Gold Standard — Ed25519 Signed Checkpoints / WORM Archive:
- * Verifies the live hash chain, signs `(schema, max_id, event_hash, ts)` with Ed25519,
+ * Verifies the live hash chain (incrementally when `previousCheckpoint` is provided),
+ * signs `(schema, max_id, event_hash, ts, project_heads)` with Ed25519,
  * and appends the checkpoint line to an external append-only WORM archive file.
  */
 export async function writeSignedCheckpoint(opts: {
@@ -163,8 +198,20 @@ export async function writeSignedCheckpoint(opts: {
 	privateKey: KeyObject;
 	archivePath: string;
 	sealReadOnly?: boolean;
+	previousCheckpoint?: {
+		max_id: number;
+		project_heads?: Record<string, string>;
+		project_head_records?: Record<string, ProjectChainHead>;
+	};
 }): Promise<SignedCheckpoint> {
-	const verified = await opts.pulse.verifyHashChain();
+	const verified = await opts.pulse.verifyHashChain(
+		opts.previousCheckpoint
+			? {
+					afterId: opts.previousCheckpoint.max_id,
+					projectHeads: opts.previousCheckpoint.project_heads,
+				}
+			: undefined,
+	);
 	if (!verified.ok) {
 		throw new Error(`refusing to checkpoint tampered ledger: ${verified.reason}`);
 	}
@@ -172,12 +219,18 @@ export async function writeSignedCheckpoint(opts: {
 		throw new Error("cannot create checkpoint on empty pulse.events table");
 	}
 
+	const mergedHeads: Record<string, ProjectChainHead> = {
+		...(opts.previousCheckpoint?.project_head_records ?? {}),
+		...verified.projectHeads,
+	};
+
 	const unsigned: Omit<SignedCheckpoint, "signature"> = {
-		version: 1,
+		version: 2,
 		schema: opts.pulse.schema,
 		max_id: verified.headId,
 		event_hash: verified.headHash,
 		ts: new Date().toISOString(),
+		project_heads: mergedHeads,
 	};
 	const sig = cryptoSign(null, canonicalCheckpointMessage(unsigned), opts.privateKey).toString("base64url");
 	const signed: SignedCheckpoint = { ...unsigned, signature: sig };
@@ -236,6 +289,7 @@ export async function verifySignedCheckpointArchive(opts: {
 			max_id: cp.max_id,
 			event_hash: cp.event_hash,
 			ts: cp.ts,
+			...(cp.project_heads ? { project_heads: cp.project_heads } : {}),
 		});
 		const valid = cryptoVerify(null, msgBuf, opts.publicKey, sigBuf);
 		if (!valid) {
@@ -275,6 +329,27 @@ export async function verifySignedCheckpointArchive(opts: {
 				latestCheckpoint: latest,
 				reason: "database head hash diverges from signed WORM checkpoint (full DB rewrite detected)",
 			};
+		}
+		if (latest.project_heads) {
+			for (const [proj, expected] of Object.entries(latest.project_heads)) {
+				const liveHead = live.projectHeads[proj];
+				if (!liveHead || liveHead.max_id < expected.max_id) {
+					return {
+						ok: false,
+						checkpointsChecked: lines.length,
+						latestCheckpoint: latest,
+						reason: `project chain '${proj}' truncated or deleted (${liveHead?.max_id ?? 0} < checkpoint ${expected.max_id})`,
+					};
+				}
+				if (liveHead.max_id === expected.max_id && liveHead.event_hash !== expected.event_hash) {
+					return {
+						ok: false,
+						checkpointsChecked: lines.length,
+						latestCheckpoint: latest,
+						reason: `project chain '${proj}' head hash diverges from signed WORM checkpoint`,
+					};
+				}
+			}
 		}
 	}
 

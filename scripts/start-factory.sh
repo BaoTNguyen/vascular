@@ -32,10 +32,24 @@ export VASCULAR_LOCAL_LLM_URL="${VASCULAR_LOCAL_LLM_URL:-http://127.0.0.1:8001/v
 export VASCULAR_LOCAL_LLM_MODEL="${VASCULAR_LOCAL_LLM_MODEL:-qwen4-35b-a3b}"
 export VASCULAR_ENABLE_DISPATCH="${VASCULAR_ENABLE_DISPATCH:-1}"
 
-if [[ -z "${VASCULAR_CHIEF_BIN:-}" ]] && command -v agy >/dev/null 2>&1; then
-  export VASCULAR_CHIEF_BIN="$(command -v agy)"
+if [[ -z "${VASCULAR_CHIEF_BIN:-}" ]]; then
+  if command -v claude >/dev/null 2>&1; then
+    export VASCULAR_CHIEF_BIN="$(command -v claude)"
+    export VASCULAR_CHIEF_VENDOR="${VASCULAR_CHIEF_VENDOR:-claude-code}"
+    export VASCULAR_CHIEF_MODEL="${VASCULAR_CHIEF_MODEL:-claude-opus-5-5}"
+  elif command -v codex >/dev/null 2>&1; then
+    export VASCULAR_CHIEF_BIN="$(command -v codex)"
+    export VASCULAR_CHIEF_VENDOR="${VASCULAR_CHIEF_VENDOR:-codex}"
+    export VASCULAR_CHIEF_MODEL="${VASCULAR_CHIEF_MODEL:-gpt-6.2-astra}"
+  fi
 fi
-export VASCULAR_CHIEF_MODEL="${VASCULAR_CHIEF_MODEL:-gemini-4-neon-high}"
+export VASCULAR_CHIEF_MODEL="${VASCULAR_CHIEF_MODEL:-claude-opus-5-5}"
+
+if [[ -z "${VASCULAR_CHIEF_FALLBACK_BIN:-}" ]] && command -v codex >/dev/null 2>&1; then
+  export VASCULAR_CHIEF_FALLBACK_BIN="$(command -v codex)"
+  export VASCULAR_CHIEF_FALLBACK_VENDOR="${VASCULAR_CHIEF_FALLBACK_VENDOR:-codex}"
+  export VASCULAR_CHIEF_FALLBACK_MODEL="${VASCULAR_CHIEF_FALLBACK_MODEL:-gpt-6.2-astra}"
+fi
 
 if [[ -z "${VASCULAR_REX_BIN:-}" ]] && command -v rex >/dev/null 2>&1; then
   export VASCULAR_REX_BIN="$(command -v rex)"

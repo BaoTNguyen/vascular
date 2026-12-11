@@ -21,7 +21,7 @@ export const MODEL_API_RATES: readonly ModelRateCard[] = [
 	{ model: "gemini-4-neon", seatHint: "agy-neon", inRatePerM: 3.0, cachedRatePerM: 0.15, outRatePerM: 15.0, localFree: false },
 	{ model: "gpt-6.2-sol", seatHint: "codex-primary", inRatePerM: 2.0, cachedRatePerM: 0.1, outRatePerM: 10.0, localFree: false },
 	{ model: "claude-sonnet-5-5", seatHint: "claude-primary", inRatePerM: 2.0, cachedRatePerM: 0.1, outRatePerM: 10.0, localFree: false },
-	{ model: "claude-opus-4-6", seatHint: "claude-high", inRatePerM: 15.0, cachedRatePerM: 1.5, outRatePerM: 75.0, localFree: false },
+	{ model: "claude-opus-5-5", seatHint: "claude-high", inRatePerM: 15.0, cachedRatePerM: 1.5, outRatePerM: 75.0, localFree: false },
 	{ model: "gemini-4-hydrogen", seatHint: "agy-hydrogen", inRatePerM: 1.5, cachedRatePerM: 0.075, outRatePerM: 7.5, localFree: false },
 	{ model: "qwen4-35b-a3b", seatHint: "local-default", inRatePerM: 0, cachedRatePerM: 0, outRatePerM: 0, localFree: true },
 ];
@@ -296,64 +296,98 @@ export interface SeatQuotaRow {
 
 let quotaCache: { at: number; rows: SeatQuotaRow[] } | null = null;
 
-function pollSingleProvider(bin: string, provider: { id: string; label: string }): Promise<SeatQuotaRow> {
+interface CodexBarProviderSpec {
+	id: string;
+	label: string;
+	sources: readonly (string | null)[];
+}
+
+function summarizeCodexBarError(message: string): string {
+	const low = message.toLowerCase();
+	if (low.includes("language server not detected")) return "launch Antigravity IDE";
+	if (low.includes("not logged in") || low.includes("auth not found")) return "not logged in";
+	if (low.includes("only supported on macos")) return "macOS web only";
+	const clean = message.replace(/^error:\s*/i, "").trim();
+	return clean.length > 36 ? `${clean.slice(0, 33)}...` : clean || "session inactive";
+}
+
+function execCodexBarOnce(
+	bin: string,
+	providerId: string,
+	source: string | null,
+): Promise<{ ok: boolean; remainingPct: number | null; resetsIn: string | null; note?: string }> {
+	const args = ["usage", "--provider", providerId, "--json-only"];
+	if (source) args.push("--source", source);
 	return new Promise((resolve) => {
-		execFile(
-			bin,
-			["usage", "--provider", provider.id, "--json-only"],
-			{ timeout: 10_000, maxBuffer: 1024 * 1024 },
-			(_err, stdout) => {
-				const raw = stdout.trim();
-				if (!raw) {
+		execFile(bin, args, { timeout: 10_000, maxBuffer: 1024 * 1024 }, (_err, stdout) => {
+			const raw = stdout.trim();
+			if (!raw) {
+				resolve({ ok: false, remainingPct: null, resetsIn: null, note: "session inactive" });
+				return;
+			}
+			try {
+				const doc = JSON.parse(raw);
+				const entry = (Array.isArray(doc) ? doc[0] : doc) as Record<string, unknown> | undefined;
+				const errObj = entry?.error as Record<string, unknown> | undefined;
+				const errMsg = typeof errObj?.message === "string" ? errObj.message : null;
+				const usage = (entry?.usage ?? {}) as Record<string, unknown>;
+				const bucket = ((usage.primary ?? usage.secondary) ?? {}) as Record<string, unknown>;
+				const usedPct = typeof bucket.usedPercent === "number" ? bucket.usedPercent : null;
+				if (usedPct === null) {
 					resolve({
-						provider: provider.id,
-						label: provider.label,
+						ok: false,
 						remainingPct: null,
 						resetsIn: null,
-						available: false,
-						note: "session inactive",
+						note: errMsg ? summarizeCodexBarError(errMsg) : "session inactive",
 					});
 					return;
 				}
-				try {
-					const doc = JSON.parse(raw);
-					const entry = (Array.isArray(doc) ? doc[0] : doc) as Record<string, unknown> | undefined;
-					const usage = (entry?.usage ?? {}) as Record<string, unknown>;
-					const bucket = ((usage.primary ?? usage.secondary) ?? {}) as Record<string, unknown>;
-					const usedPct = typeof bucket.usedPercent === "number" ? bucket.usedPercent : null;
-					const remainingPct = usedPct !== null ? Math.max(0, Math.min(100, Math.round(100 - usedPct))) : null;
-					const resetsIn =
-						typeof bucket.resetDescription === "string"
-							? bucket.resetDescription
-							: typeof bucket.resetsAt === "string"
-								? bucket.resetsAt
-								: null;
-					resolve({
-						provider: provider.id,
-						label: provider.label,
-						remainingPct,
-						resetsIn,
-						available: remainingPct !== null,
-						note: remainingPct === null ? "session inactive" : undefined,
-					});
-				} catch {
-					resolve({
-						provider: provider.id,
-						label: provider.label,
-						remainingPct: null,
-						resetsIn: null,
-						available: false,
-						note: "parse unavailable",
-					});
-				}
-			},
-		);
+				const remainingPct = Math.max(0, Math.min(100, Math.round(100 - usedPct)));
+				const resetsIn =
+					typeof bucket.resetDescription === "string"
+						? bucket.resetDescription
+						: typeof bucket.resetsAt === "string"
+							? bucket.resetsAt
+							: null;
+				resolve({ ok: true, remainingPct, resetsIn });
+			} catch {
+				resolve({ ok: false, remainingPct: null, resetsIn: null, note: "parse unavailable" });
+			}
+		});
 	});
+}
+
+async function pollSingleProvider(bin: string, provider: CodexBarProviderSpec): Promise<SeatQuotaRow> {
+	let lastNote = "session inactive";
+	for (const source of provider.sources) {
+		const res = await execCodexBarOnce(bin, provider.id, source);
+		if (res.ok && res.remainingPct !== null) {
+			return {
+				provider: provider.id,
+				label: provider.label,
+				remainingPct: res.remainingPct,
+				resetsIn: res.resetsIn,
+				available: true,
+			};
+		}
+		if (res.note && lastNote === "session inactive") {
+			lastNote = res.note;
+		}
+	}
+	return {
+		provider: provider.id,
+		label: provider.label,
+		remainingPct: null,
+		resetsIn: null,
+		available: false,
+		note: lastNote,
+	};
 }
 
 /**
  * Polls live cloud-seat quotas via `codexbar usage --provider <id> --json-only` in parallel
- * with a 30s cache. Local models are strictly excluded since they have zero quota limits.
+ * with per-provider Linux-compatible source fallbacks and a 30s cache.
+ * Local models are strictly excluded since they have zero quota limits.
  */
 export async function pollCodexBarQuotas(binOverride?: string): Promise<SeatQuotaRow[]> {
 	if (!binOverride && quotaCache && Date.now() - quotaCache.at < 30_000) {
@@ -365,10 +399,10 @@ export async function pollCodexBarQuotas(binOverride?: string): Promise<SeatQuot
 		resolveExecutableOnPath("/home/linuxbrew/.linuxbrew/bin/codexbar") ??
 		resolveExecutableOnPath("/opt/homebrew/bin/codexbar");
 
-	const providers: { id: string; label: string }[] = [
-		{ id: "antigravity", label: "Antigravity" },
-		{ id: "codex", label: "Codex" },
-		{ id: "claude", label: "Claude" },
+	const providers: CodexBarProviderSpec[] = [
+		{ id: "antigravity", label: "Antigravity", sources: [null, "oauth"] },
+		{ id: "codex", label: "Codex", sources: [null, "cli"] },
+		{ id: "claude", label: "Claude", sources: ["oauth", "cli"] },
 	];
 
 	if (!bin) {

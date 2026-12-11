@@ -163,6 +163,7 @@ test("System-1 milestone classifier supports Laya/GLiNER HTTP endpoint, heuristi
 	assert.equal(escalateTier("mid"), "high");
 	assert.equal(escalateTier("high"), null);
 	assert.deepEqual(selectCrossFamilyReviewerSeat("agy"), ["codex-high", "claude-primary"]);
-	assert.deepEqual(selectCrossFamilyReviewerSeat("codex"), ["agy-neon", "claude-primary"]);
-	assert.deepEqual(selectCrossFamilyReviewerSeat("local"), ["agy-neon", "codex-high"]);
+	assert.deepEqual(selectCrossFamilyReviewerSeat("codex"), ["claude-primary", "claude-high"]);
+	assert.deepEqual(selectCrossFamilyReviewerSeat("claude-code"), ["codex-high", "codex-primary"]);
+	assert.deepEqual(selectCrossFamilyReviewerSeat("local"), ["codex-high", "claude-primary"]);
 });

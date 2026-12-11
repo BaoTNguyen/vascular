@@ -228,13 +228,15 @@ export function escalateTier(current: MilestoneTier): MilestoneTier | null {
 
 /**
  * Picks an independent cross-family reviewer seat so a model family never grades its own build.
+ * Inner-loop reviews stay on Codex <-> Claude to keep Antigravity (`agy`) reserved for outer-loop work.
  */
 export function selectCrossFamilyReviewerSeat(
 	builderVendor: "agy" | "codex" | "claude-code" | "local" | "command" | "pi",
 ): string[] {
 	if (builderVendor === "agy") return ["codex-high", "claude-primary"];
-	if (builderVendor === "codex") return ["agy-neon", "claude-primary"];
-	return ["agy-neon", "codex-high"];
+	if (builderVendor === "codex") return ["claude-primary", "claude-high"];
+	if (builderVendor === "claude-code") return ["codex-high", "codex-primary"];
+	return ["codex-high", "claude-primary"];
 }
 
 export function topologicalOrderMilestones(nodes: MilestoneNode[]): MilestoneNode[] {

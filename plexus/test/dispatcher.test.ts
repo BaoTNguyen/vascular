@@ -57,23 +57,32 @@ test("dispatcher parses factory.toml, seeds seats, executes approved DAG with ti
 	try {
 		await pulse.ensureSchema();
 		const routing = loadFactoryRoutingConfig(REPO_ROOT);
-		assert.equal(Object.keys(routing.seats).length, 8);
+		assert.equal(Object.keys(routing.seats).length, 9);
+		assert.equal(routing.seats["claude-high"]?.model, "claude-opus-5-5");
 		assert.equal(routing.seats["local-default"]?.model, "qwen4-35b-a3b");
 		assert.equal(routing.seats["local-default"]?.maxConcurrency, 2);
 		assert.equal(routing.seats["local-heavy"]?.maxConcurrency, 1);
-		assert.deepEqual(routing.roles["builder-high"]?.fallbackChain, [
-			"agy-carbon",
-			"agy-neon",
+		assert.deepEqual(routing.roles["chief"]?.fallbackChain, [
+			"claude-high",
 			"codex-high",
+		]);
+		assert.deepEqual(routing.roles["builder-high"]?.fallbackChain, [
+			"codex-high",
+			"claude-primary",
 		]);
 		assert.deepEqual(routing.roles["builder-low"]?.fallbackChain, [
 			"local-default",
 			"codex-primary",
 			"claude-primary",
 		]);
+		assert.deepEqual(routing.roles["outer-loop"]?.fallbackChain, [
+			"agy-carbon",
+			"agy-neon",
+			"agy-hydrogen",
+		]);
 
 		const seeded = await ensureFactorySeatsRegistered(pulse, routing);
-		assert.equal(seeded, 8);
+		assert.equal(seeded, 9);
 		const seededAgain = await ensureFactorySeatsRegistered(pulse, routing);
 		assert.equal(seededAgain, 0);
 
@@ -194,13 +203,13 @@ test("dispatcher parses factory.toml, seeds seats, executes approved DAG with ti
 			const finalGoal = await cp.getGoal(goal.goal_id);
 			assert.equal(finalGoal?.status, "completed");
 
-			// Verify m1 ran on local-default (low), escalated to codex-primary (mid), then m2 ran on agy-carbon (high) with cross-family reviewer codex-high!
+			// Verify m1 ran on local-default (low), escalated to codex-primary (mid), then m2 ran on codex-high (high) with cross-family reviewer claude-primary (keeping agy reserved for outer-loop)!
 			assert.deepEqual(
 				executionLog.map((e) => `${e.milestoneId}:${e.tier}:${e.seatId}:${e.reviewer}`),
 				[
-					"m1:low:local-default:agy-neon",
-					"m1:mid:codex-primary:agy-neon",
-					"m2:high:agy-carbon:codex-high",
+					"m1:low:local-default:codex-high",
+					"m1:mid:codex-primary:claude-primary",
+					"m2:high:codex-high:claude-primary",
 				],
 			);
 

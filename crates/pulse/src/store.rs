@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -245,11 +246,11 @@ impl PulseStore {
         let client = self.require_client()?;
         let s = self.schema.as_str();
         let sql = format!(
-            r#"SELECT id, event_key, envelope::text, prev_hash, event_hash
+            r#"SELECT id, event_key, envelope::text, prev_hash, event_hash, coalesce(project, '__global__')
                FROM "{s}".events ORDER BY id ASC"#
         );
         let rows = client.query(&sql, &[]).await?;
-        let mut expected_prev = PULSE_GENESIS_HASH.to_owned();
+        let mut expected_prev_by_project: BTreeMap<String, String> = BTreeMap::new();
         let mut head_id: Option<i64> = None;
         let mut head_hash: Option<String> = None;
 
@@ -259,6 +260,12 @@ impl PulseStore {
             let envelope_text: String = row.get(2);
             let prev_hash: String = row.get(3);
             let event_hash: String = row.get(4);
+            let chain_key: String = row.get(5);
+
+            let expected_prev = expected_prev_by_project
+                .get(&chain_key)
+                .map(String::as_str)
+                .unwrap_or(PULSE_GENESIS_HASH);
 
             if prev_hash != expected_prev {
                 return Ok(HashChainVerification {
@@ -267,7 +274,9 @@ impl PulseStore {
                     head_id,
                     head_hash,
                     first_tampered_id: Some(id),
-                    reason: Some(format!("row {id} prev_hash mismatch (broken chain link)")),
+                    reason: Some(format!(
+                        "row {id} prev_hash mismatch (broken chain link for {chain_key})"
+                    )),
                 });
             }
             let preimage = format!("{prev_hash}|{id}|{event_key}|{envelope_text}");
@@ -283,7 +292,7 @@ impl PulseStore {
                     reason: Some(format!("row {id} event_hash mismatch (content altered)")),
                 });
             }
-            expected_prev = event_hash.clone();
+            expected_prev_by_project.insert(chain_key, event_hash.clone());
             head_id = Some(id);
             head_hash = Some(event_hash);
         }

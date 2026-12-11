@@ -7,3 +7,18 @@ node_modules/
 /spikes/*/out-*
 /spikes/*/node_modules/
 /spikes/research-evals/
+/lab/*/out/
+
+# secrets / local state (defense in depth)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+*.sqlite
+*.sqlite3
+*.db
+.claude/settings.local.json
+.DS_Store

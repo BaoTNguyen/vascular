@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import pg from "pg";
 import { PulseClient } from "../src/pulse.ts";
 import { selectSeat } from "../src/seats.ts";
-import type { TracerWorkflowConfig, TracerWorkflowOutcome } from "../src/workflow.ts";
+import { runTracerWorkflow, type TracerWorkflowConfig, type TracerWorkflowOutcome } from "../src/workflow.ts";
 
 const REPO_ROOT = resolve(new URL("../..", import.meta.url).pathname);
 const WORKER_CLI = resolve(new URL("../src/worker-cli.ts", import.meta.url).pathname);
@@ -265,6 +265,91 @@ test("Stage 1.6 tracer bullet completes end-to-end across plexus kill -9 with on
 			false,
 			"expected zero SQLite files",
 		);
+	} finally {
+		if (heartdProc && heartdProc.exitCode === null) {
+			heartdProc.kill("SIGTERM");
+			await waitExit(heartdProc, 5_000).catch(() => {});
+		}
+		await pool.query(`DROP SCHEMA IF EXISTS "${pulseSchema}" CASCADE`).catch(() => {});
+		await pool.query(`DROP SCHEMA IF EXISTS "${plexusSchema}" CASCADE`).catch(() => {});
+		await pulse.close();
+		rmSync(workDir, { recursive: true, force: true });
+	}
+});
+
+test("runTracerWorkflow executes distinct workflowIds independently in the same plexusSchema while replaying identical workflowId idempotently", async () => {
+	if (!existsSync(HEARTD_BIN)) {
+		execFileSync("cargo", ["build", "-p", "heartd"], { cwd: REPO_ROOT, stdio: "inherit" });
+	}
+
+	const suffix = `${process.pid}_${Date.now().toString(36)}_multi`;
+	const pulseSchema = `pulse_wf_${suffix}`;
+	const plexusSchema = `plexus_wf_${suffix}`;
+	const workDir = mkdtempSync(join(tmpdir(), "plexus-wf-multi-"));
+	const home = join(workDir, "home");
+	mkdirSync(home, { recursive: true });
+	const { repoDir } = createToyRepo(workDir);
+
+	const pool = new pg.Pool({ ...pgConfig(), max: 4 });
+	const pulse = new PulseClient({ pool, schema: pulseSchema, home });
+	const socketPath = join(home, "heartd.sock");
+	let heartdProc: ReturnType<typeof spawn> | null = null;
+
+	try {
+		await pulse.ensureSchema();
+		heartdProc = spawn(HEARTD_BIN, [], {
+			env: {
+				...process.env,
+				VASCULAR_HOME: home,
+				HEARTD_SOCKET: socketPath,
+				VASCULAR_INSTANCE: `wf_multi_${suffix}`,
+				VASCULAR_PG_DSN: pgDsnForHeartd(),
+				VASCULAR_PULSE_SCHEMA: pulseSchema,
+				VASCULAR_DOCKER_HOST: "unix:///var/run/docker.sock",
+				VASCULAR_MIRROR_DIR: repoDir,
+			},
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		await waitForFile(socketPath, 15_000);
+
+		const makeCfg = (workflowId: string, note: string): TracerWorkflowConfig => ({
+			workflowId,
+			project: "toy",
+			spec: `Add add(a, b) (${note})`,
+			repoDir,
+			image: `vascular-dev:0@sha256:${"a".repeat(64)}`,
+			runner: "command",
+			builderCommand: [
+				"sh",
+				"-lc",
+				`printf 'def add(a, b):\\n    return a + b  # ${note}\\n' > /work/mathlib.py && printf 'ok ${note}\\n' > /vascular/out/report.md`,
+			],
+			pgConfig: pgConfig(),
+			plexusSchema,
+			pulseSchema,
+			home,
+			heartdSocket: socketPath,
+		});
+
+		const wf1 = `wf1-${suffix}`;
+		const wf2 = `wf2-${suffix}`;
+
+		const out1 = await runTracerWorkflow(makeCfg(wf1, "first"));
+		const out2 = await runTracerWorkflow(makeCfg(wf2, "second"));
+		// Re-running wf1 against the same plexusSchema must idempotently return out1 without spawning a 3rd builder.
+		const out1Replay = await runTracerWorkflow(makeCfg(wf1, "first"));
+
+		assert.equal(out1.ok, true);
+		assert.equal(out2.ok, true);
+		assert.equal(out1.workflowId, wf1);
+		assert.equal(out2.workflowId, wf2);
+		assert.notEqual(out1.builderRunId, out2.builderRunId);
+		assert.notEqual(out1.candidateCommit, out2.candidateCommit);
+		assert.equal(out1Replay.builderRunId, out1.builderRunId);
+		assert.equal(out1Replay.candidateCommit, out1.candidateCommit);
+
+		const builderRuns = (await pulse.listRuns(20)).filter((r) => r.role === "builder");
+		assert.equal(builderRuns.length, 2, "expected exactly 2 builder sandboxes for 2 distinct workflowIds");
 	} finally {
 		if (heartdProc && heartdProc.exitCode === null) {
 			heartdProc.kill("SIGTERM");

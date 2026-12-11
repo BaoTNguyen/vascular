@@ -36,6 +36,12 @@ cli_version = "0.172.0"
 max_concurrency = 10
 model = "gpt-6.2-sol"
 
+[seats.claude-high]
+vendor = "claude-code"
+cli_version = "2.1.340"
+max_concurrency = 6
+model = "claude-opus-5-5"
+
 [seats.claude-primary]
 vendor = "claude-code"
 cli_version = "2.1.340"
@@ -56,17 +62,19 @@ max_concurrency = 1
 model = "qwen3.8-27b"
 endpoint = "http://127.0.0.1:8001/v1"
 
-# Tier 0: Single Main Agent ("Chief of Staff")
+# Tier 0: Single Main Agent ("Chief of Staff" — inner-loop planning, steering, handoff)
 [roles.chief]
-fallback_chain = ["agy-neon", "agy-carbon"]
+fallback_chain = ["claude-high", "codex-high"]
 allow_network = true
 allowed_network = [
-  { host = "generativelanguage.googleapis.com", port = 443 },
+  { host = "api.anthropic.com", port = 443 },
+  { host = "api.openai.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
 
 [roles.chief.allowed_secrets]
-agy-seat = "file"
+claude-seat = "file"
+codex-seat = "file"
 
 [roles.chief.max_limits]
 memory_mb = 4096
@@ -76,19 +84,19 @@ disk_mb = 2048
 nofile = 2048
 timeout_s = 1800
 
-# Tier 1: High-end architecture, deep refactors, hard debugging
+# Tier 1: High-end inner-loop architecture, deep refactors, hard debugging (Codex High -> Claude Primary)
 [roles.builder-high]
-fallback_chain = ["agy-carbon", "agy-neon", "codex-high"]
+fallback_chain = ["codex-high", "claude-primary"]
 allow_network = true
 allowed_network = [
-  { host = "generativelanguage.googleapis.com", port = 443 },
   { host = "api.openai.com", port = 443 },
+  { host = "api.anthropic.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
 
 [roles.builder-high.allowed_secrets]
-agy-seat = "file"
 codex-seat = "file"
+claude-seat = "file"
 
 [roles.builder-high.max_limits]
 memory_mb = 4096
@@ -98,21 +106,19 @@ disk_mb = 2048
 nofile = 2048
 timeout_s = 1800
 
-# Tier 2: Low-to-medium execution (Codex + Claude Code + Hydrogen + Local Heavy)
+# Tier 2: Low-to-medium inner-loop execution (Codex + Claude Code + Local Heavy)
 [roles.builder-mid]
-fallback_chain = ["codex-primary", "claude-primary", "agy-hydrogen", "local-heavy"]
+fallback_chain = ["codex-primary", "claude-primary", "local-heavy"]
 allow_network = true
 allowed_network = [
   { host = "api.openai.com", port = 443 },
   { host = "api.anthropic.com", port = 443 },
-  { host = "generativelanguage.googleapis.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
 
 [roles.builder-mid.allowed_secrets]
 codex-seat = "file"
 claude-seat = "file"
-agy-seat = "file"
 
 [roles.builder-mid.max_limits]
 memory_mb = 4096
@@ -122,7 +128,7 @@ disk_mb = 2048
 nofile = 2048
 timeout_s = 1800
 
-# Tier 3: Low-end & background tasks (Local dual-3090 always-on default -> Codex/Claude fallback)
+# Tier 3: Low-end & background inner-loop tasks (Local dual-3090 always-on default -> Codex/Claude fallback)
 [roles.builder-low]
 fallback_chain = ["local-default", "codex-primary", "claude-primary"]
 allow_network = true
@@ -144,21 +150,19 @@ disk_mb = 2048
 nofile = 2048
 timeout_s = 1200
 
-# Backwards-compatible default builder alias
+# Backwards-compatible default builder alias (inner loop: Codex + Claude + Local)
 [roles.builder]
-fallback_chain = ["codex-primary", "claude-primary", "agy-neon"]
+fallback_chain = ["codex-primary", "claude-primary", "local-heavy"]
 allow_network = true
 allowed_network = [
   { host = "api.openai.com", port = 443 },
   { host = "api.anthropic.com", port = 443 },
-  { host = "generativelanguage.googleapis.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
 
 [roles.builder.allowed_secrets]
 codex-seat = "file"
 claude-seat = "file"
-agy-seat = "file"
 
 [roles.builder.max_limits]
 memory_mb = 4096
@@ -168,20 +172,18 @@ disk_mb = 2048
 nofile = 2048
 timeout_s = 1800
 
-# Cross-family independent code reviewer
+# Cross-family independent inner-loop code reviewer (Codex <-> Claude)
 [roles.reviewer]
-fallback_chain = ["codex-high", "agy-neon", "claude-primary"]
+fallback_chain = ["codex-high", "claude-primary"]
 allow_network = true
 allowed_network = [
   { host = "api.openai.com", port = 443 },
-  { host = "generativelanguage.googleapis.com", port = 443 },
   { host = "api.anthropic.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
 
 [roles.reviewer.allowed_secrets]
 codex-seat = "file"
-agy-seat = "file"
 claude-seat = "file"
 
 [roles.reviewer.max_limits]
@@ -191,6 +193,26 @@ pids = 512
 disk_mb = 2048
 nofile = 2048
 timeout_s = 900
+
+# Outer Loop: Important factory-level improvements, harness/evals optimization, high-leverage upgrades
+[roles.outer-loop]
+fallback_chain = ["agy-carbon", "agy-neon", "agy-hydrogen"]
+allow_network = true
+allowed_network = [
+  { host = "generativelanguage.googleapis.com", port = 443 },
+]
+allowed_writable_paths = ["/work", "/vascular/out"]
+
+[roles.outer-loop.allowed_secrets]
+agy-seat = "file"
+
+[roles.outer-loop.max_limits]
+memory_mb = 4096
+cpus = 4.0
+pids = 512
+disk_mb = 2048
+nofile = 2048
+timeout_s = 1800
 
 [roles.checker]
 fallback_chain = ["command"]

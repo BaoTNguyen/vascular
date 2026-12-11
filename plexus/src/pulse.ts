@@ -121,13 +121,45 @@ export interface PulseFlushStats {
 	droppedCount: number;
 }
 
+export interface ProjectChainHead {
+	max_id: number;
+	event_hash: string;
+}
+
+export interface HashChainVerifyOptions {
+	afterId?: number;
+	projectHeads?: Record<string, string>;
+	project?: string;
+}
+
 export interface HashChainVerifyResult {
 	ok: boolean;
 	checkedRows: number;
 	headId: number | null;
 	headHash: string | null;
+	projectHeads: Record<string, ProjectChainHead>;
 	firstTamperedId: number | null;
 	reason: string | null;
+}
+
+export interface ArchivedPartitionRow {
+	partition_name: string;
+	min_id: number;
+	max_id: number;
+	start_ts: string;
+	end_ts: string;
+	row_count: number;
+	project_heads: Record<string, ProjectChainHead>;
+	iceberg_snapshot_id: string | null;
+	archive_uri: string;
+	archived_at: string;
+	detached_at: string | null;
+}
+
+export interface EventsPartitionInfo {
+	partition_name: string;
+	bound_expr: string;
+	row_count: number;
 }
 
 export const PULSE_GENESIS_HASH = "0".repeat(64);
@@ -149,14 +181,41 @@ export function assertSchemaName(schema: string): string {
 	return schema;
 }
 
-export function pulseSchemaDdl(schema: string): string {
+export function pulseSchemaDdl(schema: string, opts?: { partitionedEvents?: boolean }): string {
 	const s = assertSchemaName(schema);
-	return `
-CREATE SCHEMA IF NOT EXISTS "${s}";
-CREATE TABLE IF NOT EXISTS "${s}".events (
+	const eventsTableDdl = opts?.partitionedEvents
+		? `CREATE TABLE IF NOT EXISTS "${s}".events (
+	id BIGSERIAL,
+	event_key TEXT NOT NULL,
+	ts TIMESTAMPTZ NOT NULL,
+	ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	source TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	project TEXT,
+	run_id TEXT,
+	trace_id TEXT,
+	span_id TEXT,
+	parent_span_id TEXT,
+	start_offset_us BIGINT,
+	duration_us BIGINT,
+	manifest_hash TEXT,
+	vascular_commit TEXT,
+	prev_hash TEXT NOT NULL DEFAULT '',
+	event_hash TEXT NOT NULL DEFAULT '',
+	envelope JSONB NOT NULL,
+	PRIMARY KEY (id, ingested_at),
+	UNIQUE (event_key, ingested_at)
+) PARTITION BY RANGE (ingested_at);
+CREATE TABLE IF NOT EXISTS "${s}".events_default PARTITION OF "${s}".events DEFAULT;
+CREATE TABLE IF NOT EXISTS "${s}".event_keys (
+	event_key TEXT PRIMARY KEY,
+	ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);`
+		: `CREATE TABLE IF NOT EXISTS "${s}".events (
 	id BIGSERIAL PRIMARY KEY,
 	event_key TEXT NOT NULL UNIQUE,
 	ts TIMESTAMPTZ NOT NULL,
+	ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 	source TEXT NOT NULL,
 	kind TEXT NOT NULL,
 	project TEXT,
@@ -171,15 +230,37 @@ CREATE TABLE IF NOT EXISTS "${s}".events (
 	prev_hash TEXT NOT NULL DEFAULT '',
 	event_hash TEXT NOT NULL DEFAULT '',
 	envelope JSONB NOT NULL
-);
+);`;
+	const alterEventsDdl = opts?.partitionedEvents
+		? ""
+		: `ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS parent_span_id TEXT;
 ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS start_offset_us BIGINT;
 ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS duration_us BIGINT;
 ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT '';
-ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS event_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE "${s}".events ADD COLUMN IF NOT EXISTS event_hash TEXT NOT NULL DEFAULT '';`;
+	return `
+CREATE SCHEMA IF NOT EXISTS "${s}";
+${eventsTableDdl}
+${alterEventsDdl}
 CREATE INDEX IF NOT EXISTS events_run_id_idx ON "${s}".events (run_id, id);
 CREATE INDEX IF NOT EXISTS events_trace_span_idx ON "${s}".events (trace_id, span_id);
 CREATE INDEX IF NOT EXISTS events_project_kind_ts_idx ON "${s}".events (project, kind, ts DESC);
+CREATE INDEX IF NOT EXISTS events_project_chain_idx ON "${s}".events (coalesce(project, '__global__'), id DESC);
+
+CREATE TABLE IF NOT EXISTS "${s}".archived_partitions (
+	partition_name TEXT PRIMARY KEY,
+	min_id BIGINT NOT NULL,
+	max_id BIGINT NOT NULL,
+	start_ts TIMESTAMPTZ NOT NULL,
+	end_ts TIMESTAMPTZ NOT NULL,
+	row_count BIGINT NOT NULL,
+	project_heads JSONB NOT NULL DEFAULT '{}'::jsonb,
+	iceberg_snapshot_id TEXT,
+	archive_uri TEXT NOT NULL,
+	archived_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	detached_at TIMESTAMPTZ
+);
 
 CREATE OR REPLACE FUNCTION "${s}".pulse_reject_mutation() RETURNS trigger AS $$
 BEGIN
@@ -194,11 +275,14 @@ CREATE TRIGGER events_no_mutate
 
 CREATE OR REPLACE FUNCTION "${s}".pulse_chain_event_hash() RETURNS trigger AS $$
 DECLARE
+	chain_key TEXT;
 	last_hash TEXT;
 BEGIN
-	PERFORM pg_advisory_xact_lock(hashtext('vascular:pulse:chain:' || TG_TABLE_SCHEMA));
+	chain_key := coalesce(NEW.project, '__global__');
+	PERFORM pg_advisory_xact_lock(hashtext('vascular:pulse:chain:' || TG_TABLE_SCHEMA || ':' || chain_key));
 	SELECT event_hash INTO last_hash
 	FROM "${s}".events
+	WHERE coalesce(project, '__global__') = chain_key
 	ORDER BY id DESC
 	LIMIT 1;
 	IF last_hash IS NULL OR last_hash = '' THEN
@@ -420,6 +504,7 @@ export class PulseClient {
 	readonly #flushIntervalMs: number;
 	readonly #batchSize: number;
 	readonly #maxBufferSize: number;
+	readonly #partitionedEvents: boolean;
 	readonly #ringBuffer: BufferedEventItem[] = [];
 	#flushTimer: NodeJS.Timeout | null = null;
 	#flushing: Promise<number> | null = null;
@@ -438,6 +523,7 @@ export class PulseClient {
 		flushIntervalMs?: number;
 		batchSize?: number;
 		maxBufferSize?: number;
+		partitionedEvents?: boolean;
 	}) {
 		this.#pool = options.pool ?? null;
 		this.#schema = assertSchemaName(options.schema ?? "pulse");
@@ -447,6 +533,15 @@ export class PulseClient {
 		this.#flushIntervalMs = options.flushIntervalMs ?? 15;
 		this.#batchSize = options.batchSize ?? 64;
 		this.#maxBufferSize = options.maxBufferSize ?? 4096;
+		this.#partitionedEvents = options.partitionedEvents ?? false;
+	}
+
+	get pool(): pg.Pool | null {
+		return this.#pool;
+	}
+
+	get isPartitionedEvents(): boolean {
+		return this.#partitionedEvents;
 	}
 
 	get usesRustSocket(): boolean {
@@ -494,7 +589,132 @@ export class PulseClient {
 
 	async ensureSchema(): Promise<void> {
 		if (!this.#pool) throw new Error("postgres unavailable (spool-only mode)");
-		await this.#pool.query(pulseSchemaDdl(this.#schema));
+		await this.#pool.query(pulseSchemaDdl(this.#schema, { partitionedEvents: this.#partitionedEvents }));
+	}
+
+	/**
+	 * Creates a time-range partition of `events` on `ingested_at` (for `partitionedEvents: true` schemas)
+	 * and attaches the immutability trigger so direct DELETE/UPDATE/TRUNCATE on the child is also blocked.
+	 */
+	async ensureEventsPartition(opts: { name: string; startTs: string; endTs: string }): Promise<string> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const s = this.#schema;
+		const partName = assertSchemaName(opts.name);
+		await this.#pool.query(
+			`CREATE TABLE IF NOT EXISTS "${s}"."${partName}"
+			 PARTITION OF "${s}".events
+			 FOR VALUES FROM ('${opts.startTs.replace(/'/g, "''")}') TO ('${opts.endTs.replace(/'/g, "''")}')`,
+		);
+		await this.#pool.query(
+			`DROP TRIGGER IF EXISTS events_no_mutate ON "${s}"."${partName}";
+			 CREATE TRIGGER events_no_mutate
+			 BEFORE UPDATE OR DELETE OR TRUNCATE ON "${s}"."${partName}"
+			 FOR EACH STATEMENT EXECUTE FUNCTION "${s}".pulse_reject_mutation();`,
+		);
+		return partName;
+	}
+
+	async listEventsPartitions(): Promise<EventsPartitionInfo[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const s = this.#schema;
+		const res = await this.#pool.query<{
+			partition_name: string;
+			bound_expr: string;
+		}>(
+			`SELECT c.relname AS partition_name,
+			        pg_get_expr(c.relpartbound, c.oid) AS bound_expr
+			 FROM pg_inherits i
+			 JOIN pg_class p ON p.oid = i.inhparent
+			 JOIN pg_class c ON c.oid = i.inhrelid
+			 JOIN pg_namespace n ON n.oid = p.relnamespace
+			 WHERE n.nspname = $1 AND p.relname = 'events'
+			 ORDER BY c.relname ASC`,
+			[s],
+		);
+		const out: EventsPartitionInfo[] = [];
+		for (const row of res.rows) {
+			const part = assertSchemaName(row.partition_name);
+			const cnt = await this.#pool.query<{ n: string }>(`SELECT COUNT(*)::text AS n FROM "${s}"."${part}"`);
+			out.push({
+				partition_name: part,
+				bound_expr: row.bound_expr,
+				row_count: Number(cnt.rows[0]?.n ?? 0),
+			});
+		}
+		return out;
+	}
+
+	/**
+	 * Safely detaches a cold partition from `events` after enforcing a grace window
+	 * (default 48h) unless `force: true`, and records `detached_at` in `archived_partitions`.
+	 */
+	async detachEventsPartition(
+		partitionName: string,
+		opts?: { graceWindowHours?: number; force?: boolean; dropAfterDetach?: boolean },
+	): Promise<{ detached: boolean; dropped: boolean }> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const s = this.#schema;
+		const part = assertSchemaName(partitionName);
+		const graceHours = opts?.graceWindowHours ?? 48;
+
+		if (!opts?.force) {
+			const arch = await this.#pool.query<{ end_ts: string }>(
+				`SELECT end_ts::text FROM "${s}".archived_partitions WHERE partition_name = $1`,
+				[part],
+			);
+			const endTs = arch.rows[0]?.end_ts;
+			if (!endTs) {
+				throw new Error(`refusing to detach unarchived partition ${part} without force=true`);
+			}
+			const ageMs = Date.now() - Date.parse(endTs);
+			if (ageMs < graceHours * 3600_000) {
+				throw new Error(
+					`partition ${part} is still within ${graceHours}h grace window (age=${Math.round(ageMs / 3600_000)}h)`,
+				);
+			}
+		}
+
+		await this.#pool.query(`ALTER TABLE "${s}".events DETACH PARTITION "${s}"."${part}"`);
+		await this.#pool.query(
+			`UPDATE "${s}".archived_partitions SET detached_at = NOW() WHERE partition_name = $1`,
+			[part],
+		);
+		let dropped = false;
+		if (opts?.dropAfterDetach) {
+			await this.#pool.query(`DROP TABLE IF EXISTS "${s}"."${part}"`);
+			dropped = true;
+		}
+		return { detached: true, dropped };
+	}
+
+	async listArchivedPartitions(): Promise<ArchivedPartitionRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const s = this.#schema;
+		const res = await this.#pool.query<{
+			partition_name: string;
+			min_id: string;
+			max_id: string;
+			start_ts: string;
+			end_ts: string;
+			row_count: string;
+			project_heads: Record<string, ProjectChainHead>;
+			iceberg_snapshot_id: string | null;
+			archive_uri: string;
+			archived_at: string;
+			detached_at: string | null;
+		}>(
+			`SELECT partition_name, min_id::text, max_id::text, start_ts::text, end_ts::text,
+			        row_count::text, project_heads, iceberg_snapshot_id, archive_uri,
+			        archived_at::text, detached_at::text
+			 FROM "${s}".archived_partitions
+			 ORDER BY min_id ASC`,
+		);
+		return res.rows.map((r) => ({
+			...r,
+			min_id: Number(r.min_id),
+			max_id: Number(r.max_id),
+			row_count: Number(r.row_count),
+		}));
 	}
 
 	async #insertEvent(pool: pg.Pool, env: Envelope, compact: string): Promise<void> {
@@ -543,13 +763,79 @@ export class PulseClient {
 				it.compact,
 			);
 		}
+		if (this.#partitionedEvents) {
+			const deduped: BufferedEventItem[] = [];
+			const seen = new Set<string>();
+			for (const it of batch) {
+				if (!seen.has(it.key)) {
+					seen.add(it.key);
+					deduped.push(it);
+				}
+			}
+			const client = await pool.connect();
+			try {
+				await client.query("BEGIN");
+				const claimRes = await client.query<{ event_key: string }>(
+					`INSERT INTO "${s}".event_keys (event_key)
+					 SELECT unnest($1::text[])
+					 ON CONFLICT (event_key) DO NOTHING
+					 RETURNING event_key`,
+					[deduped.map((it) => it.key)],
+				);
+				const claimed = new Set(claimRes.rows.map((r) => r.event_key));
+				const fresh = deduped.filter((it) => claimed.has(it.key));
+				if (fresh.length > 0) {
+					const freshPlaceholders: string[] = [];
+					const freshParams: unknown[] = [];
+					for (let i = 0; i < fresh.length; i++) {
+						const it = fresh[i]!;
+						const base = i * cols;
+						freshPlaceholders.push(
+							`($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12}, $${base + 13}, $${base + 14}::jsonb)`,
+						);
+						freshParams.push(
+							it.key,
+							it.env.ts,
+							it.env.source,
+							it.env.kind,
+							it.env.project ?? null,
+							it.env.run_id ?? null,
+							it.env.trace_id ?? null,
+							it.env.span_id ?? null,
+							it.parentSpanId,
+							it.startOffsetUs,
+							it.durationUs,
+							it.env.manifest_hash ?? null,
+							it.env.vascular_commit ?? null,
+							it.compact,
+						);
+					}
+					await client.query(
+						`INSERT INTO "${s}".events (
+							event_key, ts, source, kind, project, run_id, trace_id,
+							span_id, parent_span_id, start_offset_us, duration_us,
+							manifest_hash, vascular_commit, envelope
+						) VALUES ${freshPlaceholders.join(", ")}
+						ON CONFLICT DO NOTHING`,
+						freshParams,
+					);
+				}
+				await client.query("COMMIT");
+			} catch (err) {
+				await client.query("ROLLBACK").catch(() => {});
+				throw err;
+			} finally {
+				client.release();
+			}
+			return;
+		}
 		await pool.query(
 			`INSERT INTO "${s}".events (
 				event_key, ts, source, kind, project, run_id, trace_id,
 				span_id, parent_span_id, start_offset_us, duration_us,
 				manifest_hash, vascular_commit, envelope
 			) VALUES ${placeholders.join(", ")}
-			ON CONFLICT (event_key) DO NOTHING`,
+			ON CONFLICT DO NOTHING`,
 			params,
 		);
 	}
@@ -1495,40 +1781,69 @@ export class PulseClient {
 	}
 
 	/**
-	 * Layer 3 Tamper-Evident Verification: walks every row in `events` ordered by `id ASC`
-	 * and verifies both `prev_hash` linkage and `sha256(prev_hash|id|event_key|envelope::text)`.
+	 * Layer 3 Tamper-Evident Verification: walks rows in `events` ordered by `id ASC`
+	 * (optionally incrementally from `afterId` + `projectHeads` seed) and verifies per-project
+	 * `prev_hash` linkage and `sha256(prev_hash|id|event_key|envelope::text)`.
 	 */
-	async verifyHashChain(): Promise<HashChainVerifyResult> {
-		if (this.#socketClient) {
-			return this.#socketClient.verify();
+	async verifyHashChain(opts?: HashChainVerifyOptions): Promise<HashChainVerifyResult> {
+		if (this.#socketClient && !opts?.afterId && !opts?.projectHeads && !opts?.project) {
+			const res = await this.#socketClient.verify();
+			return { ...res, projectHeads: res.projectHeads ?? {} };
 		}
 		if (!this.#pool) throw new Error("postgres unavailable");
 		await this.flush();
+
+		const whereClauses: string[] = [];
+		const params: unknown[] = [];
+		if (typeof opts?.afterId === "number" && opts.afterId > 0) {
+			params.push(opts.afterId);
+			whereClauses.push(`id > $${params.length}`);
+		}
+		if (opts?.project) {
+			params.push(opts.project);
+			whereClauses.push(`coalesce(project, '__global__') = $${params.length}`);
+		}
+		const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+
 		const res = await this.#pool.query<{
 			id: string;
 			event_key: string;
 			envelope_text: string;
 			prev_hash: string;
 			event_hash: string;
+			chain_key: string;
 		}>(
-			`SELECT id::text, event_key, envelope::text AS envelope_text, prev_hash, event_hash
+			`SELECT id::text, event_key, envelope::text AS envelope_text,
+			        prev_hash, event_hash, coalesce(project, '__global__') AS chain_key
 			 FROM "${this.#schema}".events
+			 ${whereSql}
 			 ORDER BY id ASC`,
+			params,
 		);
-		let expectedPrev = PULSE_GENESIS_HASH;
-		let headId: number | null = null;
+
+		const expectedPrevByProject = new Map<string, string>();
+		const projectHeads: Record<string, ProjectChainHead> = {};
+		if (opts?.projectHeads) {
+			for (const [proj, hash] of Object.entries(opts.projectHeads)) {
+				expectedPrevByProject.set(proj, hash);
+			}
+		}
+
+		let headId: number | null = opts?.afterId ?? null;
 		let headHash: string | null = null;
 
 		for (const row of res.rows) {
 			const idNum = Number(row.id);
+			const expectedPrev = expectedPrevByProject.get(row.chain_key) ?? PULSE_GENESIS_HASH;
 			if (row.prev_hash !== expectedPrev) {
 				return {
 					ok: false,
 					checkedRows: res.rows.length,
 					headId,
 					headHash,
+					projectHeads,
 					firstTamperedId: idNum,
-					reason: `row ${idNum} prev_hash mismatch (broken chain link)`,
+					reason: `row ${idNum} prev_hash mismatch (broken chain link for ${row.chain_key})`,
 				};
 			}
 			const recomputed = createHash("sha256")
@@ -1540,11 +1855,13 @@ export class PulseClient {
 					checkedRows: res.rows.length,
 					headId,
 					headHash,
+					projectHeads,
 					firstTamperedId: idNum,
 					reason: `row ${idNum} event_hash mismatch (content altered)`,
 				};
 			}
-			expectedPrev = row.event_hash;
+			expectedPrevByProject.set(row.chain_key, row.event_hash);
+			projectHeads[row.chain_key] = { max_id: idNum, event_hash: row.event_hash };
 			headId = idNum;
 			headHash = row.event_hash;
 		}
@@ -1554,6 +1871,7 @@ export class PulseClient {
 			checkedRows: res.rows.length,
 			headId,
 			headHash,
+			projectHeads,
 			firstTamperedId: null,
 			reason: null,
 		};
@@ -1564,6 +1882,93 @@ export class PulseClient {
 		if (this.#socketClient) await this.#socketClient.close().catch(() => {});
 		if (this.#pool) await this.#pool.end();
 	}
+}
+
+export interface PruneDurableResult {
+	prunedWorkflows: number;
+	prunedTables: Record<string, number>;
+}
+
+/**
+ * Prunes finished `pi_durable` workflow journals older than `olderThanDays` (default 14)
+ * from a `pi_durable` schema so finished runs don't bloat Postgres at multi-project scale.
+ * Active, running, or parked workflows are never touched.
+ */
+export async function pruneCompletedDurableWorkflows(
+	pool: pg.Pool,
+	piDurableSchema: string,
+	opts?: { olderThanDays?: number; dryRun?: boolean },
+): Promise<PruneDurableResult> {
+	const s = assertSchemaName(piDurableSchema);
+	const days = Math.max(0, opts?.olderThanDays ?? 14);
+	const cutoffIso = new Date(Date.now() - days * 86_400_000).toISOString();
+
+	const tablesRes = await pool.query<{ table_name: string }>(
+		`SELECT table_name FROM information_schema.tables WHERE table_schema = $1`,
+		[s],
+	);
+	const tableSet = new Set(tablesRes.rows.map((r) => r.table_name));
+	const wfTable = tableSet.has("workflows")
+		? "workflows"
+		: tableSet.has("pi_durable_workflows")
+			? "pi_durable_workflows"
+			: null;
+	if (!wfTable) {
+		return { prunedWorkflows: 0, prunedTables: {} };
+	}
+
+	const colsRes = await pool.query<{ column_name: string }>(
+		`SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2`,
+		[s, wfTable],
+	);
+	const cols = new Set(colsRes.rows.map((r) => r.column_name));
+	const idCol = cols.has("id") ? "id" : cols.has("workflow_id") ? "workflow_id" : null;
+	const statusCol = cols.has("status") ? "status" : null;
+	const tsCol = cols.has("updated_at")
+		? "updated_at"
+		: cols.has("completed_at")
+			? "completed_at"
+			: cols.has("created_at")
+				? "created_at"
+				: null;
+	if (!idCol || !statusCol || !tsCol) {
+		return { prunedWorkflows: 0, prunedTables: {} };
+	}
+
+	const candidates = await pool.query<{ id: string }>(
+		`SELECT "${idCol}"::text AS id
+		 FROM "${s}"."${wfTable}"
+		 WHERE "${statusCol}" IN ('completed', 'failed', 'cancelled')
+		   AND "${tsCol}" < $1::timestamptz`,
+		[cutoffIso],
+	);
+	const ids = candidates.rows.map((r) => r.id);
+	if (ids.length === 0 || opts?.dryRun) {
+		return { prunedWorkflows: ids.length, prunedTables: {} };
+	}
+
+	const prunedTables: Record<string, number> = {};
+	const childTables = [...tableSet].filter((t) => t !== wfTable);
+	for (const child of childTables) {
+		const childColsRes = await pool.query<{ column_name: string }>(
+			`SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2`,
+			[s, child],
+		);
+		const childCols = new Set(childColsRes.rows.map((r) => r.column_name));
+		if (childCols.has("workflow_id")) {
+			const del = await pool.query(
+				`DELETE FROM "${s}"."${child}" WHERE workflow_id::text = ANY($1::text[])`,
+				[ids],
+			);
+			prunedTables[child] = del.rowCount ?? 0;
+		}
+	}
+	const delWf = await pool.query(
+		`DELETE FROM "${s}"."${wfTable}" WHERE "${idCol}"::text = ANY($1::text[])`,
+		[ids],
+	);
+	prunedTables[wfTable] = delWf.rowCount ?? 0;
+	return { prunedWorkflows: delWf.rowCount ?? 0, prunedTables };
 }
 
 function cosineSimilarity(a: number[], b: number[]): number {

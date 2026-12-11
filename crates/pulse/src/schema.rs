@@ -74,6 +74,21 @@ ALTER TABLE "{s}".events ADD COLUMN IF NOT EXISTS event_hash TEXT NOT NULL DEFAU
 CREATE INDEX IF NOT EXISTS events_run_id_idx ON "{s}".events (run_id, id);
 CREATE INDEX IF NOT EXISTS events_trace_span_idx ON "{s}".events (trace_id, span_id);
 CREATE INDEX IF NOT EXISTS events_project_kind_ts_idx ON "{s}".events (project, kind, ts DESC);
+CREATE INDEX IF NOT EXISTS events_project_chain_idx ON "{s}".events (coalesce(project, '__global__'), id DESC);
+
+CREATE TABLE IF NOT EXISTS "{s}".archived_partitions (
+    partition_name TEXT PRIMARY KEY,
+    min_id BIGINT NOT NULL,
+    max_id BIGINT NOT NULL,
+    start_ts TIMESTAMPTZ NOT NULL,
+    end_ts TIMESTAMPTZ NOT NULL,
+    row_count BIGINT NOT NULL,
+    project_heads JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    iceberg_snapshot_id TEXT,
+    archive_uri TEXT NOT NULL,
+    archived_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    detached_at TIMESTAMPTZ
+);
 
 CREATE OR REPLACE FUNCTION "{s}".pulse_reject_mutation() RETURNS trigger AS $$
 BEGIN
@@ -88,11 +103,14 @@ CREATE TRIGGER events_no_mutate
 
 CREATE OR REPLACE FUNCTION "{s}".pulse_chain_event_hash() RETURNS trigger AS $$
 DECLARE
+    chain_key TEXT;
     last_hash TEXT;
 BEGIN
-    PERFORM pg_advisory_xact_lock(hashtext('vascular:pulse:chain:' || TG_TABLE_SCHEMA));
+    chain_key := coalesce(NEW.project, '__global__');
+    PERFORM pg_advisory_xact_lock(hashtext('vascular:pulse:chain:' || TG_TABLE_SCHEMA || ':' || chain_key));
     SELECT event_hash INTO last_hash
     FROM "{s}".events
+    WHERE coalesce(project, '__global__') = chain_key
     ORDER BY id DESC
     LIMIT 1;
     IF last_hash IS NULL OR last_hash = '' THEN

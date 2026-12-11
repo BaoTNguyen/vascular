@@ -45,3 +45,6 @@ export * from "./evals.ts";
 export * from "./api-extended.ts";
 export * from "./tracer.ts";
 export * from "./pulse-worm.ts";
+export * from "./arteries.ts";
+export * from "./otel.ts";
+export * from "./iceberg.ts";

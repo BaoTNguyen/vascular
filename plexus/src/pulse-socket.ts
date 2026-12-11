@@ -140,6 +140,7 @@ export class PulseSocketClient {
 			checkedRows: Number(res.checkedRows ?? 0),
 			headId: typeof res.headId === "number" ? res.headId : null,
 			headHash: typeof res.headHash === "string" ? res.headHash : null,
+			projectHeads: (res.projectHeads as HashChainVerifyResult["projectHeads"]) ?? {},
 			firstTamperedId: typeof res.firstTamperedId === "number" ? res.firstTamperedId : null,
 			reason: typeof res.reason === "string" ? res.reason : null,
 		};

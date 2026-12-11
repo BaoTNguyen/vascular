@@ -22,7 +22,10 @@ use crate::error::{HeartdError, Result};
 
 const PROXY_SCRIPT: &str = r#"
 import asyncio, json, os
+from urllib.parse import urlsplit
 ALLOW = {tuple(h.rsplit(":", 1)) for h in os.environ["ALLOW"].split(",") if h}
+GATEWAY = os.environ.get("MODEL_GATEWAY", "").strip()
+GW_HOST, GW_PORT = (GATEWAY.rsplit(":", 1) if ":" in GATEWAY else ("", ""))
 async def pipe(r, w):
     try:
         while data := await r.read(65536):
@@ -30,22 +33,54 @@ async def pipe(r, w):
     finally:
         w.close()
 async def handle(r, w):
-    line = (await r.readline()).decode(errors="replace").strip()
-    while (await r.readline()) not in (b"\r\n", b"\n", b""): pass
+    raw_line = await r.readline()
+    if not raw_line:
+        w.close(); return
+    line = raw_line.decode(errors="replace").strip()
     parts = line.split()
-    if len(parts) != 3 or parts[0] != "CONNECT" or ":" not in parts[1]:
+    if len(parts) != 3:
         w.write(b"HTTP/1.1 403 Forbidden\r\n\r\n"); await w.drain(); w.close(); return
-    host, port = parts[1].rsplit(":", 1)
-    if (host.lower(), port) not in ALLOW:
-        print(json.dumps({"decision":"deny","host":host,"port":port}), flush=True)
-        w.write(b"HTTP/1.1 403 Forbidden\r\n\r\n"); await w.drain(); w.close(); return
-    try:
-        ur, uw = await asyncio.open_connection(host, int(port))
-    except OSError:
-        w.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"); await w.drain(); w.close(); return
-    print(json.dumps({"decision":"allow","host":host,"port":port}), flush=True)
-    w.write(b"HTTP/1.1 200 Connection Established\r\n\r\n"); await w.drain()
-    await asyncio.gather(pipe(r, uw), pipe(ur, w), return_exceptions=True)
+    if parts[0] == "CONNECT" and ":" in parts[1]:
+        while (await r.readline()) not in (b"\r\n", b"\n", b""): pass
+        host, port = parts[1].rsplit(":", 1)
+        if (host.lower(), port) not in ALLOW:
+            print(json.dumps({"decision":"deny","host":host,"port":port}), flush=True)
+            w.write(b"HTTP/1.1 403 Forbidden\r\n\r\n"); await w.drain(); w.close(); return
+        try:
+            ur, uw = await asyncio.open_connection(host, int(port))
+        except OSError:
+            w.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"); await w.drain(); w.close(); return
+        print(json.dumps({"decision":"allow","host":host,"port":port}), flush=True)
+        w.write(b"HTTP/1.1 200 Connection Established\r\n\r\n"); await w.drain()
+        await asyncio.gather(pipe(r, uw), pipe(ur, w), return_exceptions=True)
+        return
+    if GW_HOST and parts[1].startswith("http://"):
+        u = urlsplit(parts[1])
+        host = (u.hostname or "").lower()
+        port = str(u.port or 80)
+        if (host, port) not in ALLOW:
+            print(json.dumps({"decision":"deny","host":host,"port":port}), flush=True)
+            w.write(b"HTTP/1.1 403 Forbidden\r\n\r\n"); await w.drain(); w.close(); return
+        hdrs = []
+        while True:
+            h = await r.readline()
+            if h in (b"\r\n", b"\n", b""): break
+            hl = h.decode(errors="replace")
+            if hl.lower().startswith("proxy-"): continue
+            hdrs.append(h)
+        try:
+            ur, uw = await asyncio.open_connection(GW_HOST, int(GW_PORT))
+        except OSError:
+            w.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"); await w.drain(); w.close(); return
+        print(json.dumps({"decision":"allow","host":host,"port":port,"gateway":GATEWAY}), flush=True)
+        path = (u.path or "/") + (("?" + u.query) if u.query else "")
+        uw.write(f"{parts[0]} {path} {parts[2]}\r\n".encode())
+        for h in hdrs: uw.write(h)
+        uw.write(b"\r\n")
+        await uw.drain()
+        await asyncio.gather(pipe(r, uw), pipe(ur, w), return_exceptions=True)
+        return
+    w.write(b"HTTP/1.1 403 Forbidden\r\n\r\n"); await w.drain(); w.close()
 async def main():
     s = await asyncio.start_server(handle, "0.0.0.0", 3128)
     print(json.dumps({"ready": True}), flush=True)
@@ -537,7 +572,10 @@ async fn setup_proxy_if_needed(
         .collect::<Vec<_>>()
         .join(",");
     let allow_env = format!("ALLOW={allow_csv}");
-    let proxy_args = [
+    let gateway_env = std::env::var("VASCULAR_MODEL_GATEWAY")
+        .ok()
+        .map(|g| format!("MODEL_GATEWAY={g}"));
+    let mut proxy_args: Vec<&str> = vec![
         "run",
         "-d",
         "--init",
@@ -545,11 +583,12 @@ async fn setup_proxy_if_needed(
         &names.proxy,
         "-e",
         &allow_env,
-        image,
-        "python3",
-        "-c",
-        PROXY_SCRIPT,
     ];
+    if let Some(ref gw) = gateway_env {
+        proxy_args.push("-e");
+        proxy_args.push(gw);
+    }
+    proxy_args.extend([image, "python3", "-c", PROXY_SCRIPT]);
     // Create the internal network and start the proxy container concurrently.
     let (net_res, proxy_res) = tokio::join!(
         docker.create_internal_network(&names.network),

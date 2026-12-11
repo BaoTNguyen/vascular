@@ -55,7 +55,11 @@ export interface TracerWorkflowConfig {
 	fallbackChain?: string[];
 	maxConcurrencyBySeat?: Record<string, number>;
 	builderCommand?: [string, ...string[]];
+	builderEnv?: Record<string, string>;
 	networkMode?: "none" | "proxy";
+	networkAllowOverride?: { host: string; port: number }[];
+	secretsOverride?: string[];
+	includeSkills?: string[];
 	pgConfig: pg.PoolConfig;
 	plexusSchema: string;
 	pulseSchema: string;
@@ -119,13 +123,15 @@ type WorkflowState =
 			builderKey: string;
 	  };
 
-const WorkflowDoc = defineDoc<{ taskId: TaskId<TracerWorkflowOutcome> | null }>({
+const WorkflowDoc = defineDoc<{
+	tasksByWorkflowId?: Record<string, TaskId<TracerWorkflowOutcome>>;
+}>({
 	kind: "vascular.workflow_doc",
 	version: 1,
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
-	initial: () => ({ taskId: null }),
+	initial: () => ({ tasksByWorkflowId: {} }),
 	checkpointWhen: () => false,
 });
 
@@ -260,6 +266,7 @@ function makeTracerTask(
 						role: "builder",
 						runner,
 						skillsDir: DEFAULT_CAPILLARIES_SKILLS_DIR,
+						...(cfg.includeSkills !== undefined ? { includeSkills: cfg.includeSkills } : {}),
 					});
 					let kitDir: string | null = null;
 					if (Object.keys(kit.files).length > 0) {
@@ -352,11 +359,11 @@ function makeTracerTask(
 					],
 					network: {
 						mode: netMode,
-						allow: netMode === "proxy" ? cp.networkAllow : [],
+						allow: netMode === "proxy" ? (cfg.networkAllowOverride ?? cp.networkAllow) : [],
 					},
-					secrets: cp.runner === "command" ? [] : cp.secrets,
-					env: {},
-					limits: { memory_mb: 1024, cpus: 1.0, pids: 256, disk_mb: 128, nofile: 1024, timeout_s: 120 },
+					secrets: cfg.secretsOverride ?? (cp.runner === "command" ? [] : cp.secrets),
+					env: cfg.builderEnv ?? {},
+					limits: { memory_mb: 1024, cpus: 1.0, pids: 256, disk_mb: 128, nofile: 1024, timeout_s: 180 },
 					readonly_paths: PROTECTED_READONLY_PATHS,
 				};
 				const manifest = {
@@ -560,14 +567,16 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 
 	const taskId = await root.commit(async (tx) => {
 		const doc = await tx.doc(WorkflowDoc, root.id);
-		if (doc.taskId === null) {
-			doc.taskId = await tx.createTask(
-				taskDef,
-				{ workflowId: cfg.workflowId },
-				{ ownership: { kind: "conversation" } },
-			);
-		}
-		return doc.taskId;
+		if (!doc.tasksByWorkflowId) doc.tasksByWorkflowId = {};
+		const existing = doc.tasksByWorkflowId[cfg.workflowId];
+		if (existing !== undefined) return existing;
+		const created = await tx.createTask(
+			taskDef,
+			{ workflowId: cfg.workflowId },
+			{ ownership: { kind: "conversation" } },
+		);
+		doc.tasksByWorkflowId[cfg.workflowId] = created;
+		return created;
 	}, BACKGROUND_CONTEXT);
 
 	const builderKey = `builder/${cfg.workflowId}/1`;
