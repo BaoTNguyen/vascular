@@ -1,5 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomBytes, verify as cryptoVerify, type KeyObject } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, join, resolve } from "node:path";
 import type pg from "pg";
 import type { ControlPlane } from "./control-plane.ts";
 import { handleExtendedApiRoute } from "./api-extended.ts";
@@ -504,6 +506,32 @@ export async function startManagerServer(opts: {
 			}
 			if (opts.controlPlane && (await handleControlPlaneRoute(req, res, url, opts.controlPlane))) {
 				return;
+			}
+			if (req.method === "GET" && !url.pathname.startsWith("/api/")) {
+				const webDist = resolve(opts.defaultWorkdir ?? process.cwd(), "web", "dist");
+				if (existsSync(webDist)) {
+					const relPath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+					const candidate = resolve(webDist, relPath);
+					const target =
+						candidate.startsWith(webDist) && existsSync(candidate) && statSync(candidate).isFile()
+							? candidate
+							: join(webDist, "index.html");
+					if (existsSync(target)) {
+						const mimeMap: Record<string, string> = {
+							".html": "text/html; charset=utf-8",
+							".js": "application/javascript; charset=utf-8",
+							".css": "text/css; charset=utf-8",
+							".json": "application/json; charset=utf-8",
+							".svg": "image/svg+xml",
+							".png": "image/png",
+							".ico": "image/x-icon",
+						};
+						res.statusCode = 200;
+						res.setHeader("content-type", mimeMap[extname(target)] ?? "application/octet-stream");
+						res.end(readFileSync(target));
+						return;
+					}
+				}
 			}
 			sendJson(res, 404, { error: "not_found" });
 		} catch (err) {

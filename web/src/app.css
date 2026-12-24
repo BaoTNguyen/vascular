@@ -1,0 +1,163 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Day Mode (6am–6pm): Midnight Velvet (Matte Dark) — calm twilight indigo, zero glare */
+:root,
+[data-theme="day"] {
+  color-scheme: dark;
+  --bg-deep: #131620;
+  --bg: #171a24;
+  --bg-rail: #1a1e2a;
+  --bg-elev: #1f2432;
+  --bg-card: #242938;
+  --bg-hover: #2c3244;
+  --border: rgba(178, 190, 218, 0.09);
+  --border-strong: rgba(178, 190, 218, 0.17);
+  --text: #c4cbda;
+  --text-strong: #e2e7f2;
+  --text-muted: #8a94ac;
+  --text-dim: #646e86;
+  --accent: #8292c9;
+  --accent-2: #6fa7a3;
+  --accent-soft: rgba(130, 146, 201, 0.13);
+  --accent-border: rgba(130, 146, 201, 0.30);
+  --primary-bg: rgba(130, 146, 201, 0.22);
+  --primary-hover: rgba(130, 146, 201, 0.32);
+  --primary-fg: #e6ecf8;
+  --primary-border: rgba(130, 146, 201, 0.42);
+  --ok: #72b093;
+  --ok-soft: rgba(114, 176, 147, 0.12);
+  --ok-border: rgba(114, 176, 147, 0.28);
+  --warn: #c79a5e;
+  --warn-soft: rgba(199, 154, 94, 0.12);
+  --warn-border: rgba(199, 154, 94, 0.30);
+  --err: #c97b89;
+  --err-soft: rgba(201, 123, 137, 0.12);
+  --err-border: rgba(201, 123, 137, 0.30);
+  --rex: #a496cf;
+  --rex-soft: rgba(164, 150, 207, 0.13);
+  --rex-border: rgba(164, 150, 207, 0.30);
+}
+
+/* Night Mode (6pm–6am): Modern Charcoal — sleek obsidian, zero blue cast, zero glare */
+[data-theme="night"] {
+  color-scheme: dark;
+  --bg-deep: #141413;
+  --bg: #1a1a19;
+  --bg-rail: #1e1e1d;
+  --bg-elev: #232221;
+  --bg-card: #282725;
+  --bg-hover: #32312e;
+  --border: rgba(235, 232, 226, 0.08);
+  --border-strong: rgba(235, 232, 226, 0.15);
+  --text: #cbc8c2;
+  --text-strong: #e6e3dd;
+  --text-muted: #928f89;
+  --text-dim: #6e6c67;
+  --accent: #c87e62;
+  --accent-2: #8fa687;
+  --accent-soft: rgba(200, 126, 98, 0.13);
+  --accent-border: rgba(200, 126, 98, 0.30);
+  --primary-bg: rgba(200, 126, 98, 0.22);
+  --primary-hover: rgba(200, 126, 98, 0.32);
+  --primary-fg: #f0e8e2;
+  --primary-border: rgba(200, 126, 98, 0.42);
+  --ok: #8fa687;
+  --ok-soft: rgba(143, 166, 135, 0.12);
+  --ok-border: rgba(143, 166, 135, 0.28);
+  --warn: #c49a62;
+  --warn-soft: rgba(196, 154, 98, 0.12);
+  --warn-border: rgba(196, 154, 98, 0.30);
+  --err: #c77b77;
+  --err-soft: rgba(199, 123, 119, 0.12);
+  --err-border: rgba(199, 123, 119, 0.30);
+  --rex: #b39ddb;
+  --rex-soft: rgba(179, 157, 219, 0.13);
+  --rex-border: rgba(179, 157, 219, 0.30);
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle matte scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-dim);
+}
+
+/* Calm markdown prose for Chief messages & plans */
+.prose-matte {
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  color: var(--text);
+}
+.prose-matte p {
+  margin: 0.4rem 0;
+}
+.prose-matte p:first-child {
+  margin-top: 0;
+}
+.prose-matte p:last-child {
+  margin-bottom: 0;
+}
+.prose-matte strong {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+.prose-matte ul,
+.prose-matte ol {
+  margin: 0.45rem 0;
+  padding-left: 1.25rem;
+}
+.prose-matte li {
+  margin: 0.2rem 0;
+}
+.prose-matte code {
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.3rem;
+  color: var(--text-strong);
+}
+.prose-matte pre {
+  margin: 0.65rem 0;
+  padding: 0.75rem 0.95rem;
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  overflow-x: auto;
+}
+.prose-matte pre code {
+  border: none;
+  padding: 0;
+  background: transparent;
+  font-size: 0.8125rem;
+}

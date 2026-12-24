@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type pg from "pg";
 import type { EquipRunner } from "./capillaries.ts";
 import type { GoalDispatchOutcome, GoalDispatcher, GoalRow } from "./control-plane.ts";
-import { landBranch, type LandResult } from "./land.ts";
+import { evaluateMergeGate, landBranch, type LandRequest, type LandResult } from "./land.ts";
 import {
 	escalateTier,
 	executeMilestoneGraph,
@@ -249,6 +249,41 @@ function mapVendorToEquipRunner(vendor: FactorySeatConfig["vendor"]): EquipRunne
 	return "command";
 }
 
+function collectBranchTouchedFiles(workdir: string, branch: string): string[] {
+	try {
+		return execFileSync("git", ["-C", workdir, "diff", "--name-only", `main...${branch}`], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		})
+			.split("\n")
+			.map((s) => s.trim())
+			.filter(Boolean);
+	} catch {
+		return [];
+	}
+}
+
+async function defaultPreLandCiCheck(
+	workDir: string,
+	_candidateSha: string,
+): Promise<{ ok: boolean; reason?: string }> {
+	const ciScript = join(workDir, "ci");
+	if (!existsSync(ciScript)) {
+		return { ok: true };
+	}
+	try {
+		execFileSync(ciScript, ["fast", "--offline"], {
+			cwd: workDir,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		return { ok: true };
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		return { ok: false, reason: `post-rebase CI failed: ${msg}` };
+	}
+}
+
 function defaultBuilderCommandForSeat(
 	seat: FactorySeatConfig,
 	prompt: string,
@@ -474,23 +509,49 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 								let landedSha = outcome.candidateCommit ?? "";
 								let landNote = "";
 								if (outcome.ok && opts.pushRemote && outcome.pushedBranch) {
-									const landRes: LandResult = await landBranch(opts.pool, opts.pulse, {
-										project: goal.project,
-										runId: outcome.builderRunId,
-										remoteUrl: opts.pushRemote,
-										branch: outcome.pushedBranch,
+									const touchedFiles = collectBranchTouchedFiles(opts.workdir, outcome.pushedBranch);
+									const gate = evaluateMergeGate({
+										touchedFiles,
+										ciPassed: outcome.ok,
+										crossFamilyReviewPassed: outcome.ok,
 									});
-									if (landRes.status === "landed" || landRes.status === "already_landed") {
-										landedSha = landRes.commitSha;
-										landNote = ` · landed ${landRes.commitSha.slice(0, 8)}`;
-									} else {
-										const reason =
-											landRes.status === "conflict"
-												? `merge conflict in ${landRes.conflictingFiles.join(", ")}`
-												: landRes.status === "held_by_lease"
-													? `landing held by human lease (${landRes.holderOwner} on ${landRes.heldFiles.join(", ")})`
-													: landRes.reason;
-										throw new Error(reason);
+									if (gate.action === "ask_before_merge") {
+										await opts.pulse.emit({
+											ts: new Date().toISOString(),
+											source: "plexus",
+											kind: "land.awaiting_approval",
+											project: goal.project,
+											run_id: outcome.builderRunId,
+											payload: {
+												branch: outcome.pushedBranch,
+												candidate_commit: outcome.candidateCommit,
+												triggers: gate.triggers,
+												touched_files: touchedFiles,
+												reason: gate.reason,
+											},
+										});
+										landNote = ` · awaiting merge approval (${gate.triggers.join(", ")})`;
+									} else if (gate.action === "auto_merge") {
+										const preLandCheck: LandRequest["preLandCheck"] = defaultPreLandCiCheck;
+										const landRes: LandResult = await landBranch(opts.pool, opts.pulse, {
+											project: goal.project,
+											runId: outcome.builderRunId,
+											remoteUrl: opts.pushRemote,
+											branch: outcome.pushedBranch,
+											preLandCheck,
+										});
+										if (landRes.status === "landed" || landRes.status === "already_landed") {
+											landedSha = landRes.commitSha;
+											landNote = ` · landed ${landRes.commitSha.slice(0, 8)}`;
+										} else {
+											const reason =
+												landRes.status === "conflict"
+													? `merge conflict in ${landRes.conflictingFiles.join(", ")}`
+													: landRes.status === "held_by_lease"
+														? `landing held by human lease (${landRes.holderOwner} on ${landRes.heldFiles.join(", ")})`
+														: landRes.reason;
+											throw new Error(reason);
+										}
 									}
 								}
 

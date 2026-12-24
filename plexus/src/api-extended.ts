@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, join, relative } from "node:path";
 import type pg from "pg";
+import { ArteriesClient } from "./arteries.ts";
 import type { ControlPlane } from "./control-plane.ts";
 import { discoverInstalledEditors, launchEditor, loadWorktreeGitDiff } from "./editors.ts";
 import { buildLabOverview, exportTaskSnapshotsJsonl } from "./evals.ts";
@@ -204,6 +205,32 @@ export async function handleExtendedApiRoute(
 		const defaultBranch = typeof body.default_branch === "string" && body.default_branch.trim() ? body.default_branch.trim() : "main";
 		const chunks = collectLightweightRepoChunks(name, repoPath);
 		if (chunks.length > 0) await ctx.pulse.upsertKnowledgeChunks(chunks);
+
+		// Automatically onboard the connected repo into Arteries (bi-temporal memory/RAG search).
+		let arteriesIndexed = 0;
+		try {
+			const arteries = new ArteriesClient({ pool: ctx.pool });
+			await arteries.ensureSchema();
+			const sourceId = `repo:${name}`;
+			await arteries.registerSource({
+				sourceId,
+				kind: "repo_docs",
+				uri: repoPath,
+				projects: [name],
+			});
+			for (const chunk of chunks) {
+				await arteries.ingestDocument({
+					sourceId,
+					docKey: chunk.path,
+					path: chunk.path,
+					chunks: [{ symbol: chunk.symbol ?? undefined, rawText: chunk.content }],
+				});
+				arteriesIndexed += 1;
+			}
+		} catch {
+			// Best-effort onboarding if pgvector/arteries schema is unavailable in minimal test DBs.
+		}
+
 		const row = await ctx.pulse.registerProject({
 			name,
 			repoPath,
@@ -215,9 +242,9 @@ export async function handleExtendedApiRoute(
 			source: "plexus",
 			kind: "project.registered",
 			project: name,
-			payload: { repo_path: repoPath, indexed_chunks: chunks.length },
+			payload: { repo_path: repoPath, indexed_chunks: chunks.length, arteries_indexed: arteriesIndexed },
 		});
-		ctx.sendJson(res, 201, { project: row, indexed_chunks: chunks.length });
+		ctx.sendJson(res, 201, { project: row, indexed_chunks: chunks.length, arteries_indexed: arteriesIndexed });
 		return true;
 	}
 

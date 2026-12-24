@@ -2,17 +2,20 @@
 # Launch the Vascular Software Factory stack (`heartd` + optional System-1 sidecar + `plexus` + optional `vascular-app`).
 # Usage:
 #   ./scripts/start-factory.sh            # headless control plane on http://127.0.0.1:8787
-#   ./scripts/start-factory.sh --app      # also launch native Rust `vascular-app` GUI
+#   ./scripts/start-factory.sh --app      # also launch standalone Vascular desktop app (Svelte 5)
+#   ./scripts/start-factory.sh --iced     # launch legacy Rust Iced `vascular-app`
 #   VASCULAR_ENABLE_SYSTEM1=1 ./scripts/start-factory.sh --app
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LAUNCH_APP=0
+LAUNCH_ICED=0
 for arg in "$@"; do
   case "$arg" in
     --app) LAUNCH_APP=1 ;;
+    --iced) LAUNCH_ICED=1 ;;
     *)
-      echo "Unknown option: $arg (supported: --app)" >&2
+      echo "Unknown option: $arg (supported: --app, --iced)" >&2
       exit 2
       ;;
   esac
@@ -64,9 +67,13 @@ if [[ ! -x "$HEARTD_BIN" ]]; then
   echo "Building heartd..."
   (cd "$REPO_ROOT" && cargo build --offline --bin heartd --bin vascular)
 fi
-if [[ "$LAUNCH_APP" -eq 1 && ! -x "$APP_BIN" ]]; then
-  echo "Building vascular-app..."
+if [[ "$LAUNCH_ICED" -eq 1 && ! -x "$APP_BIN" ]]; then
+  echo "Building legacy iced vascular-app..."
   (cd "$REPO_ROOT" && cargo build --offline --bin vascular-app)
+fi
+if [[ "$LAUNCH_APP" -eq 1 && ! -f "$REPO_ROOT/web/dist/index.html" ]]; then
+  echo "Building Svelte 5 desktop UI (web/dist)..."
+  (cd "$REPO_ROOT/web" && npm run build)
 fi
 
 mkdir -p "$VASCULAR_HOME"
@@ -116,7 +123,11 @@ for _ in $(seq 1 100); do
 done
 
 if [[ "$LAUNCH_APP" -eq 1 ]]; then
-  echo "[factory] launching native vascular-app..."
+  echo "[factory] launching standalone Vascular desktop app..."
+  "$REPO_ROOT/scripts/launch-app.sh" --url "http://${PLEXUS_HOST}:${PLEXUS_PORT}" &
+  PIDS+=($!)
+elif [[ "$LAUNCH_ICED" -eq 1 ]]; then
+  echo "[factory] launching legacy Iced vascular-app..."
   "$APP_BIN" --url "http://${PLEXUS_HOST}:${PLEXUS_PORT}" --project "$VASCULAR_PROJECT" &
   PIDS+=($!)
 fi

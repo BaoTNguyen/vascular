@@ -128,6 +128,15 @@ pub enum Cmd {
         rex: bool,
         cwd: Option<PathBuf>,
     },
+    RepoConnect {
+        repo_path: PathBuf,
+        name: Option<String>,
+        default_branch: Option<String>,
+        plexus_url: String,
+    },
+    RepoList {
+        plexus_url: String,
+    },
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
@@ -155,6 +164,7 @@ pub fn parse_args(args: &[String]) -> Result<Cmd> {
         "pins" => parse_pins(&args[1..]),
         "scan" => parse_scan(&args[1..]),
         "attach" => parse_attach(&args[1..]),
+        "repo" => parse_repo(&args[1..]),
         other => Err(CliError::Usage(format!("unknown subcommand: {other}"))),
     }
 }
@@ -629,7 +639,134 @@ pub async fn execute(cmd: Cmd, env: &RuntimeEnv) -> Result<String> {
             rex,
             cwd.as_deref(),
         ),
+        Cmd::RepoConnect {
+            repo_path,
+            name,
+            default_branch,
+            plexus_url,
+        } => exec_repo_connect(
+            &repo_path,
+            name.as_deref(),
+            default_branch.as_deref(),
+            &plexus_url,
+        ),
+        Cmd::RepoList { plexus_url } => exec_repo_list(&plexus_url),
     }
+}
+
+fn default_plexus_url() -> String {
+    std::env::var("VASCULAR_PLEXUS_URL").unwrap_or_else(|_| "http://127.0.0.1:8787".into())
+}
+
+fn parse_repo(args: &[String]) -> Result<Cmd> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(CliError::Usage(
+            "vascular repo <connect <path> [--name <name>] [--branch <branch>] [--url <url>] | list [--url <url>]>".into(),
+        ));
+    };
+    let mut plexus_url = default_plexus_url();
+    match action {
+        "list" => {
+            let mut idx = 1;
+            while idx < args.len() {
+                if args[idx] == "--url" {
+                    plexus_url = next_arg(args, &mut idx, "--url")?;
+                } else {
+                    return Err(CliError::Usage(format!(
+                        "unknown repo list flag: {}",
+                        args[idx]
+                    )));
+                }
+                idx += 1;
+            }
+            Ok(Cmd::RepoList { plexus_url })
+        }
+        "connect" => {
+            let mut repo_path: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut default_branch: Option<String> = None;
+            let mut idx = 1;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--name" => name = Some(next_arg(args, &mut idx, "--name")?),
+                    "--branch" => default_branch = Some(next_arg(args, &mut idx, "--branch")?),
+                    "--url" => plexus_url = next_arg(args, &mut idx, "--url")?,
+                    val if !val.starts_with("--") && repo_path.is_none() => {
+                        repo_path = Some(PathBuf::from(val));
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "unknown repo connect arg: {other}"
+                        )));
+                    }
+                }
+                idx += 1;
+            }
+            let repo_path = repo_path.ok_or_else(|| {
+                CliError::Usage(
+                    "vascular repo connect <path> [--name <name>] [--branch <branch>]".into(),
+                )
+            })?;
+            Ok(Cmd::RepoConnect {
+                repo_path,
+                name,
+                default_branch,
+                plexus_url,
+            })
+        }
+        other => Err(CliError::Usage(format!("unknown repo action: {other}"))),
+    }
+}
+
+fn exec_repo_connect(
+    repo_path: &Path,
+    name: Option<&str>,
+    default_branch: Option<&str>,
+    plexus_url: &str,
+) -> Result<String> {
+    let abs = fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    let mut body = json!({ "repo_path": abs.to_string_lossy() });
+    if let Some(n) = name {
+        body["name"] = json!(n);
+    }
+    if let Some(b) = default_branch {
+        body["default_branch"] = json!(b);
+    }
+    let url = format!("{}/api/projects", plexus_url.trim_end_matches('/'));
+    let out = Command::new("curl")
+        .args([
+            "-sS",
+            "--fail-with-body",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            &body.to_string(),
+            &url,
+        ])
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        return Err(CliError::Usage(format!(
+            "repo connect failed: {}",
+            err.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn exec_repo_list(plexus_url: &str) -> Result<String> {
+    let url = format!("{}/api/projects", plexus_url.trim_end_matches('/'));
+    let out = Command::new("curl")
+        .args(["-sS", "--fail-with-body", &url])
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(CliError::Usage(format!("repo list failed: {}", err.trim())));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 async fn exec_status(env: &RuntimeEnv, run_id: Option<&str>, json_out: bool) -> Result<String> {

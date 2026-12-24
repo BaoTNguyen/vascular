@@ -6,6 +6,120 @@ import type pg from "pg";
 import { DEFAULT_LANDER_TOKEN } from "./forge.ts";
 import type { PulseClient } from "./pulse.ts";
 
+export type MergeGateTrigger =
+	| "taste_ux"
+	| "external_or_irreversible"
+	| "unresolved_tradeoff"
+	| "human_obligation";
+
+export interface MergeGateInput {
+	touchedFiles: string[];
+	ciPassed: boolean;
+	crossFamilyReviewPassed: boolean;
+	hasBreakingContractChange?: boolean;
+	hasDestructiveMigration?: boolean;
+	deviatedFromPlan?: boolean;
+	hasUnresolvedReviewFinding?: boolean;
+	humanObligations?: string[];
+}
+
+export type MergeGateDecision =
+	| { action: "auto_merge"; reason: string }
+	| { action: "ask_before_merge"; triggers: MergeGateTrigger[]; reason: string }
+	| { action: "hold_verification"; reason: string };
+
+const UI_TASTE_PATTERN = /(^|\/)(web\/|ui\/|theme\.|.*\.(svelte|tsx|jsx|css|scss|html)$)/i;
+const SENSITIVE_BOUNDARY_PATTERN =
+	/(^|\/)(contracts\/|migrations\/|auth|passkey|policy|security|sandbox)/i;
+
+/**
+ * Enforces the factory's Auto-Merge vs. Ask-Before-Merge boundary:
+ * - Auto-merges machine-verifiable internal changes once CI + cross-family review pass.
+ * - Asks before merge only for: UX/taste surfaces, external/irreversible boundaries,
+ *   unresolved trade-offs/review findings, or human-only obligations.
+ */
+export function evaluateMergeGate(input: MergeGateInput): MergeGateDecision {
+	if (!input.ciPassed) {
+		return { action: "hold_verification", reason: "CI checks have not passed yet" };
+	}
+	if (!input.crossFamilyReviewPassed) {
+		return { action: "hold_verification", reason: "Cross-family review has not passed yet" };
+	}
+
+	const triggers: MergeGateTrigger[] = [];
+
+	if (input.touchedFiles.some((f) => UI_TASTE_PATTERN.test(f))) {
+		triggers.push("taste_ux");
+	}
+	if (
+		input.hasBreakingContractChange ||
+		input.hasDestructiveMigration ||
+		input.touchedFiles.some((f) => SENSITIVE_BOUNDARY_PATTERN.test(f))
+	) {
+		triggers.push("external_or_irreversible");
+	}
+	if (input.deviatedFromPlan || input.hasUnresolvedReviewFinding) {
+		triggers.push("unresolved_tradeoff");
+	}
+	if ((input.humanObligations?.length ?? 0) > 0) {
+		triggers.push("human_obligation");
+	}
+
+	if (triggers.length === 0) {
+		return {
+			action: "auto_merge",
+			reason: "Machine-verifiable change with green CI and cross-family review; safe to auto-land",
+		};
+	}
+
+	return {
+		action: "ask_before_merge",
+		triggers,
+		reason: `Requires manager sign-off (${triggers.join(", ")})`,
+	};
+}
+
+export interface CircuitBreakerInput {
+	/** Elapsed minutes since last progress event on a running task. */
+	minutesSinceLastProgress: number;
+	/** Consecutive verification failures on this run. */
+	consecutiveVerificationFailures: number;
+	/** Stall threshold in minutes (default 15). */
+	stallThresholdMinutes?: number;
+	/** Failure threshold (default 2). */
+	maxVerificationFailures?: number;
+}
+
+export type CircuitBreakerResult =
+	| { tripped: false }
+	| { tripped: true; kind: "stalled" | "verification_failed"; reason: string };
+
+/**
+ * Factory Attention circuit breaker:
+ * Escalates to a human Attention card when EITHER condition trips:
+ * - Run stalled > 15 minutes without progress, OR
+ * - Verification failed 2 consecutive times.
+ */
+export function evaluateCircuitBreaker(input: CircuitBreakerInput): CircuitBreakerResult {
+	const stallLimit = input.stallThresholdMinutes ?? 15;
+	const failLimit = input.maxVerificationFailures ?? 2;
+	if (input.consecutiveVerificationFailures >= failLimit) {
+		return {
+			tripped: true,
+			kind: "verification_failed",
+			reason: `Verification failed ${input.consecutiveVerificationFailures} consecutive times`,
+		};
+	}
+	if (input.minutesSinceLastProgress >= stallLimit) {
+		return {
+			tripped: true,
+			kind: "stalled",
+			reason: `Run stalled for ${Math.round(input.minutesSinceLastProgress)}m with no progress`,
+		};
+	}
+	return { tripped: false };
+}
+
 export interface LandRequest {
 	project: string;
 	runId: string;

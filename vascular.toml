@@ -6,6 +6,12 @@ image = "vascular-dev:0"
 test = ["./ci", "fast", "--offline"]
 lint = ["./ci", "--offline"]
 
+[checks.security]
+command = ["cargo", "run", "--quiet", "--locked", "--offline", "-p", "vascular", "--", "scan"]
+blocking = true
+phase = "pre_land"
+parser = "exit_code"
+
 [quality]
 exclude = [
   "target/**",
