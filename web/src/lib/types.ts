@@ -1,5 +1,126 @@
-export type ViewTab = 'chief' | 'ops' | 'lab' | 'task';
+export type ViewTab = 'chief' | 'ops' | 'lab' | 'task' | 'ledger';
 export type ThemeMode = 'day' | 'night';
+
+export type DecisionCardKind = 'decision' | 'note' | 'attention';
+export type RoutingOverrideScope =
+  | 'per_task'
+  | 'until_quota_reset'
+  | 'until_task_ships'
+  | 'permanent';
+
+export interface DecisionCardAction {
+  id: string;
+  label: string;
+  kind?: 'default' | 'secondary' | 'decline';
+  offer_id?: string;
+  description?: string;
+}
+
+export interface PlanPartItem {
+  id: string;
+  label: string;
+  status: 'passed' | 'running' | 'pending' | 'blocked' | 'failed';
+  detail?: string;
+}
+
+export interface DecisionCardItem {
+  card_id: string;
+  project: string;
+  kind: DecisionCardKind;
+  status: 'open' | 'resolved' | 'declined' | 'put_off';
+  title: string;
+  summary?: string;
+  gate_label?: string;
+  created_at: string;
+  updated_at?: string;
+  put_off_until?: string | null;
+  /** The author's one line on the latest revision. */
+  what_changed?: string | null;
+  body_html?: string;
+  use_live_frame?: boolean;
+  actions: DecisionCardAction[];
+  plan_parts?: PlanPartItem[];
+  human_steps?: Array<{ action: string; whyOnlyYou?: string }>;
+  after_approval_starts?: string[];
+  chosen_action_id?: string | null;
+  chosen_label?: string | null;
+  rationale?: string | null;
+  related_task_id?: string | null;
+  message_count?: number;
+}
+
+export interface PutOffChoice {
+  label: string;
+  until: { kind: 'date' | 'word'; value?: string };
+}
+
+export interface CardThreadMessage {
+  id: string;
+  card_id: string;
+  role: 'user' | 'assistant' | 'system';
+  body: string;
+  interim?: boolean;
+  created_at: string;
+}
+
+export interface AdrHistoryItem {
+  id: string;
+  card_id?: string;
+  project: string;
+  title: string;
+  chosen_option: string;
+  rationale: string;
+  decided_at: string;
+  status: 'accepted' | 'declined' | 'superseded';
+  tags?: string[];
+}
+
+export interface StandingDirectionItem {
+  id: string;
+  scope: 'global' | 'project' | 'task';
+  project?: string | null;
+  title: string;
+  body: string;
+  until_task_id?: string | null;
+  until_label?: string | null;
+  supersedes_id?: string | null;
+  created_at: string;
+  active: boolean;
+}
+
+export interface RoutingOverrideItem {
+  id: string;
+  scope: RoutingOverrideScope;
+  project?: string | null;
+  task_id?: string | null;
+  role_or_tier: string;
+  seat_id: string;
+  reason?: string | null;
+  expires_at?: string | null;
+  until_task_id?: string | null;
+  created_at: string;
+}
+
+export interface DagTaskItem {
+  id: string;
+  project: string;
+  title: string;
+  status: string;
+  role?: string | null;
+  seat_id?: string | null;
+}
+
+export interface DagLinkItem {
+  from: string;
+  to: string;
+  kind?: string;
+}
+
+export interface TaskGraphReply {
+  tasks: DagTaskItem[];
+  links: DagLinkItem[];
+  readyIds: string[];
+}
 
 export interface BriefingCounts {
   active: number;
@@ -15,6 +136,21 @@ export interface AttentionItem {
   id: string;
   project: string;
   summary: string;
+}
+
+export interface UnifiedAttentionItem {
+  id: string;
+  source: 'card' | 'goal' | 'run';
+  project: string;
+  title: string;
+  subtitle: string;
+  priority: 'blocking' | 'decision' | 'informational';
+  badge: string;
+  badgeTone: 'err' | 'warn' | 'accent' | 'rex' | 'neutral';
+  cardId?: string;
+  goalId?: string;
+  runId?: string;
+  costUsd?: number;
 }
 
 export interface SeatStatus {
@@ -95,6 +231,7 @@ export interface GoalRow {
   humanSteps?: Array<{ action: string; whyOnlyYou?: string }>;
   afterApprovalStarts?: string[];
   approved_by?: string | null;
+  last_error?: string | null;
 }
 
 export interface RunRow {
@@ -356,6 +493,55 @@ export interface FileLeaseRow {
   files: string[];
 }
 
+export interface ChiefModelOption {
+  seatId: string;
+  model: string;
+  vendor: string;
+  endpoint?: string | null;
+  isDefault?: boolean;
+  pinned?: boolean;
+}
+
+export interface ChiefModelState {
+  activeSeatId: string;
+  activeModel: string;
+  activeVendor: string;
+  activeScope: string;
+  expiresAt?: string | null;
+  overrideId?: number | null;
+  models: ChiefModelOption[];
+}
+
+export interface SelfUpdateResult {
+  status: 'ok' | 'rolled_back' | 'failed' | 'noop';
+  fromSha: string;
+  toSha: string;
+  rebuiltWeb: boolean;
+  restartedPlexus: boolean;
+  message: string;
+  at: string;
+}
+
+export interface SelfUpdateStatus {
+  bootId?: string;
+  webVersion?: number;
+  bootSha: string;
+  headSha: string;
+  branch: string;
+  behindCount: number;
+  changedAreas: {
+    web: boolean;
+    plexus: boolean;
+    rust: boolean;
+  };
+  updateAvailable: boolean;
+  dirty: boolean;
+  supervisorActive: boolean;
+  autoReloadActive?: boolean;
+  reloading: boolean;
+  lastResult: SelfUpdateResult | null;
+}
+
 export interface FleetSnapshot {
   briefing: MorningBriefing;
   goals: GoalRow[];
@@ -363,10 +549,17 @@ export interface FleetSnapshot {
   codeHealth: CodeHealthReport;
   ledger: { accepted: LedgerEntry[]; proposed: LedgerEntry[] };
   chiefMessages: ChiefMessage[];
+  /** A private project has a Chief thread of its own; the server picks it. */
+  chiefThreadId?: string;
   metrics: LiveOperationsMetrics;
   quotas: SeatQuotaRow[];
   editors: EditorDescriptor[];
   projects: RegisteredProject[];
   leases: FileLeaseRow[];
   lab: LabOverview;
+  cards: DecisionCardItem[];
+  adrHistory: AdrHistoryItem[];
+  standingDirections: StandingDirectionItem[];
+  routingOverrides: RoutingOverrideItem[];
+  taskGraph: TaskGraphReply;
 }

@@ -1,10 +1,38 @@
 <script lang="ts">
-  import { CheckCircle2, ChevronRight, Clock, Database, FlaskConical, X } from '@lucide/svelte';
+  import {
+    AlertTriangle,
+    CheckCircle2,
+    ChevronRight,
+    Clock,
+    Database,
+    FlaskConical,
+    X,
+  } from '@lucide/svelte';
   import { cockpit } from '../store.svelte';
   import type { EvalExperiment, ExperimentMetricRow } from '../types';
 
   let experiments = $derived(cockpit.snapshot?.lab.experiments ?? []);
-  let selected = $state<EvalExperiment | null>(null);
+  let selected = $derived(
+    cockpit.selectedExperimentId
+      ? (experiments.find((e) => e.experiment_id === cockpit.selectedExperimentId) ?? null)
+      : null
+  );
+
+  function humanVerdict(raw: string): string {
+    const key = raw.trim().toLowerCase();
+    const map: Record<string, string> = {
+      b_better: 'Candidate better',
+      a_better: 'Baseline better',
+      promote: 'Ready to adopt',
+      adopted: 'Adopted',
+      running: 'Running',
+      completed: 'Completed',
+      inconclusive: 'Inconclusive',
+      tie: 'No difference',
+      rejected: 'Rejected',
+    };
+    return map[key] ?? raw;
+  }
 
   function statusStyle(status: string): string {
     const s = status.toLowerCase();
@@ -13,6 +41,9 @@
     }
     if (s === 'running') {
       return 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]';
+    }
+    if (s === 'inconclusive' || s === 'tie') {
+      return 'bg-[var(--warn-soft)] text-[var(--warn)] border-[var(--warn-border)]';
     }
     return 'bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--border)]';
   }
@@ -42,7 +73,7 @@
     if (typeof m.weighted_tau_per_task_a === 'number' && typeof m.weighted_tau_per_task_b === 'number') {
       const pct = ((m.weighted_tau_per_task_b - m.weighted_tau_per_task_a) / m.weighted_tau_per_task_a) * 100;
       rows.push({
-        metric: 'Weighted τ / task',
+        metric: 'Weighted tokens / task',
         control: fmtNum(m.weighted_tau_per_task_a),
         treatment: fmtNum(m.weighted_tau_per_task_b),
         delta: `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`,
@@ -102,15 +133,6 @@
     return rows;
   }
 
-  function deriveJustification(exp: EvalExperiment): string {
-    if (exp.justification) return exp.justification;
-    const m = exp.metrics ?? {};
-    const qg = m.quality_gate as Record<string, unknown> | undefined;
-    if (typeof qg?.reason === 'string') return qg.reason;
-    if (typeof m.takeaway === 'string') return m.takeaway;
-    return `Verdict: ${exp.verdict || exp.status}`;
-  }
-
   function deriveDatasetSummary(exp: EvalExperiment): { name: string; sampleSize: number; description: string } | null {
     if (exp.dataset) return exp.dataset;
     const m = exp.metrics ?? {};
@@ -123,63 +145,126 @@
     return {
       name: exp.eval_type,
       sampleSize: n,
-      description: `Evaluated across ${n} matched task clusters comparing Control vs. Treatment${reps}.`,
+      description: `Evaluated across ${n} matched task clusters comparing Baseline vs. Candidate${reps}.`,
     };
   }
 
+  function deriveImpactSubtitle(exp: EvalExperiment): string {
+    const rows = deriveMetrics(exp);
+    const meaningful = rows.filter((r) => r.delta && r.delta !== '—').slice(0, 2);
+    if (meaningful.length > 0) {
+      return meaningful
+        .map((r) => `${r.delta} ${r.metric.toLowerCase()}`)
+        .join(' · ');
+    }
+    if (exp.verdict) return humanVerdict(exp.verdict);
+    return humanVerdict(exp.status);
+  }
+
+  function shortDate(iso: string): string {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  function deriveInterpretation(exp: EvalExperiment): { text: string; limited: boolean } {
+    const ds = deriveDatasetSummary(exp);
+    const n = ds?.sampleSize ?? null;
+    if (exp.status.toLowerCase() === 'running') {
+      return {
+        text: n
+          ? `Evaluation still running (target n = ${n}). Treat current metrics as early signal only.`
+          : 'Evaluation still running. Wait for completion before making a rollout decision.',
+        limited: true,
+      };
+    }
+    if (n !== null && n < 10) {
+      return {
+        text: `Limited evidence (n = ${n} paired tasks). Collect a larger sample before changing factory defaults.`,
+        limited: true,
+      };
+    }
+    if (n !== null) {
+      return {
+        text: `Measured across ${n} paired tasks under matched baseline/candidate conditions.`,
+        limited: false,
+      };
+    }
+    return {
+      text: 'Sample size metadata not recorded; verify individual metrics before promoting.',
+      limited: true,
+    };
+  }
+
+  function deriveJustification(exp: EvalExperiment): string {
+    if (exp.justification) return exp.justification;
+    const m = exp.metrics ?? {};
+    const qg = m.quality_gate as Record<string, unknown> | undefined;
+    if (typeof qg?.reason === 'string') return qg.reason;
+    if (typeof m.takeaway === 'string') return m.takeaway;
+    return `Verdict: ${humanVerdict(exp.verdict || exp.status)}`;
+  }
+
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && selected) selected = null;
+    if (e.key === 'Escape' && cockpit.selectedExperimentId) {
+      cockpit.selectedExperimentId = null;
+    }
   }
 </script>
 
 <svelte:window onkeydown={onKeydown} />
 
 <div class="h-full overflow-y-auto px-4 sm:px-8 py-6">
-  <div class="max-w-4xl mx-auto space-y-5">
-    <!-- Header -->
-    <div class="flex items-center justify-between gap-3">
-      <div class="space-y-0.5">
-        <h1 class="text-base font-semibold tracking-tight text-[var(--text-strong)]">Experiments</h1>
-        <p class="text-xs text-[var(--text-muted)]">
-          Paper trail of factory experiments — click any experiment to inspect its setup, dataset, metrics, and justification.
-        </p>
-      </div>
+  <div class="max-w-5xl mx-auto space-y-5">
+    <!-- Minimal Header -->
+    <div class="flex items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
+      <h1 class="text-base font-semibold tracking-tight text-[var(--text-strong)]">Experiments</h1>
       <span class="text-xs font-mono tabular-nums text-[var(--text-dim)] shrink-0">
         {experiments.length} total
       </span>
     </div>
 
-    <!-- Experiments Paper Trail List -->
+    <!-- 2-Line Progressive-Disclosure Experiments List: Title = What was tested, Subtitle = Impact -->
     {#if experiments.length === 0}
       <div class="rounded-xl bg-[var(--bg-elev)] border border-[var(--border)] p-8 text-center text-xs text-[var(--text-dim)]">
         No experiments recorded yet.
       </div>
     {:else}
-      <div class="space-y-2.5">
+      <div class="space-y-2">
         {#each experiments as exp (exp.experiment_id)}
+          {@const ds = deriveDatasetSummary(exp)}
+          {@const impact = deriveImpactSubtitle(exp)}
+          {@const interp = deriveInterpretation(exp)}
           <button
             type="button"
-            onclick={() => (selected = exp)}
-            class="w-full text-left rounded-xl bg-[var(--bg-elev)] hover:bg-[var(--bg-card)] border border-[var(--border)] hover:border-[var(--border-strong)] p-4 transition-colors cursor-pointer group"
+            data-experiment-id={exp.experiment_id}
+            onclick={() => (cockpit.selectedExperimentId = exp.experiment_id)}
+            class="w-full text-left rounded-xl bg-[var(--bg-elev)] hover:bg-[var(--bg-card)] border border-[var(--border)] hover:border-[var(--border-strong)] px-4 py-3.5 transition-colors cursor-pointer group"
           >
-            <div class="flex flex-wrap items-start justify-between gap-3">
-              <div class="space-y-1 min-w-0">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="text-[11px] font-medium px-2 py-0.5 rounded-full border capitalize {statusStyle(exp.verdict || exp.status)}">
-                    {exp.verdict || exp.status}
-                  </span>
-                  <span class="text-xs font-semibold text-[var(--text-strong)]">
-                    {exp.name}
-                  </span>
+            <div class="flex items-center justify-between gap-4">
+              <div class="min-w-0 flex-1 space-y-1">
+                <div class="text-sm font-semibold text-[var(--text-strong)] tracking-tight truncate">
+                  {exp.name}
                 </div>
-                <div class="text-xs text-[var(--text-muted)]">
-                  {exp.arm_a_label} <span class="text-[var(--text-dim)] mx-1">vs</span> {exp.arm_b_label}
+                <div class="text-xs text-[var(--text-muted)] truncate">
+                  {impact}
                 </div>
               </div>
 
-              <div class="flex items-center gap-3 shrink-0">
-                <span class="text-[11px] font-mono text-[var(--text-dim)]">
-                  {exp.created_at.slice(0, 10)}
+              <div class="flex items-center gap-2.5 shrink-0">
+                <span class="text-[11px] font-medium px-2 py-0.5 rounded-full border {statusStyle(exp.status || exp.verdict)}">
+                  {humanVerdict(exp.status || exp.verdict)}
+                </span>
+                {#if ds}
+                  <span
+                    class="text-[11px] font-mono tabular-nums {interp.limited ? 'text-[var(--warn)]' : 'text-[var(--text-dim)]'}"
+                    title={interp.text}
+                  >
+                    n={ds.sampleSize}
+                  </span>
+                {/if}
+                <span class="text-[11px] font-mono text-[var(--text-dim)] hidden sm:inline">
+                  {shortDate(exp.created_at)}
                 </span>
                 <ChevronRight class="w-4 h-4 text-[var(--text-dim)] group-hover:text-[var(--text-strong)] transition-colors" />
               </div>
@@ -191,17 +276,18 @@
   </div>
 </div>
 
-<!-- Experiment Lab Notebook Detail Modal -->
+<!-- Experiment Detail Modal (progressive disclosure) -->
 {#if selected}
   {@const rows = deriveMetrics(selected)}
   {@const ds = deriveDatasetSummary(selected)}
+  {@const interp = deriveInterpretation(selected)}
   {@const justification = deriveJustification(selected)}
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6" role="dialog" aria-label={selected.name}>
     <button
       type="button"
       aria-label="Close experiment detail"
       class="fixed inset-0 bg-black/65"
-      onclick={() => (selected = null)}
+      onclick={() => (cockpit.selectedExperimentId = null)}
     ></button>
 
     <div
@@ -212,8 +298,8 @@
         <div class="space-y-1 min-w-0">
           <div class="flex flex-wrap items-center gap-2">
             <FlaskConical class="w-4 h-4 text-[var(--accent)] shrink-0" />
-            <span class="text-[11px] font-medium px-2 py-0.5 rounded-full border capitalize {statusStyle(selected.verdict || selected.status)}">
-              {selected.verdict || selected.status}
+            <span class="text-[11px] font-medium px-2 py-0.5 rounded-full border {statusStyle(selected.status || selected.verdict)}">
+              {humanVerdict(selected.verdict || selected.status)}
             </span>
             <span class="text-xs font-mono text-[var(--text-dim)]">{selected.eval_type}</span>
             <span class="text-xs font-mono text-[var(--text-dim)]">· {selected.created_at.slice(0, 10)}</span>
@@ -225,7 +311,7 @@
         <button
           type="button"
           aria-label="Close"
-          onclick={() => (selected = null)}
+          onclick={() => (cockpit.selectedExperimentId = null)}
           class="p-1.5 rounded-md text-[var(--text-dim)] hover:text-[var(--text-strong)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0"
         >
           <X class="w-4 h-4" />
@@ -234,6 +320,33 @@
 
       <!-- Modal Scrollable Body -->
       <div class="flex-1 overflow-y-auto p-5 space-y-5">
+        <!-- Observation & Evidence Strength -->
+        <section class="rounded-lg bg-[var(--bg-card)]/70 border border-[var(--border)] p-4 space-y-2.5">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div class="space-y-0.5">
+              <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-dim)]">
+                Observation
+              </div>
+              <div class="text-sm font-semibold text-[var(--text-strong)]">
+                {deriveImpactSubtitle(selected)}
+              </div>
+            </div>
+            <div class="space-y-0.5">
+              <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-dim)]">
+                Evidence Strength
+              </div>
+              <div class="flex items-start gap-1.5 text-xs {interp.limited ? 'text-[var(--warn)]' : 'text-[var(--ok)]'}">
+                {#if interp.limited}
+                  <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                {:else}
+                  <CheckCircle2 class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                {/if}
+                <span>{interp.text}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- 1. Hypothesis / Purpose -->
         {#if selected.hypothesis}
           <section class="space-y-1.5">
@@ -244,7 +357,7 @@
           </section>
         {/if}
 
-        <!-- 2. Experiment Setup (Control vs Treatment + Specific Dataset) -->
+        <!-- 2. Experiment Setup (Control vs Treatment + Dataset) -->
         <section class="space-y-2.5">
           <h3 class="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-dim)]">
             Experiment Setup

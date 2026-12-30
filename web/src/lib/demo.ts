@@ -1,10 +1,17 @@
 import type {
+  AdrHistoryItem,
+  CardThreadMessage,
+  DecisionCardItem,
   FleetSnapshot,
   QueuedTurn,
+  RegisteredProject,
+  RoutingOverrideItem,
   RunDetail,
   RunDiffReply,
   RunRow,
   RunTraceReply,
+  StandingDirectionItem,
+  TaskGraphReply,
 } from './types';
 
 function makeSvgShot(title: string, subtitle: string, accent: string, lines: string[]): string {
@@ -258,19 +265,454 @@ const SAMPLE_RUNS: RunRow[] = [
   },
 ];
 
+const ARCH_CARD_HTML = `
+<div class="inf-stack">
+  <p class="inf-lead">
+    Passkey approvals currently bypass seat rate limiting. Choose the enforcement boundary before the builder patches <code>plexus/src/valve.ts</code>.
+  </p>
+
+  <div class="inf-diagram">
+    <svg viewBox="0 0 640 164" width="100%" role="img" aria-label="Approval request architecture">
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
+        </marker>
+      </defs>
+      <rect x="12" y="42" width="132" height="72" rx="10" fill="var(--bg-card)" stroke="var(--border-strong)" />
+      <text x="78" y="72" text-anchor="middle" fill="var(--text-strong)" font-size="12" font-weight="600">Web / CLI</text>
+      <text x="78" y="92" text-anchor="middle" fill="var(--text-muted)" font-size="10.5">POST /approve</text>
+
+      <line x1="144" y1="78" x2="188" y2="78" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#arr)" />
+
+      <rect x="192" y="28" width="212" height="100" rx="12" fill="var(--accent-soft)" stroke="var(--accent-border)" />
+      <text x="298" y="54" text-anchor="middle" fill="var(--accent)" font-size="10.5" font-weight="600">VALVE MIDDLEWARE</text>
+      <text x="298" y="78" text-anchor="middle" fill="var(--text-strong)" font-size="12.5" font-weight="600">Token Bucket (10 / min)</text>
+      <text x="298" y="98" text-anchor="middle" fill="var(--text-muted)" font-size="10.5">Per-seat + Tailscale IP</text>
+      <text x="298" y="116" text-anchor="middle" fill="var(--ok)" font-size="10">429 + Retry-After on burst</text>
+
+      <line x1="404" y1="78" x2="452" y2="78" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#arr)" />
+
+      <rect x="456" y="42" width="172" height="72" rx="10" fill="var(--bg-card)" stroke="var(--border-strong)" />
+      <text x="542" y="72" text-anchor="middle" fill="var(--text-strong)" font-size="12" font-weight="600">Pulse Audit + Dispatch</text>
+      <text x="542" y="92" text-anchor="middle" fill="var(--text-muted)" font-size="10.5">pulse.approval_audit</text>
+    </svg>
+  </div>
+
+  <table data-inf-tradeoff>
+    <thead>
+      <tr>
+        <th>Option</th>
+        <th>Latency</th>
+        <th>Infra footprint</th>
+        <th>Multi-device fairness</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Per-seat token bucket</strong></td>
+        <td data-score="good">&lt; 1 ms (in-proc)</td>
+        <td data-score="good">Zero new deps</td>
+        <td data-score="good">Fair across laptops</td>
+      </tr>
+      <tr>
+        <td><strong>Redis sliding window</strong></td>
+        <td data-score="mid">~4 ms (network)</td>
+        <td data-score="warn">Adds Redis service</td>
+        <td data-score="good">Cluster-wide exact</td>
+      </tr>
+      <tr>
+        <td><strong>Reverse-proxy IP limit</strong></td>
+        <td data-score="good">&lt; 1 ms (edge)</td>
+        <td data-score="mid">Caddy/Nginx rules</td>
+        <td data-score="warn">Shared Tailscale NAT</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <form class="inf-form">
+    <fieldset>
+      <legend>Preferred enforcement boundary</legend>
+      <label class="inf-option">
+        <input type="radio" name="rate_limit_strategy" value="per_seat_bucket" checked />
+        <span>
+          <strong>Per-seat + per-IP token bucket (Recommended)</strong>
+          <small>10 burst / 60 per min in Plexus, persisted audit rows in Pulse.</small>
+        </span>
+      </label>
+      <label class="inf-option">
+        <input type="radio" name="rate_limit_strategy" value="redis_window" />
+        <span>
+          <strong>Shared Redis sliding window</strong>
+          <small>Exact cross-node counting if you plan to run multiple Plexus replicas.</small>
+        </span>
+      </label>
+      <label class="inf-option inf-write-in-row">
+        <input type="radio" name="rate_limit_strategy" value="other" data-inf-write-in-radio />
+        <span class="inf-write-in-wrap">
+          <strong>Something else</strong>
+          <input
+            type="text"
+            name="rate_limit_strategy_other"
+            data-inf-write-in="rate_limit_strategy"
+            placeholder="Describe a custom limit or exception rule..."
+          />
+        </span>
+      </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Include with this patch</legend>
+      <label class="inf-check">
+        <input type="checkbox" name="audit_options" value="append_only_audit" checked />
+        <span>Append-only <code>pulse.approval_audit</code> table</span>
+      </label>
+      <label class="inf-check">
+        <input type="checkbox" name="audit_options" value="retry_after_header" checked />
+        <span>Return standard <code>Retry-After</code> header on 429</span>
+      </label>
+    </fieldset>
+  </form>
+</div>
+`;
+
+const MERGE_COMPARE_HTML = `
+<div class="inf-stack">
+  <p class="inf-lead">
+    All checks and cross-family review passed. Drag the divider to compare the previous dense table with the new calm Eval Lab notebook before fast-forwarding <code>main</code>.
+  </p>
+
+  <figure data-inf-compare data-before-label="Before · Dense Table" data-after-label="After · Calm Notebook">
+    <div data-inf-before>
+      <svg viewBox="0 0 600 210" width="100%" role="img" aria-label="Before dense table layout">
+        <rect width="600" height="210" fill="var(--bg-deep)" rx="8" />
+        <rect x="14" y="14" width="572" height="26" rx="4" fill="var(--bg-card)" stroke="var(--border)" />
+        <text x="26" y="31" fill="var(--text-dim)" font-size="10.5" font-family="monospace">ID | TYPE | ARM_A | ARM_B | P50 | TOKENS | COST | STATUS</text>
+        <rect x="14" y="46" width="572" height="22" rx="3" fill="var(--bg-elev)" />
+        <text x="26" y="61" fill="var(--text-muted)" font-size="10" font-family="monospace">exp_01 | cost-q | 90k | 60k | 18s | 175k | $0.71 | adopted</text>
+        <rect x="14" y="72" width="572" height="22" rx="3" fill="var(--bg-elev)" />
+        <text x="26" y="87" fill="var(--text-muted)" font-size="10" font-family="monospace">exp_02 | defect | s46 | cdx | 22s | 112k | $0.49 | running</text>
+        <rect x="14" y="98" width="572" height="22" rx="3" fill="var(--bg-elev)" />
+        <text x="26" y="113" fill="var(--text-muted)" font-size="10" font-family="monospace">exp_03 | local  | s46 | qwn | 14s | 412k | $0.00 | adopted</text>
+        <text x="26" y="156" fill="var(--warn)" font-size="11">High visual density · hypotheses and justification hidden</text>
+      </svg>
+    </div>
+    <div data-inf-after>
+      <svg viewBox="0 0 600 210" width="100%" role="img" aria-label="After calm notebook layout">
+        <rect width="600" height="210" fill="var(--bg-deep)" rx="8" />
+        <rect x="16" y="16" width="568" height="78" rx="10" fill="var(--bg-elev)" stroke="var(--accent-border)" />
+        <text x="32" y="42" fill="var(--text-strong)" font-size="13" font-weight="600">Prompt compaction @ 60k vs 90k tokens</text>
+        <text x="32" y="62" fill="var(--ok)" font-size="11">+11% pass rate · -18% tokens · Adopted</text>
+        <text x="32" y="80" fill="var(--text-muted)" font-size="10.5">24 replayed Rust + TS runs · full justification &amp; dataset trail</text>
+        <rect x="16" y="106" width="568" height="78" rx="10" fill="var(--bg-elev)" stroke="var(--border-strong)" />
+        <text x="32" y="132" fill="var(--text-strong)" font-size="13" font-weight="600">Cross-family review: Codex vs Sonnet</text>
+        <text x="32" y="152" fill="var(--accent)" font-size="11">Running (6/10) · +17% seeded defect recall</text>
+        <text x="32" y="170" fill="var(--text-muted)" font-size="10.5">Click any notebook card to inspect setup, metrics &amp; verdict</text>
+      </svg>
+    </div>
+  </figure>
+
+  <form class="inf-form">
+    <fieldset>
+      <legend>Pre-merge check</legend>
+      <label class="inf-check">
+        <input type="checkbox" name="merge_checks" value="visual_ok" checked />
+        <span>Hierarchy and matte contrast look calm in Day &amp; Night modes</span>
+      </label>
+      <label class="inf-check">
+        <input type="checkbox" name="merge_checks" value="esc_modal_ok" checked />
+        <span>Keyboard Escape closes the notebook detail modal cleanly</span>
+      </label>
+    </fieldset>
+  </form>
+</div>
+`;
+
+const HEARTD_CARD_HTML = `
+<div class="inf-stack">
+  <p class="inf-lead">
+    Rootless <code>runc</code> hit <code>EACCES</code> on <code>/sys/fs/cgroup/memory.max</code>. Choose whether to enable user-slice systemd delegation or fall back to <code>rlimit</code> in dev environments.
+  </p>
+  <form class="inf-form">
+    <fieldset>
+      <legend>Fallback policy</legend>
+      <label class="inf-option">
+        <input type="radio" name="cgroup_policy" value="systemd_delegate" checked />
+        <span>
+          <strong>Require systemd user slice delegation</strong>
+          <small>Strict cgroup v2 memory enforcement with a preflight setup hint.</small>
+        </span>
+      </label>
+      <label class="inf-option">
+        <input type="radio" name="cgroup_policy" value="rlimit_fallback" />
+        <span>
+          <strong>Graceful rlimit fallback in dev</strong>
+          <small>Keep CI green on non-delegated hosts while staying strict in production.</small>
+        </span>
+      </label>
+    </fieldset>
+  </form>
+</div>
+`;
+
+export const SAMPLE_PROJECTS: RegisteredProject[] = [
+  {
+    project_id: 'proj_vascular',
+    name: 'vascular',
+    repo_path: '/home/bao-tn/Coding/Projects/vascular',
+    default_branch: 'main',
+    symbol_count: 1420,
+  },
+  {
+    project_id: 'proj_heartd',
+    name: 'heartd',
+    repo_path: '/home/bao-tn/Coding/Projects/heartd',
+    default_branch: 'main',
+    symbol_count: 680,
+  },
+];
+
+export const SAMPLE_DECISION_CARDS: DecisionCardItem[] = [
+  {
+    card_id: 'card_arch_rate_limit',
+    project: 'vascular',
+    kind: 'decision',
+    status: 'open',
+    title: 'Rate-limit strategy for passkey approval endpoints',
+    summary: 'Choose the enforcement boundary and audit trail before the builder patches plexus/src/valve.ts.',
+    gate_label: 'Architecture · Auth Boundary',
+    created_at: '2026-12-28T18:10:00Z',
+    body_html: ARCH_CARD_HTML,
+    use_live_frame: false,
+    actions: [
+      { id: 'decline', label: 'Decline', kind: 'decline' },
+      { id: 'revise', label: 'Ask for another pass', kind: 'secondary' },
+      { id: 'approve', label: 'Approve & Start', kind: 'default', offer_id: 'offer_bucket_v1' },
+    ],
+    plan_parts: [
+      { id: 'p1', label: 'Auth boundary spec', status: 'passed', detail: 'Scoped in plexus/src/valve.ts' },
+      { id: 'p2', label: 'Pulse migration check', status: 'passed', detail: 'Additive table only' },
+      { id: 'p3', label: 'Cross-family review', status: 'pending', detail: 'Runs on GPT-5.3 Codex' },
+      { id: 'p4', label: 'Integration tests', status: 'pending', detail: '429 Retry-After burst suite' },
+    ],
+    human_steps: [
+      {
+        action: 'Confirm burst limit ceiling (10 approvals / min)',
+        whyOnlyYou: 'Security policy threshold on passkey approvals',
+      },
+    ],
+    after_approval_starts: [
+      'Token-bucket rate limiter middleware (Claude builder)',
+      'Append-only approval audit table + tests (Codex verifier)',
+    ],
+    related_task_id: 'run_8f3a1c92',
+    message_count: 1,
+  },
+  {
+    card_id: 'card_merge_eval_lab',
+    project: 'vascular',
+    kind: 'decision',
+    status: 'open',
+    title: 'Eval Lab notebook layout & visual hierarchy',
+    summary: 'All checks passed. Confirm the before/after visual change before fast-forwarding main.',
+    gate_label: 'Before merge · Visual Evidence',
+    created_at: '2026-12-28T19:45:00Z',
+    body_html: MERGE_COMPARE_HTML,
+    use_live_frame: false,
+    actions: [
+      { id: 'decline', label: 'Decline', kind: 'decline' },
+      { id: 'merge', label: 'Merge to main', kind: 'default', offer_id: 'offer_merge_lab' },
+    ],
+    plan_parts: [
+      { id: 'm1', label: 'Playwright E2E', status: 'passed', detail: '4/4 passed in 1.3s' },
+      { id: 'm2', label: 'Security scan', status: 'passed', detail: 'Zero findings' },
+      { id: 'm3', label: 'Cross-family review', status: 'passed', detail: 'Approved by Codex' },
+      { id: 'm4', label: 'Fast-forward main', status: 'pending', detail: 'Waiting for your call' },
+    ],
+    related_task_id: 'run_9e4b1a20',
+    message_count: 0,
+  },
+  {
+    card_id: 'card_heartd_cgroup',
+    project: 'heartd',
+    kind: 'attention',
+    status: 'open',
+    title: 'Sandbox cgroup v2 delegation fallback',
+    summary: 'runc integration test hit EACCES on host memory.max. Decide whether to require delegation or fall back.',
+    gate_label: 'Needs attention · Sandbox',
+    created_at: '2026-12-28T17:20:00Z',
+    body_html: HEARTD_CARD_HTML,
+    use_live_frame: false,
+    actions: [
+      { id: 'decline', label: 'Decline', kind: 'decline' },
+      { id: 'apply_policy', label: 'Apply & Retry', kind: 'default', offer_id: 'offer_cgroup_policy' },
+    ],
+    plan_parts: [
+      { id: 'h1', label: 'Unit tests', status: 'passed', detail: '14/14 green' },
+      { id: 'h2', label: 'runc stage-1 check', status: 'failed', detail: 'EACCES memory.max' },
+    ],
+    related_task_id: 'run_5a9b2d77',
+    message_count: 0,
+  },
+];
+
+export const SAMPLE_CARD_THREADS: Record<string, CardThreadMessage[]> = {
+  card_arch_rate_limit: [
+    {
+      id: 'ct_1',
+      card_id: 'card_arch_rate_limit',
+      role: 'assistant',
+      body: 'I recommended the in-process per-seat token bucket because Plexus runs as a single coordinator on your Tailscale box. If you expect multi-node replicas soon, pick Redis instead or reply here with constraints.',
+      created_at: '2026-12-28T18:11:00Z',
+    },
+  ],
+};
+
+export const SAMPLE_ADR_HISTORY: AdrHistoryItem[] = [
+  {
+    id: 'adr_003',
+    card_id: 'card_hist_sse',
+    project: 'vascular',
+    title: 'Coalesce SSE cockpit updates at 150ms',
+    chosen_option: '150ms trailing coalescer in web/src/lib/api.ts',
+    rationale: 'Keeps browser CPU flat under bursty worker events while preserving sub-200ms perceived responsiveness.',
+    decided_at: '2026-12-26T16:40:00Z',
+    status: 'accepted',
+    tags: ['frontend', 'performance'],
+  },
+  {
+    id: 'adr_002',
+    card_id: 'card_hist_compaction',
+    project: 'vascular',
+    title: 'Compact builder context at 60k tokens',
+    chosen_option: 'Structured compaction at 60k tokens (adopted from Lab 001)',
+    rationale: 'Improved first-pass CI success by +11% and reduced mean tokens per run by 18% across 24 historical replays.',
+    decided_at: '2026-12-22T11:15:00Z',
+    status: 'accepted',
+    tags: ['eval-lab', 'cost'],
+  },
+  {
+    id: 'adr_001',
+    card_id: 'card_hist_local_refactor',
+    project: 'heartd',
+    title: 'Offload deterministic complexity refactors to local Qwen3-Coder',
+    chosen_option: 'Route quality-refactor runs to local-gpu-0',
+    rationale: 'Matched cloud pass rate (14/15 green) at $0.00 API cost while reserving cloud quota for architecture and UI work.',
+    decided_at: '2026-12-18T09:30:00Z',
+    status: 'accepted',
+    tags: ['routing', 'local-llm'],
+  },
+];
+
+export const SAMPLE_STANDING_DIRECTIONS: StandingDirectionItem[] = [
+  {
+    id: 'dir_01',
+    scope: 'project',
+    project: 'vascular',
+    title: 'Require cross-family review on auth & valve changes',
+    body: 'Any patch touching plexus/src/valve.ts or passkey endpoints must be reviewed by a different model family than the builder.',
+    until_task_id: null,
+    until_label: 'Permanent',
+    created_at: '2026-12-20T10:00:00Z',
+    active: true,
+  },
+  {
+    id: 'dir_02',
+    scope: 'project',
+    project: 'vascular',
+    title: 'Keep web UI matte & single-focus',
+    body: 'Prefer progressive disclosure and calm matte dark surfaces; avoid unrequested dashboards or noisy badges on the Chief canvas.',
+    until_task_id: 'run_9e4b1a20',
+    until_label: 'Until Eval Lab ships',
+    created_at: '2026-12-27T14:20:00Z',
+    active: true,
+  },
+];
+
+export const SAMPLE_ROUTING_OVERRIDES: RoutingOverrideItem[] = [
+  {
+    id: 'ovr_01',
+    scope: 'until_quota_reset',
+    project: 'vascular',
+    role_or_tier: 'refactor',
+    seat_id: 'local-qwen3',
+    reason: 'Preserve Claude seat quota until nightly reset',
+    expires_at: '2026-12-29T08:00:00Z',
+    created_at: '2026-12-28T15:00:00Z',
+  },
+  {
+    id: 'ovr_02',
+    scope: 'until_task_ships',
+    project: 'vascular',
+    role_or_tier: 'reviewer',
+    seat_id: 'codex-seat-1',
+    reason: 'Cross-family review for passkey rate limiter',
+    until_task_id: 'run_8f3a1c92',
+    created_at: '2026-12-28T18:15:00Z',
+  },
+  {
+    id: 'ovr_03',
+    scope: 'permanent',
+    project: null,
+    role_or_tier: 'verifier',
+    seat_id: 'codex-seat-1',
+    reason: 'Default cross-family verifier across all repos',
+    created_at: '2026-12-15T12:00:00Z',
+  },
+];
+
+export const SAMPLE_TASK_GRAPH: TaskGraphReply = {
+  tasks: [
+    { id: 'run_8f3a1c92', project: 'vascular', title: 'Passkey approval rate limiting', status: 'running', role: 'builder', seat_id: 'claude-seat-1' },
+    { id: 'run_9e4b1a20', project: 'vascular', title: 'Eval Lab experiment notebook UI', status: 'awaiting_review', role: 'builder', seat_id: 'claude-seat-1' },
+    { id: 'run_3b2d90fe', project: 'vascular', title: 'Stale worktree lease cleanup', status: 'queued', role: 'builder', seat_id: 'local-qwen3' },
+  ],
+  links: [{ from: 'run_8f3a1c92', to: 'run_3b2d90fe', kind: 'after' }],
+  readyIds: ['run_8f3a1c92', 'run_9e4b1a20'],
+};
+
+export function getSampleCardThread(cardId: string): {
+  card: DecisionCardItem | null;
+  messages: CardThreadMessage[];
+} {
+  const card = SAMPLE_DECISION_CARDS.find((c) => c.card_id === cardId) ?? null;
+  return {
+    card,
+    messages: [...(SAMPLE_CARD_THREADS[cardId] ?? [])],
+  };
+}
+
 export function isSampleRun(runId: string): boolean {
   return SAMPLE_RUNS.some((r) => r.run_id === runId);
 }
 
+export function isDemoMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('demo') === '1';
+}
+
 export function withSampleDataIfEmpty(snapshot: FleetSnapshot): FleetSnapshot {
-  const forceLive =
-    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('live') === '1';
-  if (forceLive || snapshot.runs.length > 0 || snapshot.metrics.modelBreakdown.length > 0) {
+  if (!isDemoMode()) {
     return snapshot;
   }
 
-  return {
+  const enrichedBase: FleetSnapshot = {
     ...snapshot,
+    projects: snapshot.projects.length > 0 ? snapshot.projects : SAMPLE_PROJECTS,
+    cards: snapshot.cards.length > 0 ? snapshot.cards : SAMPLE_DECISION_CARDS,
+    adrHistory: snapshot.adrHistory.length > 0 ? snapshot.adrHistory : SAMPLE_ADR_HISTORY,
+    standingDirections:
+      snapshot.standingDirections.length > 0 ? snapshot.standingDirections : SAMPLE_STANDING_DIRECTIONS,
+    routingOverrides:
+      snapshot.routingOverrides.length > 0 ? snapshot.routingOverrides : SAMPLE_ROUTING_OVERRIDES,
+    taskGraph:
+      snapshot.taskGraph.tasks.length > 0 ? snapshot.taskGraph : SAMPLE_TASK_GRAPH,
+  };
+
+  if (snapshot.runs.length > 0 || snapshot.metrics.modelBreakdown.length > 0) {
+    return enrichedBase;
+  }
+
+  return {
+    ...enrichedBase,
     briefing: {
       ...snapshot.briefing,
       counts: {

@@ -4,6 +4,7 @@
     ArrowLeft,
     CheckCircle2,
     Copy,
+    Ellipsis,
     ExternalLink,
     GitFork,
     OctagonX,
@@ -20,10 +21,12 @@
   type SubTab = 'overview' | 'changes' | 'activity';
   type ComposerMode = 'steer' | 'queue' | 'fork';
 
-  let subTab = $state<SubTab>('overview');
   let composerMode = $state<ComposerMode>('steer');
   let input = $state('');
+  let moreMenuOpen = $state(false);
+  let confirmAction = $state<'stop' | 'drain' | null>(null);
 
+  let subTab = $derived(cockpit.taskSubTab);
   let detail = $derived(cockpit.runDetail);
   let run = $derived(detail?.run);
   let editors = $derived(cockpit.snapshot?.editors ?? []);
@@ -31,6 +34,27 @@
   let spans = $derived(cockpit.runTrace?.spans ?? []);
   let verdicts = $derived(detail?.verdicts ?? []);
   let totalUs = $derived(Math.max(1, cockpit.runTrace?.totalDurationUs ?? 1));
+  let isCompleted = $derived(
+    Boolean(run) &&
+      !['failed', 'error', 'crashed', 'needs_review', 'awaiting_review', 'stalled', 'blocked', 'running', 'queued'].includes(
+        run!.status
+      ) &&
+      !run!.writer_owner?.includes('rex') &&
+      !run!.writer_owner?.includes('editor')
+  );
+
+  let summaryText = $derived.by(() => {
+    if (!run) return '';
+    if (run.summary) return run.summary;
+    if (run.reviewReason) return run.reviewReason;
+    if (run.status === 'running' || run.status === 'queued') {
+      return 'Work is in progress. Inspect Activity for live steps or Changes as edits land.';
+    }
+    if (['failed', 'error', 'crashed', 'stalled', 'blocked'].includes(run.status)) {
+      return 'Stopped before completion. Inspect failed verification checks below or send guidance to recover.';
+    }
+    return 'Completed cleanly. Review verification checks and changed files below.';
+  });
 
   let runTitle = $derived.by(() => {
     if (!run) return '';
@@ -44,7 +68,7 @@
     return run.run_id;
   });
 
-  let runModel = $derived(run?.model ?? run?.seat_id ?? 'auto');
+  let runModel = $derived(cockpit.formatSeatLabel(run?.seat_id, run?.model));
   let passedChecks = $derived(verdicts.filter((v) => v.status === 'pass').length);
   let failedChecks = $derived(verdicts.filter((v) => v.status !== 'pass'));
 
@@ -77,16 +101,52 @@
     else await cockpit.forkRun(run.run_id, msg || undefined);
   }
 
+  let activeRexLabel = $derived(
+    cockpit.rexHandoff?.rex_label || (run?.writer_owner?.includes('rex') ? `vascular-${run.run_id}` : null)
+  );
+  let activeRexCommand = $derived(
+    cockpit.rexHandoff?.resume_command?.length
+      ? cockpit.rexHandoff.resume_command.join(' ')
+      : activeRexLabel
+        ? `rex session inspect ${activeRexLabel}`
+        : ''
+  );
+
   async function copyResumeCmd() {
-    if (!cockpit.rexHandoff?.resume_command.length) return;
+    if (!activeRexCommand) return;
     try {
-      await navigator.clipboard.writeText(cockpit.rexHandoff.resume_command.join(' '));
-      cockpit.showToast('Copied resume command');
+      await navigator.clipboard.writeText(activeRexCommand);
+      cockpit.showToast('Copied Rex command');
     } catch {
       cockpit.showToast('Copy failed — select text manually');
     }
   }
+
+  async function executeConfirmedAction() {
+    if (!run || !confirmAction) return;
+    const action = confirmAction;
+    confirmAction = null;
+    if (action === 'stop') {
+      await cockpit.stopRun(run.run_id);
+    } else if (action === 'drain') {
+      await cockpit.drainQueue(run.run_id);
+    }
+  }
+
+  function onKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      if (confirmAction) {
+        e.preventDefault();
+        confirmAction = null;
+      } else if (moreMenuOpen) {
+        e.preventDefault();
+        moreMenuOpen = false;
+      }
+    }
+  }
 </script>
+
+<svelte:window onkeydown={onKeydown} />
 
 <div class="flex flex-col h-full">
   {#if !run}
@@ -122,83 +182,138 @@
           </div>
         </div>
 
-        <!-- Clean Actions: Editor, Rex Handoff, Stop (no Reflect) -->
+        <!-- State-appropriate Actions: Editor, Rex Handoff, Stop (demoted into More on completed runs) -->
         <div class="flex flex-wrap items-center gap-1.5">
-          {#if editors.length > 0}
-            <div class="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] overflow-hidden">
-              <select
-                aria-label="Choose editor"
-                bind:value={cockpit.selectedEditorId}
-                class="px-2 py-1.5 text-xs bg-transparent text-[var(--text-strong)] focus:outline-none"
-              >
-                {#each editors as ed}
-                  <option value={ed.id} disabled={!ed.available}>
-                    {ed.label}{ed.available ? '' : ' (not installed)'}
-                  </option>
-                {/each}
-              </select>
+          {#if isCompleted}
+            <div class="relative">
               <button
                 type="button"
-                onclick={() => cockpit.openInEditor(run.run_id, cockpit.selectedEditorId)}
-                class="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border-l border-[var(--border)] text-[var(--text-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                aria-label="More run actions"
+                aria-expanded={moreMenuOpen}
+                onclick={() => (moreMenuOpen = !moreMenuOpen)}
+                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-strong)] border border-[var(--border)] cursor-pointer"
               >
-                <ExternalLink class="w-3.5 h-3.5" />
-                Open
+                <Ellipsis class="w-3.5 h-3.5" />
+                <span>Tools</span>
               </button>
+
+              {#if moreMenuOpen}
+                <button
+                  type="button"
+                  aria-label="Close tools menu"
+                  class="fixed inset-0 z-20 cursor-default"
+                  onclick={() => (moreMenuOpen = false)}
+                ></button>
+                <div
+                  role="menu"
+                  class="absolute right-0 mt-1.5 z-30 w-52 rounded-lg bg-[var(--bg-elev)] border border-[var(--border-strong)] shadow-xl py-1 text-xs"
+                >
+                  {#if editors.length > 0 && cockpit.selectedEditorId}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onclick={() => {
+                        moreMenuOpen = false;
+                        void cockpit.openInEditor(run.run_id, cockpit.selectedEditorId);
+                      }}
+                      class="w-full text-left px-3 py-1.5 flex items-center gap-2 text-[var(--text)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-strong)] cursor-pointer"
+                    >
+                      <ExternalLink class="w-3.5 h-3.5" />
+                      <span>Open workspace in editor</span>
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onclick={() => {
+                      moreMenuOpen = false;
+                      void cockpit.handoffToRex(run.run_id);
+                    }}
+                    class="w-full text-left px-3 py-1.5 flex items-center gap-2 text-[var(--rex)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    <Terminal class="w-3.5 h-3.5" />
+                    <span>Open terminal (Rex)</span>
+                  </button>
+                </div>
+              {/if}
             </div>
-          {/if}
-
-          {#if run.writer_owner?.includes('editor')}
-            <button
-              type="button"
-              onclick={() => cockpit.returnFromEditor(run.run_id)}
-              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ok-soft)] text-[var(--ok)] border border-[var(--ok-border)] cursor-pointer"
-            >
-              <RotateCcw class="w-3.5 h-3.5" />
-              Return Editor
-            </button>
-          {/if}
-
-          {#if run.writer_owner?.includes('rex')}
-            <button
-              type="button"
-              onclick={() => cockpit.returnFromRex(run.run_id)}
-              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--rex-soft)] text-[var(--rex)] border border-[var(--rex-border)] cursor-pointer"
-            >
-              <RotateCcw class="w-3.5 h-3.5" />
-              Return Rex
-            </button>
           {:else}
-            <button
-              type="button"
-              onclick={() => cockpit.handoffToRex(run.run_id)}
-              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--rex-soft)] text-[var(--rex)] border border-[var(--rex-border)] hover:brightness-110 cursor-pointer"
-            >
-              <Terminal class="w-3.5 h-3.5" />
-              Handoff Rex
-            </button>
-          {/if}
+            {#if editors.length > 0}
+              <div class="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] overflow-hidden">
+                <select
+                  aria-label="Choose editor"
+                  bind:value={cockpit.selectedEditorId}
+                  class="px-2 py-1.5 text-xs bg-transparent text-[var(--text-strong)] focus:outline-none"
+                >
+                  {#each editors as ed}
+                    <option value={ed.id} disabled={!ed.available}>
+                      {ed.label}{ed.available ? '' : ' (not installed)'}
+                    </option>
+                  {/each}
+                </select>
+                <button
+                  type="button"
+                  onclick={() => cockpit.openInEditor(run.run_id, cockpit.selectedEditorId)}
+                  class="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border-l border-[var(--border)] text-[var(--text-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <ExternalLink class="w-3.5 h-3.5" />
+                  Open
+                </button>
+              </div>
+            {/if}
 
-          {#if run.status === 'running'}
-            <button
-              type="button"
-              onclick={() => cockpit.stopRun(run.run_id)}
-              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--err-soft)] text-[var(--err)] border border-[var(--err-border)] hover:brightness-110 cursor-pointer"
-            >
-              <OctagonX class="w-3.5 h-3.5" />
-              Stop
-            </button>
+            {#if run.writer_owner?.includes('editor')}
+              <button
+                type="button"
+                onclick={() => cockpit.returnFromEditor(run.run_id)}
+                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ok-soft)] text-[var(--ok)] border border-[var(--ok-border)] cursor-pointer"
+              >
+                <RotateCcw class="w-3.5 h-3.5" />
+                Return Editor
+              </button>
+            {/if}
+
+            {#if run.writer_owner?.includes('rex')}
+              <button
+                type="button"
+                onclick={() => cockpit.returnFromRex(run.run_id)}
+                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--rex-soft)] text-[var(--rex)] border border-[var(--rex-border)] cursor-pointer"
+              >
+                <RotateCcw class="w-3.5 h-3.5" />
+                Return Rex
+              </button>
+            {:else}
+              <button
+                type="button"
+                onclick={() => cockpit.handoffToRex(run.run_id)}
+                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--rex-soft)] text-[var(--rex)] border border-[var(--rex-border)] hover:brightness-110 cursor-pointer"
+              >
+                <Terminal class="w-3.5 h-3.5" />
+                Open Terminal
+              </button>
+            {/if}
+
+            {#if run.status === 'running'}
+              <button
+                type="button"
+                onclick={() => (confirmAction = 'stop')}
+                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--err-soft)] text-[var(--err)] border border-[var(--err-border)] hover:brightness-110 cursor-pointer"
+              >
+                <OctagonX class="w-3.5 h-3.5" />
+                Stop
+              </button>
+            {/if}
           {/if}
         </div>
       </div>
 
       <!-- Rex Handoff Resume Command Banner -->
-      {#if cockpit.rexHandoff}
+      {#if activeRexLabel}
         <div class="max-w-4xl mx-auto rounded-lg bg-[var(--rex-soft)] border border-[var(--rex-border)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div class="min-w-0">
-            <span class="font-medium text-[var(--rex)]">Rex handoff ready ({cockpit.rexHandoff.rex_label}):</span>
+            <span class="font-medium text-[var(--rex)]">Rex session active ({activeRexLabel}):</span>
             <code class="ml-2 font-mono text-[var(--text-strong)] break-all">
-              {cockpit.rexHandoff.resume_command.join(' ')}
+              {activeRexCommand}
             </code>
           </div>
           <button
@@ -221,7 +336,7 @@
         ] as [id, label]}
           <button
             type="button"
-            onclick={() => (subTab = id as SubTab)}
+            onclick={() => (cockpit.taskSubTab = id as SubTab)}
             class="px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer {subTab === id
               ? 'bg-[var(--bg-card)] text-[var(--text-strong)] border border-[var(--border-strong)]'
               : 'text-[var(--text-muted)] hover:text-[var(--text-strong)] border border-transparent'}"
@@ -242,8 +357,7 @@
               Summary
             </div>
             <p class="text-sm text-[var(--text)] leading-relaxed">
-              {run.summary ??
-                'This run is executing in an isolated worktree. Inspect verification checks below or switch to Changes to review modified files.'}
+              {summaryText}
             </p>
           </section>
 
@@ -383,7 +497,7 @@
                   </button>
                   <button
                     type="button"
-                    onclick={() => cockpit.drainQueue(run.run_id)}
+                    onclick={() => (confirmAction = 'drain')}
                     class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs bg-[var(--err-soft)] text-[var(--err)] border border-[var(--err-border)] cursor-pointer"
                   >
                     <Trash2 class="w-3 h-3" />
@@ -438,7 +552,7 @@
         <input
           bind:value={input}
           placeholder={composerMode === 'steer'
-            ? 'Give this run an instruction...'
+            ? 'Send guidance to this worker...'
             : composerMode === 'queue'
               ? 'Queue a follow-up turn...'
               : 'Optional direction for forked run...'}
@@ -458,5 +572,53 @@
         </button>
       </form>
     </div>
+
+    <!-- Consequence-explaining confirmation dialog for destructive/stateful actions -->
+    {#if confirmAction}
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={confirmAction === 'stop' ? 'Stop worker confirmation' : 'Drain queue confirmation'}
+        class="fixed inset-0 z-50 flex items-center justify-center p-4"
+      >
+        <button
+          type="button"
+          aria-label="Close confirmation dialog"
+          class="fixed inset-0 bg-black/60"
+          onclick={() => (confirmAction = null)}
+        ></button>
+        <div class="relative z-10 w-full max-w-md rounded-xl bg-[var(--bg-elev)] border border-[var(--border-strong)] shadow-2xl p-5 space-y-4">
+          <div class="space-y-1.5">
+            <h2 class="text-sm font-semibold text-[var(--text-strong)]">
+              {confirmAction === 'stop' ? 'Stop this worker?' : 'Discard queued follow-ups?'}
+            </h2>
+            <p class="text-xs text-[var(--text-muted)] leading-relaxed">
+              {#if confirmAction === 'stop'}
+                The current attempt will terminate immediately. Any uncommitted edits in its workspace remain inspectable, and you can send guidance or fork from this state later.
+              {:else}
+                This permanently removes {cockpit.runQueue.length} queued follow-up
+                {cockpit.runQueue.length === 1 ? 'instruction' : 'instructions'} for this run so they will not execute.
+              {/if}
+            </p>
+          </div>
+          <div class="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onclick={() => (confirmAction = null)}
+              class="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] text-[var(--text-strong)] border border-[var(--border)] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onclick={() => void executeConfirmedAction()}
+              class="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--err-soft)] hover:brightness-110 text-[var(--err)] border border-[var(--err-border)] cursor-pointer"
+            >
+              {confirmAction === 'stop' ? 'Stop worker' : 'Discard queue'}
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
   {/if}
 </div>

@@ -3,10 +3,17 @@ import { expect, test } from '@playwright/test';
 const SCREENSHOT_DIR = 'test-results/screenshots';
 
 test.describe('Vascular Cockpit UI', () => {
+  test.beforeEach(async ({ page }) => {
+    // Isolate E2E tests completely from the live local plexus/Postgres instance.
+    await page.route('**/api/**', async (route) => {
+      await route.abort();
+    });
+  });
+
   test('topbar icons stay anchored when Flip appears to their left, and Chief chat is clean', async ({
     page,
   }) => {
-    await page.goto('/?view=chief&theme=day');
+    await page.goto('/?demo=1&view=chief&theme=day');
 
     // No "cockpit" badge in brand header
     await expect(page.locator('aside').getByText('cockpit')).toHaveCount(0);
@@ -33,7 +40,7 @@ test.describe('Vascular Cockpit UI', () => {
     // Chief of Staff has no quick prompt buttons and no footer note
     await expect(page.getByRole('button', { name: '+ Plan a feature' })).toHaveCount(0);
     await expect(page.getByText(/Routing, verification/)).toHaveCount(0);
-    await expect(page.locator('main').getByText('Decision', { exact: true })).toBeVisible();
+    await expect(page.locator('main').getByText('Decision', { exact: true }).first()).toBeVisible();
 
     // Capture Chief & Ops button X positions BEFORE split
     const chiefXBefore = (await chiefBtn.boundingBox())!.x;
@@ -76,7 +83,7 @@ test.describe('Vascular Cockpit UI', () => {
   });
 
   test('all panes are resizable via drag dividers', async ({ page }) => {
-    await page.goto('/?view=chief&split=1&theme=day');
+    await page.goto('/?demo=1&view=chief&split=1&theme=day');
 
     const rail = page.locator('aside');
     const railBoxBefore = await rail.boundingBox();
@@ -106,13 +113,16 @@ test.describe('Vascular Cockpit UI', () => {
   test('Rail categories, project dropdown order, Seat Quotas, and executive Run Inspector', async ({
     page,
   }) => {
-    await page.goto('/?view=ops&theme=day');
+    await page.goto('/?demo=1&view=ops&theme=day');
 
     const rail = page.locator('aside');
     const main = page.locator('main');
 
-    // Project dropdown has "All projects" at the bottom
-    const options = await rail.locator('select[aria-label="Project filter"] option').allTextContents();
+    // Project dropdown lives in the center of the top header (NOT in the left rail), with "All projects" at the bottom
+    await expect(rail.locator('select[aria-label="Project filter"]')).toHaveCount(0);
+    const options = await page
+      .locator('header select[aria-label="Project filter"] option')
+      .allTextContents();
     expect(options[options.length - 1]).toBe('All projects');
 
     // Run categories: Needs Review open by default; Running and Done collapsed by default
@@ -124,12 +134,12 @@ test.describe('Vascular Cockpit UI', () => {
     await rail.getByRole('button', { name: /Running/ }).click();
     await expect(rail.getByText('Passkey approval rate limiting')).toBeVisible();
 
-    // Seat Quotas in sidebar, NOT in main Operations content
-    await expect(rail.getByText('Seat Quotas')).toBeVisible();
+    // Seat Quotas moved into Models drawer (NOT in left rail or main Operations content)
+    await expect(rail.getByText('Seat Quotas')).toHaveCount(0);
     await expect(main.getByText('Seat Quotas')).toHaveCount(0);
 
     // Operations has 3 KPIs + standalone Code Quality + populated Model Breakdown
-    await expect(main.getByText('claude-sonnet-4-6')).toBeVisible();
+    await expect(main.getByRole('cell', { name: 'claude-sonnet-4-6' })).toBeVisible();
     await expect(main.getByText('Complexity Trend')).toHaveCount(0);
 
     // Clicking the Needs Review run opens the Infinitary-style Run Inspector on Overview with Visual Evidence
@@ -163,7 +173,7 @@ test.describe('Vascular Cockpit UI', () => {
   test('Eval Lab Experiments paper trail, Connect Repo modal, and mobile drawer', async ({
     page,
   }) => {
-    await page.goto('/?view=chief&theme=day');
+    await page.goto('/?demo=1&view=chief&theme=day');
 
     const evalLabBtn = page.getByRole('button', { name: 'Eval Lab', exact: true });
     await evalLabBtn.click();
@@ -173,7 +183,7 @@ test.describe('Vascular Cockpit UI', () => {
     await page.screenshot({ path: `${SCREENSHOT_DIR}/v5-lab-experiments.png` });
 
     // Click the first experiment to open its lab notebook modal
-    await page.locator('main button').first().click();
+    await page.locator('main [data-experiment-id]').first().click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText('Experiment Setup')).toBeVisible();
@@ -194,6 +204,503 @@ test.describe('Vascular Cockpit UI', () => {
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole('button', { name: 'Open menu' }).click();
-    await expect(page.getByRole('complementary').getByText('Seat Quotas')).toBeVisible();
+    await expect(page.getByRole('complementary').getByText('Needs Review')).toBeVisible();
+  });
+
+  test('calm shell: centered Search (Ctrl+F), 0px rail collapse, LastTurn & 60s Undo', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1&view=chief&theme=day');
+
+    // Centered magnifying glass Search button (no duplicate top-bar project pill)
+    const searchBtn = page.getByRole('button', { name: 'Search' });
+    await expect(searchBtn).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Focused project' })).toHaveCount(0);
+
+    // Ctrl+F opens Search / Command Palette and Escape closes it
+    await page.keyboard.press('Control+f');
+    const palette = page.getByRole('dialog', { name: 'Command palette' });
+    await expect(palette).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(palette).toHaveCount(0);
+
+    // Rail collapses cleanly to 0px (removed from DOM)
+    await expect(page.locator('aside')).toHaveCount(1);
+    await page.getByRole('button', { name: 'Toggle left pane' }).click();
+    await expect(page.locator('aside')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Toggle left pane' }).click();
+    await expect(page.locator('aside')).toHaveCount(1);
+
+    // 2-round LastTurn strip + Full conversation drawer
+    await expect(page.getByText('Last turn')).toBeVisible();
+    await page.getByRole('button', { name: /Full conversation/ }).click();
+    await expect(page.getByRole('dialog', { name: 'Full conversation' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog', { name: 'Full conversation' })).toHaveCount(0);
+
+    // Adaptive single-line composer + 60-second Undo
+    const composer = page.getByPlaceholder('Tell Chief of Staff what to build or investigate...');
+    await expect(composer).toHaveAttribute('rows', '1');
+    await composer.fill('Draft a short summary of active leases');
+    await composer.press('Enter');
+
+    const undoBtn = page.getByRole('button', { name: /Undo \(\d+s\)/ });
+    await expect(undoBtn).toBeVisible();
+    await undoBtn.click();
+    await expect(composer).toHaveValue('Draft a short summary of active leases');
+
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/v6-calm-chief.png` });
+  });
+
+  test('interactive Decision Card, sandboxed CardFrame, CardThread, Put-off, and Decline', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1&view=chief&theme=day');
+
+    const archCard = page.locator('[data-card-id="card_arch_rate_limit"]');
+    await expect(archCard).toBeVisible();
+    await expect(archCard.getByText('Auth boundary spec')).toBeVisible();
+
+    // Sandboxed iframe renders SVG architecture diagram, tradeoff table, and write-in form
+    const frame = archCard.frameLocator('iframe');
+    await expect(frame.locator('svg[aria-label="Approval request architecture"]')).toBeVisible();
+    await expect(frame.locator('table[data-inf-tradeoff]')).toBeVisible();
+    await frame.locator('input[data-inf-write-in="rate_limit_strategy"]').fill('Burst 20/min for local CLI');
+    await expect(frame.locator('input[data-inf-write-in-radio]')).toBeChecked();
+
+    // Pressing Enter in footer opens side-by-side CardThread without closing the card
+    const footerInput = archCard.getByPlaceholder(
+      'Ask a question (Enter to discuss) or add a note for your choice...'
+    );
+    await footerInput.fill('Does this affect local CLI approvals?');
+    await footerInput.press('Enter');
+
+    const thread = page.getByRole('complementary', { name: 'Card discussion thread' });
+    await expect(thread).toBeVisible();
+    await expect(thread.getByText('Does this affect local CLI approvals?')).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/v6-card-thread.png` });
+
+    // Escape closes CardThread cleanly while card remains open
+    await page.keyboard.press('Escape');
+    await expect(thread).toHaveCount(0);
+    await expect(archCard).toBeVisible();
+
+    // Put off menu works on the second card
+    const mergeCard = page.locator('[data-card-id="card_merge_eval_lab"]');
+    await expect(mergeCard).toBeVisible();
+    await mergeCard.getByRole('button', { name: 'Put off' }).click();
+    await mergeCard.getByRole('menuitem', { name: 'Later today' }).click();
+    await expect(mergeCard).toHaveCount(0);
+
+    // Decline removes the architecture card and records it in ADR History
+    await archCard.getByRole('button', { name: 'Decline' }).click();
+    await expect(archCard).toHaveCount(0);
+  });
+
+  test('cards as Plexus sends them: shown, put off, brought back, and kept when a choice is not saved', async ({ page }) => {
+    const stored: Record<string, unknown> = {
+      card_id: 'merge-1', project: 'vascular', author: 'host', presentation: 'decision', status: 'open',
+      title: 'Merge "Add invoices"?', body_html: '<p>Touches database migration: 2.sql.</p>', offer_id: 'offer_1',
+      displayActions: [
+        { id: 'merge', label: 'Merge it', default: true },
+        { id: 'keep-out', label: "Don't merge", declines: true },
+      ],
+      put_off_json: null, what_changed: 'Rebuilt after your note', task_id: 'r1',
+      created_at: '2026-12-29T10:00:00Z', updated_at: '2026-12-29T10:00:00Z',
+    };
+    const acts: Record<string, unknown>[] = [];
+    let saves = false;
+    await page.route('**/api/cards', (route) => route.fulfill({ json: { cards: stored.status === 'resolved' ? [] : [stored] } }));
+    await page.route('**/api/cards/merge-1/act', (route) => {
+      const body = route.request().postDataJSON();
+      acts.push(body);
+      if (!saves) return route.fulfill({ status: 500, json: { error: 'database is down' } });
+      if (body.put_off_until) Object.assign(stored, { status: 'put_off', put_off_json: body.put_off_until });
+      else stored.status = 'resolved';
+      return route.fulfill({ json: { card: stored } });
+    });
+    await page.route('**/api/cards/merge-1/bring-back', (route) => {
+      Object.assign(stored, { status: 'open', put_off_json: null });
+      return route.fulfill({ json: { card: stored } });
+    });
+    await page.goto('/?view=chief');
+    const card = page.locator('[data-card-id="merge-1"]');
+    await expect(card.getByRole('heading', { name: 'Merge "Add invoices"?' })).toBeVisible();
+    await expect(card.getByText('Updated: Rebuilt after your note')).toBeVisible();
+    await expect(card.frameLocator('iframe').getByText('Touches database migration')).toBeVisible();
+
+    await card.getByRole('button', { name: 'Merge it' }).click();
+    await expect(page.getByText(/Your choice was not saved/)).toBeVisible();
+    await expect(card).toBeVisible();
+    expect(acts[0]).toMatchObject({ action_id: 'merge', offer_id: 'offer_1' });
+
+    saves = true;
+    await card.getByRole('button', { name: 'Put off' }).click();
+    await card.getByRole('menuitem', { name: 'Until I bring it back' }).click();
+    const aside = page.getByRole('region', { name: 'Put aside' });
+    await expect(aside.getByText('until you bring it back')).toBeVisible();
+    expect(acts[1].put_off_until).toEqual({ kind: 'word' });
+    await aside.getByRole('button', { name: 'Bring back' }).click();
+    await card.getByRole('button', { name: "Don't merge" }).click();
+    await expect(card).toHaveCount(0);
+    expect(acts[2].action_id).toBe('keep-out');
+  });
+
+  test('ADR Decision History view, Scoped Model Preferences drawer, and Cmd+K Command Palette', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1&view=chief&theme=day');
+
+    // Open ADR History from top bar
+    await page.getByRole('button', { name: 'ADR History' }).click();
+    await expect(page.getByRole('heading', { name: 'ADR Decision History' })).toBeVisible();
+    await expect(page.getByText('Require cross-family review on auth & valve changes')).toBeVisible();
+    await expect(page.getByText('Coalesce SSE cockpit updates at 150ms')).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/v6-adr-history.png` });
+
+    // Open Models drawer from top bar (ADR History has no redundant Model Preferences button)
+    await expect(page.locator('main').getByRole('button', { name: 'Model Preferences' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Models', exact: true }).click();
+    const prefsDialog = page.getByRole('dialog', { name: 'Models' });
+    await expect(prefsDialog).toBeVisible();
+    await expect(prefsDialog.getByText('Seat Quotas', { exact: true })).toBeVisible();
+    await expect(prefsDialog.getByText('Active Overrides')).toBeVisible();
+
+    // Add a new scoped override and verify it appears
+    await prefsDialog.getByLabel('Override scope').selectOption('per_task');
+    await prefsDialog.getByLabel('Target seat').fill('claude-seat-2');
+    await prefsDialog.getByRole('button', { name: 'Save Override' }).click();
+    await expect(prefsDialog.getByText('claude-seat-2').first()).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/v6-preferences-drawer.png` });
+
+    // Open Cmd+K Command Palette over Preferences; Escape closes Palette first (topmost-first!)
+    await page.keyboard.press('Control+k');
+    const palette = page.getByRole('dialog', { name: 'Command palette' });
+    await expect(palette).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/v6-command-palette.png` });
+
+    await page.keyboard.press('Escape');
+    await expect(palette).toHaveCount(0);
+    await expect(prefsDialog).toBeVisible();
+
+    // Second Escape closes Preferences drawer
+    await page.keyboard.press('Escape');
+    await expect(prefsDialog).toHaveCount(0);
+
+    // Use Search (Ctrl+F) to switch project to heartd and confirm left rail project dropdown updates
+    await page.keyboard.press('Control+f');
+    await palette.locator('input').fill('heartd');
+    await palette.locator('input').press('Enter');
+    await expect(page.getByRole('combobox', { name: 'Project filter' })).toHaveValue('heartd');
+  });
+
+  test('Chief of Staff chat model switcher switches between seats, scopes, and custom models', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1&view=chief&theme=day');
+
+    const switcherBtn = page.getByRole('button', { name: 'Switch driver model' });
+    await expect(switcherBtn).toBeVisible();
+    await switcherBtn.click();
+
+    const menu = page.getByRole('menu', { name: 'Chief of Staff driver models' });
+    await expect(menu).toBeVisible();
+    await expect(menu.getByText('gemini-4-neon')).toBeVisible();
+    await expect(menu.getByText('qwen4-35b-a3b')).toBeVisible();
+    await expect(menu.getByText('gpt-6.2-astra')).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/v6-chief-model-switcher.png` });
+
+    // Expanding More models reveals additional seats
+    await menu.getByRole('button', { name: /More models/ }).click();
+    await expect(menu.getByText('gemini-4-carbon')).toBeVisible();
+
+    // Switch to Until reset scope and pick Codex high
+    await menu.getByRole('button', { name: 'Until reset' }).click();
+    await menu.getByRole('menuitem', { name: /gpt-6\.2-astra/ }).click();
+    await expect(menu).toHaveCount(0);
+    await expect(switcherBtn).toContainText('gpt-6.2-astra');
+
+    // Reopen and enter a custom model ID
+    await switcherBtn.click();
+    await menu.getByPlaceholder('Custom model id (Enter)...').fill('claude-sonnet-4-6');
+    await menu.getByRole('button', { name: 'Use', exact: true }).click();
+    await expect(switcherBtn).toContainText('claude-sonnet-4-6');
+  });
+
+  test('Background hot-reload runs without top-bar button clutter and surfaces rollback toast on failure', async ({
+    page,
+  }) => {
+    await page.route('**/api/self-update/status', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          bootId: 'boot-1',
+          webVersion: 1,
+          bootSha: 'aaa1111',
+          headSha: 'bbb2222',
+          branch: 'main',
+          behindCount: 1,
+          changedAreas: { web: true, plexus: false, rust: false },
+          updateAvailable: true,
+          dirty: true,
+          supervisorActive: true,
+          autoReloadActive: true,
+          reloading: false,
+          lastResult: {
+            status: 'rolled_back',
+            fromSha: 'aaa1111',
+            toSha: 'bbb2222',
+            rebuiltWeb: false,
+            restartedPlexus: false,
+            message: 'Web build failed — rolled back to previous bundle',
+            at: '2026-12-28T22:18:00.000Z',
+          },
+        }),
+      });
+    });
+
+    await page.goto('/?demo=1&view=chief&theme=day');
+    // No manual reload button cluttering the top bar
+    await expect(page.getByRole('button', { name: 'Apply hot reload update' })).toHaveCount(0);
+    // Background build failure still surfaces a calm rollback toast
+    await expect(page.getByText('Web build failed — rolled back to previous bundle')).toBeVisible();
+  });
+
+  test('awaiting-approval goals appear in Chief stage and Rail Needs Review, and approve cleanly', async ({
+    page,
+  }) => {
+    let status: 'awaiting_approval' | 'approved' = 'awaiting_approval';
+    let approveCalls = 0;
+    const makeGoal = () => ({
+      goal_id: 'goal-cfc3db4c',
+      project: 'vascular',
+      spec: "Unify the operator's local model endpoints.\n\nPHASE 1 - INVESTIGATE (read-only):\n1. Inventory every local model on disk.",
+      status,
+      plan_card: {
+        planId: 'plan-goal-cfc3db4c',
+        decisions: [
+          {
+            id: 'D1',
+            title: 'Execution scope',
+            choice: "Unify the operator's local model endpoints.",
+            rationale: 'Primary goal requested by operator',
+            status: 'unread',
+          },
+        ],
+      },
+      milestones: [
+        {
+          id: 'm1',
+          title: "Unify the operator's local model endpoints.",
+          spec: 'Inventory and reconcile local models.',
+          tier: 'low',
+        },
+      ],
+    });
+
+    await page.route('**/api/goals', (route) =>
+      route.fulfill({ json: { goals: [makeGoal()] } })
+    );
+    await page.route('**/api/cards', (route) =>
+      route.fulfill({ json: { cards: [] } })
+    );
+    await page.route('**/api/runs', (route) =>
+      route.fulfill({ json: { runs: [] } })
+    );
+    await page.route('**/api/goals/goal-cfc3db4c/approve', (route) => {
+      approveCalls += 1;
+      status = 'approved';
+      return route.fulfill({ json: makeGoal() });
+    });
+
+    await page.goto('/?view=chief');
+
+    const goalCard = page.locator('[data-goal-id="goal-cfc3db4c"]');
+    await expect(goalCard).toBeVisible();
+    await expect(goalCard.getByRole('heading', { name: "Unify the operator's local model endpoints." })).toBeVisible();
+    await expect(page.getByText(/All clear for vascular/)).toHaveCount(0);
+
+    // Rail surfaces the awaiting-approval goal under Needs Review
+    const rail = page.locator('aside');
+    await expect(rail.getByText("Unify the operator's local model endpoints.")).toBeVisible();
+    await expect(rail.getByText('Approval', { exact: true })).toBeVisible();
+
+    // Approve & Start triggers POST /api/goals/:id/approve and clears awaiting state
+    await goalCard.getByRole('button', { name: 'Approve & Start' }).click();
+    await expect(goalCard).toHaveCount(0);
+    expect(approveCalls).toBe(1);
+  });
+
+  test('P0/P1: unified attention queue deduplicates cards/runs, Briefing renders, and disconnect preserves last-known state', async ({
+    page,
+  }) => {
+    let backendOnline = true;
+
+    await page.route('**/api/cards', (route) => {
+      if (!backendOnline) return route.abort();
+      return route.fulfill({
+        json: {
+          cards: [
+            {
+              card_id: 'card-dedup-1',
+              project: 'vascular',
+              author: 'chief',
+              presentation: 'decision',
+              status: 'open',
+              title: 'Approve cgroup fallback strategy',
+              summary: 'Pick systemd delegation or rlimit fallback.',
+              task_id: 'run_dup_1',
+              displayActions: [
+                { id: 'rlimit', label: 'Use rlimit fallback', default: true },
+                { id: 'decline', label: 'Decline', declines: true },
+              ],
+              created_at: '2026-12-30T08:00:00Z',
+              updated_at: '2026-12-30T08:00:00Z',
+            },
+          ],
+        },
+      });
+    });
+
+    await page.route('**/api/runs', (route) => {
+      if (!backendOnline) return route.abort();
+      return route.fulfill({
+        json: {
+          runs: [
+            {
+              run_id: 'run_dup_1',
+              idempotency_key: 'goal-cgroup',
+              project: 'vascular',
+              title: 'Duplicate run already covered by card',
+              status: 'failed',
+              tokens_in: 1000,
+              tokens_out: 200,
+              cost_usd: 0.12,
+            },
+            {
+              run_id: 'run_blocked_2',
+              idempotency_key: 'goal-search-idx',
+              project: 'vascular',
+              title: 'Search indexing blocked on missing categories',
+              status: 'blocked',
+              reviewKind: 'attention',
+              reviewReason: 'Missing category mapping on 12 products',
+              tokens_in: 4200,
+              tokens_out: 500,
+              cost_usd: 0.25,
+            },
+            {
+              run_id: 'run_done_3',
+              idempotency_key: 'goal-cache',
+              project: 'vascular',
+              title: 'Catalog cache warmup',
+              status: 'completed',
+              tokens_in: 2000,
+              tokens_out: 300,
+              cost_usd: 0.08,
+            },
+          ],
+        },
+      });
+    });
+
+    await page.route('**/api/goals', (route) => {
+      if (!backendOnline) return route.abort();
+      return route.fulfill({ json: { goals: [] } });
+    });
+
+    await page.route('**/api/briefing**', (route) => {
+      if (!backendOnline) return route.abort();
+      return route.fulfill({
+        json: {
+          generatedAt: '2026-12-30T08:30:00Z',
+          counts: { active: 1, completed: 4, failed: 1, stalled: 0, awaitingApproval: 1, proposedLedgerRules: 0 },
+          needsAttention: [],
+          seats: [],
+        },
+      });
+    });
+
+    await page.goto('/?view=chief&theme=day');
+
+    // Unified attention queue: card-dedup-1 covers run_dup_1, so total is 2 (not 3!)
+    const rail = page.locator('aside');
+    await expect(rail.getByText('Approve cgroup fallback strategy')).toBeVisible();
+    await expect(rail.getByText('Search indexing blocked on missing categories')).toBeVisible();
+    await expect(rail.getByText('Duplicate run already covered by card')).toHaveCount(0);
+
+    // Chief surfaces the blocked run directly (no redundant Briefing bar or Latest note)
+    await expect(page.locator('main').getByText('Search indexing blocked on missing categories')).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/p1-briefing-unified-queue.png` });
+
+    // Simulate backend disconnect -> preserves last-known snapshot & shows banner
+    backendOnline = false;
+    await page.route('**/api/projects', (route) => route.abort());
+    await page.route('**/api/cards/card-dedup-1/act', (route) => route.abort());
+    await page.locator('[data-card-id="card-dedup-1"]').getByRole('button', { name: 'Use rlimit fallback' }).click();
+
+    // Banner appears with "Connection lost" and "Reconnect", AND the card + blocked run are NOT wiped to 0!
+    await expect(page.getByText('Connection lost')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Reconnect' })).toBeVisible();
+    await expect(rail.getByText('Search indexing blocked on missing categories')).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/p0-disconnected-last-known.png` });
+
+    // Reconnect restores live state and clears the banner
+    backendOnline = true;
+    await page.getByRole('button', { name: 'Reconnect' }).click();
+    await expect(page.getByText('Connection lost')).toHaveCount(0);
+  });
+
+  test('P3/P4: Lab findings & tabs, Ops exceptions drill-down, and TaskView confirmations & clean completed state', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1&view=lab&theme=day');
+
+    // Lab: findings-first rows + Observation/Evidence Strength in detail modal
+    await expect(page.getByRole('heading', { name: 'Experiments' })).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/p3-lab-experiments.png` });
+
+    await page.locator('main [data-experiment-id]').first().click();
+    const expDialog = page.getByRole('dialog');
+    await expect(expDialog.getByText('Observation')).toBeVisible();
+    await expect(expDialog.getByText('Evidence Strength')).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/p3-lab-detail.png` });
+    await page.keyboard.press('Escape');
+    await expect(expDialog).toHaveCount(0);
+
+    // Lab: pure Experiments (no Checkpoints or Calibration tabs)
+    await expect(page.getByRole('tab')).toHaveCount(0);
+    await expect(page.getByText('Checkpoints')).toHaveCount(0);
+    await expect(page.getByText('Calibration')).toHaveCount(0);
+
+    // Chief: clicking "in background" expands Running tasks in the rail
+    await page.getByRole('button', { name: 'Chief of Staff' }).click();
+    await expect(page.getByRole('button', { name: /in background/ })).toBeVisible();
+    await page.getByRole('button', { name: /in background/ }).click();
+    await expect(page.locator('aside').getByText('Passkey approval rate limiting')).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/chief-quiet-and-top-project.png` });
+
+    // Ops: Exceptions-first section drills directly into blocked run
+    await page.getByRole('button', { name: 'Operations' }).click();
+    const exceptions = page.getByRole('region', { name: 'Operational exceptions' });
+    await expect(exceptions).toBeVisible();
+    await expect(exceptions.getByText(/item needs investigation|items need investigation/)).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/p3-ops-exceptions.png` });
+
+    await exceptions.getByRole('button', { name: /Sandbox cgroup v2 memory limits/ }).click();
+    await expect(page.getByRole('heading', { name: 'Sandbox cgroup v2 memory limits' })).toBeVisible();
+
+    // TaskView: Stop confirmation explains consequences on a running task (Running is already open from "in background")
+    const rail = page.locator('aside');
+    await expect(rail.getByRole('button', { name: /^Done/ })).toHaveCount(0);
+    await rail.getByRole('button', { name: /Passkey approval rate limiting/ }).click();
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    const stopDialog = page.getByRole('dialog', { name: 'Stop worker confirmation' });
+    await expect(stopDialog).toBeVisible();
+    await expect(stopDialog.getByText(/uncommitted edits in its workspace remain inspectable/i)).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/p4-task-confirm-stop.png` });
+    await stopDialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(stopDialog).toHaveCount(0);
   });
 });

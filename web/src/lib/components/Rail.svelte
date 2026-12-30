@@ -2,47 +2,55 @@
   import {
     Activity,
     AlertCircle,
-    CheckCircle2,
     ChevronDown,
     ChevronRight,
-    FolderPlus,
+    ClipboardCheck,
+    MessageSquareWarning,
   } from '@lucide/svelte';
   import { cockpit } from '../store.svelte';
-  import type { RunRow } from '../types';
+  import type { GoalRow, RunRow, UnifiedAttentionItem } from '../types';
+  import { humanStatus } from '../vocabulary';
 
-  let quotas = $derived(cockpit.snapshot?.quotas ?? []);
   let reviewOpen = $state(true);
-  let runningOpen = $state(false);
-  let doneOpen = $state(false);
 
-  function isNeedsReview(status: string): boolean {
-    return ['failed', 'error', 'needs_review', 'awaiting_review', 'stalled', 'blocked'].includes(
-      status
-    );
-  }
-
-  function isAttention(run: RunRow): boolean {
-    if (run.reviewKind === 'attention') return true;
-    if (run.reviewKind === 'decision') return false;
-    return ['failed', 'error', 'stalled', 'blocked'].includes(run.status);
+  function isRexOwned(run: RunRow): boolean {
+    return Boolean(run.writer_owner?.includes('rex'));
   }
 
   function isRunning(status: string): boolean {
     return status === 'running' || status === 'queued';
   }
 
-  let reviewRuns = $derived.by(() =>
-    cockpit.filteredRuns
-      .filter((r) => isNeedsReview(r.status))
-      .sort((a, b) => Number(isAttention(b)) - Number(isAttention(a)))
-  );
-  let totalGlobalReview = $derived(
-    (cockpit.snapshot?.runs ?? []).filter((r) => isNeedsReview(r.status)).length
-  );
-  let runningRuns = $derived(cockpit.filteredRuns.filter((r) => isRunning(r.status)));
-  let doneRuns = $derived(
-    cockpit.filteredRuns.filter((r) => !isNeedsReview(r.status) && !isRunning(r.status))
-  );
+  let attentionItems = $derived(cockpit.attentionItems);
+  let reviewCount = $derived(attentionItems.length);
+  let totalGlobalReview = $derived(cockpit.globalAttentionCount);
+  let runningRuns = $derived(cockpit.filteredRuns.filter((r) => isRunning(r.status) && !isRexOwned(r)));
+  let runningGoals = $derived(cockpit.runningGoals);
+  let runningCount = $derived(runningRuns.length + runningGoals.length);
+
+  function badgeClass(tone: UnifiedAttentionItem['badgeTone']): string {
+    if (tone === 'rex') return 'bg-[var(--rex-soft)] text-[var(--rex)]';
+    if (tone === 'err') return 'bg-[var(--err-soft)] text-[var(--err)]';
+    if (tone === 'warn') return 'bg-[var(--warn-soft)] text-[var(--warn)]';
+    if (tone === 'accent') return 'bg-[var(--accent-soft)] text-[var(--accent)]';
+    return 'bg-[var(--bg-card)] text-[var(--text-muted)]';
+  }
+
+  function iconColorClass(tone: UnifiedAttentionItem['badgeTone']): string {
+    if (tone === 'rex') return 'text-[var(--rex)]';
+    if (tone === 'err') return 'text-[var(--err)]';
+    if (tone === 'warn') return 'text-[var(--warn)]';
+    if (tone === 'accent') return 'text-[var(--accent)]';
+    return 'text-[var(--text-muted)]';
+  }
+
+  function goalLabel(goal: GoalRow): string {
+    const firstLine = (goal.spec ?? '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0);
+    return firstLine || goal.goal_id;
+  }
 
   function runLabel(run: RunRow): string {
     if (run.title) return run.title;
@@ -56,48 +64,88 @@
   }
 
   function runModel(run: RunRow): string {
-    if (run.model) return run.model;
-    return run.seat_id ?? 'auto';
+    return cockpit.formatSeatLabel(run.seat_id, run.model);
   }
 </script>
 
 <aside
   class="flex flex-col h-full w-full border-r border-[var(--border)] bg-[var(--bg-rail)] select-none"
 >
-  <!-- Brand + Project selector (All projects at the bottom) -->
-  <div class="px-4 py-3.5 border-b border-[var(--border)] shrink-0">
-    <div class="flex items-center gap-2 mb-2.5">
-      <span class="h-2 w-2 rounded-full bg-[var(--accent)]"></span>
-      <span class="text-sm font-semibold tracking-tight text-[var(--text-strong)]">Vascular</span>
-    </div>
-
-    <div class="flex items-center gap-1.5">
-      <select
-        aria-label="Project filter"
-        value={cockpit.project}
-        onchange={(e) => cockpit.setProject((e.currentTarget as HTMLSelectElement).value)}
-        class="flex-1 min-w-0 text-xs font-medium px-2.5 py-1.5 rounded-md bg-[var(--bg-elev)] border border-[var(--border)] text-[var(--text-strong)] focus:outline-none focus:border-[var(--accent-border)] transition-colors"
-      >
-        {#each cockpit.snapshot?.projects ?? [{ name: 'vascular', project_id: 'default', repo_path: '', default_branch: 'main', symbol_count: 0 }] as proj}
-          <option value={proj.name}>{proj.name}</option>
-        {/each}
-        <option value="all">All projects</option>
-      </select>
-      <button
-        type="button"
-        title="Connect repository (or run: vascular repo connect <path>)"
-        aria-label="Connect repository"
-        onclick={() => (cockpit.connectRepoOpen = true)}
-        class="p-1.5 rounded-md bg-[var(--bg-elev)] hover:bg-[var(--bg-hover)] border border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-strong)] transition-colors cursor-pointer shrink-0"
-      >
-        <FolderPlus class="w-3.5 h-3.5" />
-      </button>
-    </div>
+  <!-- Minimal brand header (no redundant project label; top-center bar owns project scope) -->
+  <div class="h-12 px-4 border-b border-[var(--border)] shrink-0 flex items-center gap-2">
+    <span class="h-2 w-2 rounded-full bg-[var(--accent)] shrink-0"></span>
+    <span class="text-sm font-semibold tracking-tight text-[var(--text-strong)]">Vascular</span>
   </div>
 
-  <!-- Categorized Runs List: Needs Review (open) -> Running (hidden) -> Done (hidden) -->
+  <!-- Minimal Task List: Running -> Needs Review (Done stays logged in background/ADR/Search) -->
   <div class="flex-1 min-h-0 overflow-y-auto px-2 py-2.5 space-y-2">
-    <!-- 1. Needs Review (expanded by default) -->
+    <!-- 1. Running (collapsed by default — shows active autonomous task count without noise) -->
+    <div>
+      <button
+        type="button"
+        onclick={() => (cockpit.railRunningOpen = !cockpit.railRunningOpen)}
+        class="w-full flex items-center justify-between px-2 py-1 rounded text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-strong)] cursor-pointer"
+      >
+        <span class="flex items-center gap-1.5">
+          {#if cockpit.railRunningOpen}
+            <ChevronDown class="w-3.5 h-3.5 text-[var(--text-dim)]" />
+          {:else}
+            <ChevronRight class="w-3.5 h-3.5 text-[var(--text-dim)]" />
+          {/if}
+          Running
+        </span>
+        <span class="tabular-nums text-[11px] px-1.5 min-w-[1.75rem] text-right {runningCount > 0 ? 'text-[var(--accent)]' : 'text-[var(--text-dim)]'}">
+          {runningCount}
+        </span>
+      </button>
+
+      {#if cockpit.railRunningOpen}
+        <div class="mt-1 space-y-0.5">
+          {#if runningCount === 0}
+            <div class="px-2.5 py-2 text-[11px] text-[var(--text-dim)]">
+              No active background tasks.
+            </div>
+          {:else}
+            {#each runningGoals as goal (goal.goal_id)}
+              <button
+                type="button"
+                onclick={() => cockpit.focusGoal(goal.goal_id)}
+                class="w-full text-left px-2.5 py-2 rounded-md transition-colors cursor-pointer border border-transparent hover:bg-[var(--bg-hover)] text-[var(--text)]"
+              >
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <Activity class="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
+                  <span class="text-xs font-medium truncate">{goalLabel(goal)}</span>
+                </div>
+                <div class="mt-1 pl-5 flex items-center justify-between text-[11px] text-[var(--text-dim)]">
+                  <span class="truncate">{goal.goal_id} · {humanStatus(goal.status)}</span>
+                </div>
+              </button>
+            {/each}
+            {#each runningRuns as run (run.run_id)}
+              {@const selected = cockpit.view === 'task' && cockpit.selectedRunId === run.run_id}
+              <button
+                type="button"
+                onclick={() => cockpit.openRun(run.run_id)}
+                class="w-full text-left px-2.5 py-2 rounded-md transition-colors cursor-pointer border {selected
+                  ? 'bg-[var(--bg-card)] border-[var(--border-strong)] text-[var(--text-strong)]'
+                  : 'border-transparent hover:bg-[var(--bg-hover)] text-[var(--text)]'}"
+              >
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <Activity class="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
+                  <span class="text-xs font-medium truncate">{runLabel(run)}</span>
+                </div>
+                <div class="mt-1 pl-5 flex items-center justify-between text-[11px] text-[var(--text-dim)]">
+                  <span class="truncate">{runModel(run)}</span>
+                  <span class="font-mono tabular-nums shrink-0">${run.cost_usd.toFixed(2)}</span>
+                </div>
+              </button>
+            {/each}
+          {/if}
+        </div>
+      {/if}
+    </div>
+
+    <!-- 2. Needs Review (expanded by default) -->
     <div>
       <button
         type="button"
@@ -113,50 +161,58 @@
           Needs Review
         </span>
         <span
-          class="tabular-nums text-[11px] px-1.5 rounded-full {reviewRuns.length > 0
+          class="tabular-nums text-[11px] px-1.5 min-w-[1.75rem] text-right rounded-full {reviewCount > 0
             ? 'bg-[var(--warn-soft)] text-[var(--warn)]'
             : 'text-[var(--text-dim)]'}"
-          title={cockpit.project !== 'all' && totalGlobalReview > reviewRuns.length
-            ? `${reviewRuns.length} in ${cockpit.project} · ${totalGlobalReview} across all projects`
-            : `${reviewRuns.length} needing review`}
+          title={cockpit.project !== 'all' && totalGlobalReview > reviewCount
+            ? `${reviewCount} in ${cockpit.project} · ${totalGlobalReview} across all projects`
+            : `${reviewCount} needing review`}
         >
-          {cockpit.project !== 'all' && totalGlobalReview > reviewRuns.length
-            ? `${reviewRuns.length}/${totalGlobalReview}`
-            : reviewRuns.length}
+          {cockpit.project !== 'all' && totalGlobalReview > reviewCount
+            ? `${reviewCount}/${totalGlobalReview}`
+            : reviewCount}
         </span>
       </button>
 
       {#if reviewOpen}
         <div class="mt-1 space-y-0.5">
-          {#if reviewRuns.length === 0}
-            <div class="px-2.5 py-2 text-[11px] text-[var(--text-dim)]">Nothing needs your review.</div>
+          {#if reviewCount === 0}
+            <div class="px-2.5 py-2 text-[11px] text-[var(--text-dim)]">
+              Nothing needs your review.
+            </div>
           {:else}
-            {#each reviewRuns as run (run.run_id)}
-              {@const selected = cockpit.view === 'task' && cockpit.selectedRunId === run.run_id}
-              {@const attn = isAttention(run)}
+            {#each attentionItems as item (item.id)}
+              {@const selected =
+                item.source === 'run' && cockpit.view === 'task' && cockpit.selectedRunId === item.runId}
               <button
                 type="button"
-                onclick={() => cockpit.openRun(run.run_id)}
+                onclick={() => cockpit.openAttentionItem(item)}
                 class="w-full text-left px-2.5 py-2 rounded-md transition-colors cursor-pointer border {selected
                   ? 'bg-[var(--bg-card)] border-[var(--border-strong)] text-[var(--text-strong)]'
                   : 'border-transparent hover:bg-[var(--bg-hover)] text-[var(--text)]'}"
               >
                 <div class="flex items-center justify-between gap-1.5 min-w-0">
                   <span class="flex items-center gap-1.5 min-w-0">
-                    <AlertCircle class="w-3.5 h-3.5 shrink-0 {attn ? 'text-[var(--err)]' : 'text-[var(--accent)]'}" />
-                    <span class="text-xs font-medium truncate">{runLabel(run)}</span>
+                    {#if item.source === 'card'}
+                      <MessageSquareWarning class="w-3.5 h-3.5 shrink-0 {iconColorClass(item.badgeTone)}" />
+                    {:else if item.source === 'goal' && item.badgeTone !== 'err'}
+                      <ClipboardCheck class="w-3.5 h-3.5 shrink-0 {iconColorClass(item.badgeTone)}" />
+                    {:else}
+                      <AlertCircle class="w-3.5 h-3.5 shrink-0 {iconColorClass(item.badgeTone)}" />
+                    {/if}
+                    <span class="text-xs font-medium truncate">{item.title}</span>
                   </span>
                   <span
-                    class="text-[9px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 {attn
-                      ? 'bg-[var(--err-soft)] text-[var(--err)]'
-                      : 'bg-[var(--accent-soft)] text-[var(--accent)]'}"
+                    class="text-[9px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 {badgeClass(item.badgeTone)}"
                   >
-                    {attn ? 'Attention' : 'Decision'}
+                    {item.badge}
                   </span>
                 </div>
-                <div class="mt-1 pl-5 flex items-center justify-between text-[11px] text-[var(--text-dim)]">
-                  <span class="truncate">{runModel(run)}</span>
-                  <span class="font-mono tabular-nums shrink-0">${run.cost_usd.toFixed(2)}</span>
+                <div class="mt-1 pl-5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
+                  <span class="truncate">{item.subtitle}</span>
+                  {#if item.costUsd != null}
+                    <span class="font-mono tabular-nums shrink-0">${item.costUsd.toFixed(2)}</span>
+                  {/if}
                 </div>
               </button>
             {/each}
@@ -164,129 +220,5 @@
         </div>
       {/if}
     </div>
-
-    <!-- 2. Running (collapsed by default) -->
-    <div>
-      <button
-        type="button"
-        onclick={() => (runningOpen = !runningOpen)}
-        class="w-full flex items-center justify-between px-2 py-1 rounded text-[11px] font-medium uppercase tracking-wider text-[var(--text-dim)] hover:text-[var(--text-strong)] cursor-pointer"
-      >
-        <span class="flex items-center gap-1.5">
-          {#if runningOpen}
-            <ChevronDown class="w-3.5 h-3.5" />
-          {:else}
-            <ChevronRight class="w-3.5 h-3.5" />
-          {/if}
-          Running
-        </span>
-        <span class="tabular-nums text-[11px]">{runningRuns.length}</span>
-      </button>
-
-      {#if runningOpen}
-        <div class="mt-1 space-y-0.5">
-          {#each runningRuns as run (run.run_id)}
-            {@const selected = cockpit.view === 'task' && cockpit.selectedRunId === run.run_id}
-            <button
-              type="button"
-              onclick={() => cockpit.openRun(run.run_id)}
-              class="w-full text-left px-2.5 py-2 rounded-md transition-colors cursor-pointer border {selected
-                ? 'bg-[var(--bg-card)] border-[var(--border-strong)] text-[var(--text-strong)]'
-                : 'border-transparent hover:bg-[var(--bg-hover)] text-[var(--text)]'}"
-            >
-              <div class="flex items-center gap-1.5 min-w-0">
-                <Activity class="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
-                <span class="text-xs font-medium truncate">{runLabel(run)}</span>
-              </div>
-              <div class="mt-1 pl-5 flex items-center justify-between text-[11px] text-[var(--text-dim)]">
-                <span class="truncate">{runModel(run)}</span>
-                <span class="font-mono tabular-nums shrink-0">${run.cost_usd.toFixed(2)}</span>
-              </div>
-            </button>
-          {/each}
-        </div>
-      {/if}
-    </div>
-
-    <!-- 3. Done (collapsed by default) -->
-    <div>
-      <button
-        type="button"
-        onclick={() => (doneOpen = !doneOpen)}
-        class="w-full flex items-center justify-between px-2 py-1 rounded text-[11px] font-medium uppercase tracking-wider text-[var(--text-dim)] hover:text-[var(--text-strong)] cursor-pointer"
-      >
-        <span class="flex items-center gap-1.5">
-          {#if doneOpen}
-            <ChevronDown class="w-3.5 h-3.5" />
-          {:else}
-            <ChevronRight class="w-3.5 h-3.5" />
-          {/if}
-          Done
-        </span>
-        <span class="tabular-nums text-[11px]">{doneRuns.length}</span>
-      </button>
-
-      {#if doneOpen}
-        <div class="mt-1 space-y-0.5">
-          {#each doneRuns as run (run.run_id)}
-            {@const selected = cockpit.view === 'task' && cockpit.selectedRunId === run.run_id}
-            <button
-              type="button"
-              onclick={() => cockpit.openRun(run.run_id)}
-              class="w-full text-left px-2.5 py-2 rounded-md transition-colors cursor-pointer border {selected
-                ? 'bg-[var(--bg-card)] border-[var(--border-strong)] text-[var(--text-strong)]'
-                : 'border-transparent hover:bg-[var(--bg-hover)] text-[var(--text)]'}"
-            >
-              <div class="flex items-center gap-1.5 min-w-0">
-                <CheckCircle2 class="w-3.5 h-3.5 shrink-0 text-[var(--ok)]" />
-                <span class="text-xs font-medium truncate">{runLabel(run)}</span>
-              </div>
-              <div class="mt-1 pl-5 flex items-center justify-between text-[11px] text-[var(--text-dim)]">
-                <span class="truncate">{runModel(run)}</span>
-                <span class="font-mono tabular-nums shrink-0">${run.cost_usd.toFixed(2)}</span>
-              </div>
-            </button>
-          {/each}
-        </div>
-      {/if}
-    </div>
-  </div>
-
-  <!-- Seat Quotas pinned at bottom-left of expandable pane -->
-  <div class="shrink-0 border-t border-[var(--border)] px-3.5 py-3 bg-[var(--bg-deep)]/40 space-y-2.5">
-    <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-dim)]">
-      Seat Quotas
-    </div>
-    {#if quotas.length === 0}
-      <div class="text-[11px] text-[var(--text-dim)]">No seat telemetry</div>
-    {:else}
-      <div class="space-y-2">
-        {#each quotas as q}
-          <div class="space-y-1">
-            <div class="flex items-center justify-between gap-2 text-[11px]">
-              <span class="font-medium text-[var(--text-strong)] truncate">{q.label || q.provider}</span>
-              <span class="font-mono tabular-nums text-[var(--text-muted)] shrink-0">
-                {q.remainingPct != null ? `${q.remainingPct}%` : q.available ? 'ready' : 'off'}
-              </span>
-            </div>
-            <div class="h-1 rounded-full bg-[var(--bg-deep)] overflow-hidden">
-              <div
-                class="h-full rounded-full transition-all"
-                style="width: {q.remainingPct ?? (q.available ? 100 : 0)}%; background: {!q.available
-                  ? 'var(--text-dim)'
-                  : (q.remainingPct ?? 100) < 20
-                    ? 'var(--err)'
-                    : 'var(--accent)'}"
-              ></div>
-            </div>
-            {#if q.resetsIn || q.note}
-              <div class="text-[10px] text-[var(--text-dim)] truncate">
-                {q.resetsIn ? `Resets ${q.resetsIn}` : q.note}
-              </div>
-            {/if}
-          </div>
-        {/each}
-      </div>
-    {/if}
   </div>
 </aside>
