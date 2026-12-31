@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import type pg from "pg";
 import { DEFAULT_LANDER_TOKEN } from "./forge.ts";
 import type { PulseClient } from "./pulse.ts";
+import { closeTaskSession } from "./rex.ts";
 import {
 	ensureMergeWorktree,
 	listWorktrees,
@@ -369,11 +370,12 @@ export async function landBranch(
 						{ VASCULAR_LANDER_TOKEN: req.landerToken ?? DEFAULT_LANDER_TOKEN },
 					);
 				}
-				// Clean up any materialized takeover worktree for this landed task branch.
+				// Clean up any materialized takeover worktree & canonical Rex session for this landed task.
 				const taskWt = listWorktrees(absRepo).find((w) => w.branch === req.branch);
 				if (taskWt && resolve(taskWt.path) !== absRepo) {
 					removeWorktree(absRepo, taskWt.path);
 				}
+				await closeTaskSession(req.runId).catch(() => {});
 				// Update task branch ref only if it is not checked out in any remaining worktree.
 				if (!listWorktrees(absRepo).some((w) => w.branch === req.branch)) {
 					gitExec(absRepo, ["update-ref", `refs/heads/${req.branch}`, candidateSha]);

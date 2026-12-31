@@ -17,7 +17,12 @@ import { assertSchemaName, type PulseClient, type PulseRunRow, type PulseSeatRow
 import { loadFactoryRoutingConfig } from "./dispatcher.ts";
 import { canSee, canSeeSql, chiefThreadFor, type ProjectView } from "./project-view.ts";
 import { logScopeForRole, openSandboxLogForRun, recallForPrompt } from "./pulse-search.ts";
-import { launchRexTakeover, type RexLauncher } from "./rex.ts";
+import {
+	closeTaskSession,
+	ensureTaskSession,
+	focusTaskSession,
+	type RexLauncher,
+} from "./rex.ts";
 import {
 	inspectWorktreeChanges,
 	materializeTaskWorktree,
@@ -760,6 +765,149 @@ export class ControlPlane {
 		return this.#resumeHeadless(runId, `fork-${randomUUID().slice(0, 6)}`, message);
 	}
 
+	/**
+	 * Opens or focuses the canonical 1:1 Rex terminal (`vascular-<task-id>`) for ANY task
+	 * (running, reviewing, or completed) inside its materialized host worktree.
+	 * Never gated on failure or blocked by a writer-lock refusal.
+	 */
+	async openTaskTerminal(
+		runId: string,
+		opts: { cwd?: string; withContextPane?: boolean; command?: string[] } = {},
+	): Promise<{
+		run_id: string;
+		session_id: string | null;
+		writer_owner: string;
+		rex_session_id: string;
+		rex_block_id: string | null;
+		rex_label: string;
+		reused: boolean;
+		focused: boolean;
+		worktree_path: string;
+		branch: string | null;
+		head_sha: string | null;
+		resume_command: string[];
+	}> {
+		// Resolve task branch & materialize (or reuse) its persistent host worktree.
+		let targetCwd = opts.cwd ?? this.#workdir;
+		let branch: string | null = null;
+		let headSha: string | null = null;
+		let contextSummary = "";
+		let existingSessionId: string | null = null;
+
+		try {
+			const runRow = await this.#pulse.getRun(runId);
+			existingSessionId = runRow?.session_id ?? null;
+			const labels = (runRow?.manifest as { labels?: Record<string, unknown> } | undefined)?.labels;
+			const workflowId =
+				typeof labels?.workflow_id === "string" && labels.workflow_id.trim()
+					? labels.workflow_id.trim()
+					: runId.replace(/^bld-/, "");
+			contextSummary = runRow ? `status=${runRow.status} project=${runRow.project}` : "";
+			if (!opts.cwd) {
+				const candidateBranch = taskBranchName(workflowId);
+				const wt = materializeTaskWorktree(this.#workdir, candidateBranch);
+				targetCwd = wt.worktreePath;
+				branch = wt.branch;
+				headSha = wt.headSha;
+				this.#rexTakeovers.set(runId, { worktreePath: wt.worktreePath, branch: wt.branch, headSha: wt.headSha });
+			}
+		} catch {
+			targetCwd = opts.cwd ?? this.#workdir;
+		}
+
+		const shell = process.env.SHELL?.trim();
+		const shellCommand = opts.command && opts.command.length > 0 ? opts.command : shell ? [shell, "-l"] : ["sh"];
+
+		const launched = await ensureTaskSession(
+			{
+				runId,
+				cwd: targetCwd,
+				...(branch ? { branch } : {}),
+				...(headSha ? { headSha } : {}),
+				command: shellCommand,
+				contextSummary,
+				withContextPane: opts.withContextPane ?? false,
+				keepOpen: true,
+				owner: "rex",
+				rexBin: this.#rexBin,
+				vascularBin: this.#vascularBin,
+			},
+			this.#rexLauncher,
+		);
+		const focused = launched.reused
+			? await focusTaskSession(launched.label, { rexBin: this.#rexBin }, this.#rexLauncher)
+			: true;
+
+		await this.#pulse
+			.emit({
+				ts: new Date().toISOString(),
+				source: "plexus",
+				kind: "rex.terminal_opened",
+				project: "vascular",
+				run_id: runId,
+				payload: {
+					rex_session_id: launched.rexSessionId,
+					rex_label: launched.label,
+					reused: launched.reused,
+					focused,
+					worktree_path: targetCwd,
+					branch,
+					head_sha: headSha,
+				},
+			})
+			.catch(() => {});
+
+		return {
+			run_id: runId,
+			session_id: existingSessionId,
+			writer_owner: "rex",
+			rex_session_id: launched.rexSessionId,
+			rex_block_id: launched.blockId,
+			rex_label: launched.label,
+			reused: launched.reused,
+			focused,
+			worktree_path: targetCwd,
+			branch,
+			head_sha: headSha,
+			resume_command: shellCommand,
+		};
+	}
+
+	/**
+	 * Inspects the materialized worktree for a task's Rex terminal without closing it.
+	 */
+	async inspectTaskTerminal(runId: string): Promise<{
+		run_id: string;
+		inspection: WorktreeReturnInspection | null;
+	}> {
+		const takeover = this.#rexTakeovers.get(runId);
+		if (!takeover) return { run_id: runId, inspection: null };
+		try {
+			return {
+				run_id: runId,
+				inspection: inspectWorktreeChanges(takeover.worktreePath, takeover.branch, takeover.headSha),
+			};
+		} catch {
+			return { run_id: runId, inspection: null };
+		}
+	}
+
+	/**
+	 * Closes the canonical Rex session for a task and returns any detected worktree changes.
+	 */
+	async closeTaskTerminal(runId: string): Promise<{
+		run_id: string;
+		closed: boolean;
+		inspection: WorktreeReturnInspection | null;
+	}> {
+		const closed = await closeTaskSession(runId, { rexBin: this.#rexBin }, this.#rexLauncher);
+		const returned = await this.returnFromRex(runId);
+		return { run_id: runId, closed, inspection: returned.inspection };
+	}
+
+	/**
+	 * Backwards-compatible wrapper that opens/focuses the task's canonical 1:1 Rex terminal.
+	 */
 	async handoffToRex(runId: string, cwd?: string): Promise<{
 		run_id: string;
 		session_id: string | null;
@@ -771,77 +919,27 @@ export class ControlPlane {
 		head_sha: string | null;
 		resume_command: string[];
 	}> {
-		if (!this.#heartd) throw new Error("heartd client not configured");
-		const reply = await this.#heartd.call({
-			v: 1,
-			op: "resume_run",
-			run_id: runId,
-			mode: "pty",
-			owner: "rex",
-		});
-		if (reply.op !== "ok") {
-			const msg = reply.op === "error" ? reply.message : JSON.stringify(reply);
-			throw new Error(`heartd handoff rejected: ${msg}`);
-		}
-
-		// Resolve task branch & materialize a real persistent host worktree.
-		let targetCwd = cwd ?? this.#workdir;
-		let branch: string | null = null;
-		let headSha: string | null = null;
-		if (!cwd) {
-			try {
-				const runRow = await this.#pulse.getRun(runId);
-				const labels = (runRow?.manifest as { labels?: Record<string, unknown> } | undefined)?.labels;
-				const workflowId =
-					typeof labels?.workflow_id === "string" && labels.workflow_id.trim()
-						? labels.workflow_id.trim()
-						: runId.replace(/^bld-/, "");
-				const candidateBranch = taskBranchName(workflowId);
-				const wt = materializeTaskWorktree(this.#workdir, candidateBranch);
-				targetCwd = wt.worktreePath;
-				branch = wt.branch;
-				headSha = wt.headSha;
-				this.#rexTakeovers.set(runId, { worktreePath: wt.worktreePath, branch: wt.branch, headSha: wt.headSha });
-			} catch {
-				// Non-git workdir or test stub: fall back gracefully to this.#workdir.
-				targetCwd = this.#workdir;
+		let heartdSessionId: string | null = null;
+		if (this.#heartd) {
+			const reply = await this.#heartd
+				.call({ v: 1, op: "resume_run", run_id: runId, mode: "pty", owner: "rex" })
+				.catch(() => null);
+			if (reply?.op === "ok") {
+				heartdSessionId = reply.session_id ?? null;
 			}
 		}
-
-		// Interactive shell in the real host worktree (never replay a broken container session ID).
-		const shell = process.env.SHELL?.trim();
-		const shellCommand = shell ? [shell, "-l"] : ["sh"];
 		try {
-			const launched = await launchRexTakeover(
-				{
-					runId,
-					cwd: targetCwd,
-					...(branch ? { branch } : {}),
-					...(headSha ? { headSha } : {}),
-					command: shellCommand,
-					owner: "rex",
-					rexBin: this.#rexBin,
-					vascularBin: this.#vascularBin,
-				},
-				this.#rexLauncher,
-			);
+			const opened = await this.openTaskTerminal(runId, { ...(cwd ? { cwd } : {}) });
 			return {
-				run_id: runId,
-				session_id: reply.session_id ?? null,
-				writer_owner: "rex",
-				rex_session_id: launched.rexSessionId,
-				rex_label: launched.label,
-				worktree_path: targetCwd,
-				branch,
-				head_sha: headSha,
-				resume_command: shellCommand,
+				...opened,
+				session_id: heartdSessionId ?? opened.session_id,
 			};
 		} catch (err) {
-			this.#rexTakeovers.delete(runId);
-			// Never leave a stranded writer lock if Rex fails to spawn.
-			await this.#heartd
-				.call({ v: 1, op: "release_writer", run_id: runId, owner: "rex" })
-				.catch(() => {});
+			if (this.#heartd) {
+				await this.#heartd
+					.call({ v: 1, op: "release_writer", run_id: runId, owner: "rex" })
+					.catch(() => {});
+			}
 			throw err;
 		}
 	}

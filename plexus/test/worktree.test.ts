@@ -9,7 +9,14 @@ import { classifyFailure, decideNextAction } from "../src/convergence.ts";
 import { landBranch } from "../src/land.ts";
 import { isTranscriptInfraFailure, parsePublishModeFromProjectToml } from "../src/lymph.ts";
 import { PulseClient } from "../src/pulse.ts";
-import { buildRexTakeoverArgs, launchRexTakeover } from "../src/rex.ts";
+import {
+	buildRexTakeoverArgs,
+	closeTaskSession,
+	ensureTaskSession,
+	focusTaskSession,
+	launchRexTakeover,
+	waitTaskBlock,
+} from "../src/rex.ts";
 import {
 	commitPatchToTaskBranch,
 	ensureMergeWorktree,
@@ -226,6 +233,78 @@ test("rex takeover: builds worktree-scoped interactive shell args with OSC 7501 
 	assert.equal(res.rexSessionId, "rex-sess-42");
 	assert.equal(res.branch, "vascular/goal-99-m1");
 	assert.ok(capturedArgs.includes("VASCULAR_TAKEOVER_BRANCH=vascular/goal-99-m1"));
+});
+
+test("TaskTerminal 1:1 lifecycle: idempotent reuse, --keep-open --shell=none, waitTaskBlock JSON, focus, and close", async () => {
+	const calls: string[][] = [];
+	const mockLauncher = async (_bin: string, args: string[]) => {
+		calls.push(args);
+		if (args[0] === "ls") {
+			// First call: not found; second call: already exists!
+			const lsCount = calls.filter((c) => c[0] === "ls").length;
+			return {
+				stdout: JSON.stringify({
+					sessions:
+						lsCount === 1
+							? []
+							: [{ session_id: "session:existing-1", label: "vascular-goal-100" }],
+				}),
+				stderr: lsCount === 1 ? "No sessions. Run 'rex new' to create one." : "",
+			};
+		}
+		if (args[0] === "new") {
+			return {
+				stdout: JSON.stringify({
+					session_id: "session:existing-1",
+					initial_windows: [{ window_id: "window:w1", block_ids: ["block:b1"] }],
+				}),
+				stderr: "",
+			};
+		}
+		if (args[0] === "wait") {
+			return { stdout: JSON.stringify({ exit_status: 0, block_id: "block:b1" }), stderr: "" };
+		}
+		return { stdout: "", stderr: "" };
+	};
+
+	const created = await ensureTaskSession(
+		{
+			runId: "goal-100",
+			cwd: "/tmp/vascular.worktrees/vascular-goal-100",
+			branch: "vascular/goal-100",
+			command: ["sh"],
+			reuseExisting: true,
+			withContextPane: true,
+			contextSummary: "status=running",
+		},
+		mockLauncher,
+	);
+	assert.equal(created.reused, false);
+	assert.equal(created.rexSessionId, "session:existing-1");
+	assert.equal(created.blockId, "block:b1");
+	assert.ok(created.args.includes("--keep-open"));
+	assert.ok(created.args.includes("--shell=none"));
+	assert.ok(calls.some((c) => c[0] === "split" && c.includes("--focus=false")));
+
+	// Calling ensureTaskSession again reuses the existing session without calling `rex new`.
+	const reused = await ensureTaskSession(
+		{
+			runId: "goal-100",
+			cwd: "/tmp/vascular.worktrees/vascular-goal-100",
+			reuseExisting: true,
+		},
+		mockLauncher,
+	);
+	assert.equal(reused.reused, true);
+	assert.equal(reused.rexSessionId, "session:existing-1");
+	assert.equal(calls.filter((c) => c[0] === "new").length, 1);
+
+	const waited = await waitTaskBlock("block:b1", {}, mockLauncher);
+	assert.equal(waited.ended, true);
+	assert.equal(waited.exitCode, 0);
+
+	assert.equal(await focusTaskSession("vascular-goal-100", {}, mockLauncher), true);
+	assert.equal(await closeTaskSession("goal-100", {}, mockLauncher), true);
 });
 
 test("lymph & convergence: publish policy parsing, rustc OOM infra detection, and immediate stop on sandbox_infra", () => {

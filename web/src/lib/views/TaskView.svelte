@@ -201,37 +201,25 @@
                     role="menuitem"
                     onclick={() => {
                       moreMenuOpen = false;
-                      void cockpit.handoffToRex(run.run_id);
+                      void cockpit.openTaskTerminal(run.run_id);
                     }}
                     class="w-full text-left px-3 py-1.5 flex items-center gap-2 text-[var(--rex)] hover:bg-[var(--bg-hover)] cursor-pointer"
                   >
                     <Terminal class="w-3.5 h-3.5" />
-                    <span>Open terminal (Rex)</span>
+                    <span>Focus in Rex</span>
                   </button>
                 </div>
               {/if}
             </div>
           {:else}
-
-            {#if run.writer_owner?.includes('rex')}
-              <button
-                type="button"
-                onclick={() => cockpit.returnFromRex(run.run_id)}
-                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--rex-soft)] text-[var(--rex)] border border-[var(--rex-border)] cursor-pointer"
-              >
-                <RotateCcw class="w-3.5 h-3.5" />
-                Return Rex
-              </button>
-            {:else}
-              <button
-                type="button"
-                onclick={() => cockpit.handoffToRex(run.run_id)}
-                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--rex-soft)] text-[var(--rex)] border border-[var(--rex-border)] hover:brightness-110 cursor-pointer"
-              >
-                <Terminal class="w-3.5 h-3.5" />
-                Open Terminal
-              </button>
-            {/if}
+            <button
+              type="button"
+              onclick={() => cockpit.openTaskTerminal(run.run_id)}
+              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--rex-soft)] text-[var(--rex)] border border-[var(--rex-border)] hover:brightness-110 cursor-pointer"
+            >
+              <Terminal class="w-3.5 h-3.5" />
+              Open Terminal
+            </button>
 
             {#if run.status === 'running'}
               <button
@@ -247,23 +235,32 @@
         </div>
       </div>
 
-      <!-- Rex Handoff Resume Command Banner -->
+      <!-- Durable Rex Task Terminal Banner -->
       {#if activeRexLabel}
         <div class="max-w-4xl mx-auto rounded-lg bg-[var(--rex-soft)] border border-[var(--rex-border)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div class="min-w-0">
-            <span class="font-medium text-[var(--rex)]">Rex session active ({activeRexLabel}):</span>
+            <span class="font-medium text-[var(--rex)]">Rex terminal ({activeRexLabel}):</span>
             <code class="ml-2 font-mono text-[var(--text-strong)] break-all">
               {activeRexCommand}
             </code>
           </div>
-          <button
-            type="button"
-            onclick={copyResumeCmd}
-            class="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--bg-elev)] border border-[var(--border-strong)] text-[var(--text-strong)] cursor-pointer shrink-0"
-          >
-            <Copy class="w-3 h-3" />
-            Copy
-          </button>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onclick={copyResumeCmd}
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--bg-elev)] border border-[var(--border-strong)] text-[var(--text-strong)] cursor-pointer"
+            >
+              <Copy class="w-3 h-3" />
+              Copy
+            </button>
+            <button
+              type="button"
+              onclick={() => cockpit.closeTaskTerminal(run.run_id)}
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--bg-elev)] border border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--text-strong)] cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
         </div>
       {/if}
 
