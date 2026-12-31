@@ -62,6 +62,8 @@ fn sample_launch(proxy_net: bool, runsc: bool) -> SandboxLaunch {
         mirror_dir: None,
         seat_cred_file: None,
         claude_bin: Some(PathBuf::from("/opt/bin/claude")),
+        codex_bin: None,
+        agy_bin: None,
         vascular_bin: Some(PathBuf::from("/opt/bin/vascular")),
         command: vec!["true".into()],
         scratch_root: PathBuf::from("/tmp/scratch"),
@@ -101,7 +103,7 @@ fn phase2_docker_args_enforce_every_hard_floor_security_flag_network_off() {
     assert!(has_flag_pair(
         &args,
         "--tmpfs",
-        "/tmp:rw,nosuid,nodev,size=64m"
+        "/tmp:rw,nosuid,nodev,size=512m"
     ));
     assert!(has_flag_pair(&args, "--network", "none"));
     assert!(!args.iter().any(|a| a.starts_with("HTTPS_PROXY=")));
@@ -127,6 +129,10 @@ fn phase2_docker_args_enforce_every_hard_floor_security_flag_network_off() {
         "-e",
         "CLAUDE_CONFIG_DIR=/run/claude-config"
     ));
+    // heartd must stay language-agnostic (no hardcoded Rust/Node toolchain env or host node_modules mounts).
+    assert!(!args.iter().any(|a| a.starts_with("RUSTUP_HOME=")));
+    assert!(!args.iter().any(|a| a.starts_with("CARGO_HOME=")));
+    assert!(!args.iter().any(|a| a.contains(":/work/node_modules")));
     assert!(has_flag_pair(&args, "-e", "RUST_LOG=info"));
     assert!(has_flag_pair(&args, "-w", "/work"));
 }

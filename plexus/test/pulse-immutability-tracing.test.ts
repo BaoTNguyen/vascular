@@ -252,7 +252,11 @@ test("Part 2: 4-layer Pulse immutability (trigger, least-privilege DDL, SHA-256 
 	}
 });
 
-test("Option A: Rust heartd pulse.sock ingests 200 streamed TS spans with FIFO flush barrier and verified hash chain", async () => {
+test("Option A: Rust heartd pulse.sock ingests 200 streamed TS spans with FIFO flush barrier and verified hash chain", async (t) => {
+	if (!existsSync("/var/run/docker.sock")) {
+		t.skip("requires /var/run/docker.sock (absent inside isolated sandbox)");
+		return;
+	}
 	const heartdBin = resolve(process.cwd(), "../target/debug/heartd");
 	if (!existsSync(heartdBin)) return;
 

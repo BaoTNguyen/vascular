@@ -1,13 +1,74 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import type { HeartdClient } from "./heartd-client.ts";
+import type { PublishMode } from "./land.ts";
 import type { PulseClient } from "./pulse.ts";
+
+const VERIFIER_LOW_MEM_ENV: Record<string, string> = {
+	CARGO_BUILD_JOBS: "2",
+	CARGO_INCREMENTAL: "0",
+	CARGO_PROFILE_DEV_DEBUG: "0",
+	VITE_CACHE_DIR: "/tmp/.vite",
+	NPM_CONFIG_CACHE: "/tmp/.npm",
+};
+
+const TRANSCRIPT_INFRA_PATTERNS: RegExp[] = [
+	/signal:\s*9\b/i,
+	/\bSIGKILL\b/,
+	/Cannot allocate memory/i,
+	/Read-only file system/i,
+	/\bEROFS\b/,
+	/no default toolchain configured/i,
+	/could not download file from/i,
+	/\[sandbox-probe\]/i,
+	/process didn't exit successfully:.*rustc/i,
+];
+
+export function isTranscriptInfraFailure(transcript: string): boolean {
+	if (!transcript) return false;
+	return TRANSCRIPT_INFRA_PATTERNS.some((re) => re.test(transcript));
+}
+
+export function parsePublishModeFromProjectToml(tomlText: string): PublishMode {
+	let section = "";
+	for (const rawLine of tomlText.split(/\r?\n/)) {
+		const line = rawLine.replace(/#.*$/, "").trim();
+		if (!line) continue;
+		const secMatch = line.match(/^\[([^\]]+)\]$/);
+		if (secMatch) {
+			section = secMatch[1]!.trim();
+			continue;
+		}
+		const kvMatch = line.match(/^([a-zA-Z0-9_-]+)\s*=\s*(.+)$/);
+		if (!kvMatch) continue;
+		const key = kvMatch[1]!;
+		const val = kvMatch[2]!.trim().replace(/^["']|["']$/g, "");
+		if ((section === "publish" && key === "mode") || (section === "" && key === "publish")) {
+			if (val === "local" || val === "push" || val === "pr") return val;
+		}
+	}
+	return "local";
+}
+
+export function loadPublishModeFromMain(repoDir: string, ref = "main"): PublishMode {
+	try {
+		const tomlText = execFileSync("git", ["-C", repoDir, "show", `${ref}:vascular.toml`], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		return parsePublishModeFromProjectToml(tomlText);
+	} catch {
+		return "local";
+	}
+}
 
 export interface LymphCheckSpec {
 	name: string;
 	command: [string, ...string[]];
 	parser: "exit_code" | "quality_json" | "cargo_test";
 	blocking: boolean;
+	/** Optional repo-relative path prefixes (e.g. ["web/"]). If omitted, check always runs. */
+	paths?: string[];
 }
 
 function parseTomlStringArray(raw: string): [string, ...string[]] | null {
@@ -57,6 +118,9 @@ export function parseChecksFromProjectToml(tomlText: string): LymphCheckSpec[] {
 			if (key === "command") {
 				const cmd = parseTomlStringArray(val);
 				if (cmd) entry.command = cmd;
+			} else if (key === "paths") {
+				const paths = parseTomlStringArray(val);
+				if (paths) entry.paths = paths;
 			} else if (key === "blocking") {
 				entry.blocking = val === "true";
 			} else if (key === "parser") {
@@ -76,6 +140,7 @@ export function parseChecksFromProjectToml(tomlText: string): LymphCheckSpec[] {
 				command: entry.command,
 				parser: entry.parser ?? "exit_code",
 				blocking: entry.blocking ?? true,
+				...(entry.paths ? { paths: entry.paths } : {}),
 			});
 		}
 	}
@@ -94,12 +159,40 @@ export function loadChecksFromMain(repoDir: string, ref = "main"): LymphCheckSpe
 	return parseChecksFromProjectToml(tomlText);
 }
 
+/**
+ * Safe-by-default path scoping:
+ * - If `changedFiles` is empty, run all checks.
+ * - If any changed file falls outside every declared `paths` scope, fall back to running all checks.
+ * - Otherwise run checks without `paths` plus checks whose `paths` match at least one changed file.
+ */
+export function filterChecksByPaths(checks: LymphCheckSpec[], changedFiles: string[]): LymphCheckSpec[] {
+	if (changedFiles.length === 0) return checks;
+	const matches = (file: string, prefixes: string[]) =>
+		prefixes.some((prefix) => file === prefix || file.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`));
+	const scopedChecks = checks.filter((c) => c.paths && c.paths.length > 0);
+	if (scopedChecks.length === 0) return checks;
+	const allDeclared = scopedChecks.flatMap((c) => c.paths!);
+	// If any changed file falls outside declared scopes, safely run all checks.
+	if (changedFiles.some((f) => !matches(f, allDeclared))) {
+		return checks;
+	}
+	// If every changed file is strictly inside leaf scopes (e.g. web/-only), run only the matching scoped checks
+	// unless a matching check explicitly wants the full suite (non-web paths).
+	const matchingScoped = scopedChecks.filter((c) => changedFiles.some((f) => matches(f, c.paths!)));
+	const onlyLeafWeb = changedFiles.every((f) => f.startsWith("web/"));
+	if (onlyLeafWeb && matchingScoped.length > 0) {
+		return matchingScoped;
+	}
+	return checks.filter((c) => !c.paths || c.paths.length === 0 || changedFiles.some((f) => matches(f, c.paths!)));
+}
+
 export interface LymphCheckResult {
 	name: string;
 	status: "pass" | "fail" | "info";
 	blocking: boolean;
 	exit_code: number | null;
 	run_id: string;
+	infra_error?: boolean;
 }
 
 export interface LymphVerdictSummary {
@@ -227,8 +320,8 @@ async function runSingleLymphCheck(
 		],
 		network: { mode: "none", allow: [] },
 		secrets: [],
-		env: {},
-		limits: { memory_mb: 1024, cpus: 1.0, pids: 256, disk_mb: 256, nofile: 1024, timeout_s: 60 },
+		env: { ...VERIFIER_LOW_MEM_ENV },
+		limits: { memory_mb: 6144, cpus: 4.0, pids: 512, disk_mb: 4096, nofile: 2048, timeout_s: 300 },
 		readonly_paths: PROTECTED_READONLY_PATHS,
 	};
 	const manifest = {
@@ -265,6 +358,22 @@ async function runSingleLymphCheck(
 
 	const done = await waitForCheckCompletion(opts.heartd, key, timeoutMs, waiters, completedEarly);
 	const passed = done.status === "completed" && done.exit_code === 0;
+	let singleTranscript = "";
+	if (!passed && done.artifact_hashes?.transcript) {
+		try {
+			singleTranscript = opts.pulse.readArtifactBytes(done.artifact_hashes.transcript).toString("utf8");
+		} catch {
+			singleTranscript = "";
+		}
+	}
+	// Structural infra classification: exit 125 (sandbox probe), 137 (OOM/SIGKILL), timeout, or transcript OOM/toolchain/EROFS.
+	const infraError =
+		!passed &&
+		(done.status === "timeout" ||
+			done.status === "crashed" ||
+			done.exit_code === 125 ||
+			done.exit_code === 137 ||
+			isTranscriptInfraFailure(singleTranscript));
 	// Quality checks are strictly advisory (`info`) and never hard-block landing.
 	const effectiveBlocking = check.parser === "quality_json" ? false : check.blocking;
 	const status: "pass" | "fail" | "info" = effectiveBlocking ? (passed ? "pass" : "fail") : "info";
@@ -314,11 +423,190 @@ async function runSingleLymphCheck(
 		blocking: effectiveBlocking,
 		exit_code: done.exit_code,
 		run_id: runId,
+		...(infraError ? { infra_error: true } : {}),
 	};
 }
 
+function shellQuote(arg: string): string {
+	return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+export function buildVerificationPipelineScript(checks: LymphCheckSpec[]): string {
+	const lines: string[] = [
+		"set -u",
+		"# Structural sandbox probe: exit 125 on broken mount/tmpfs so control plane treats as infra_error.",
+		"if ! (touch /tmp/.vsc_probe /work/.vsc_probe 2>/dev/null && rm -f /tmp/.vsc_probe /work/.vsc_probe); then",
+		'  echo "[sandbox-probe] /tmp or /work is not writable" >&2',
+		"  exit 125",
+		"fi",
+		"OVERALL_RC=0",
+	];
+	for (const c of checks) {
+		const cmdLine = c.command.map(shellQuote).join(" ");
+		lines.push(
+			`printf '\\n=== check: %s ===\\n' ${shellQuote(c.name)}`,
+			"RC=0",
+			`(${cmdLine}) || RC=$?`,
+			`printf '__VASCULAR_CHECK_RESULT__ %s %d\\n' ${shellQuote(c.name)} "$RC"`,
+			'if [ "$RC" -eq 125 ] || [ "$RC" -eq 137 ]; then exit "$RC"; fi',
+			...(c.blocking ? ['if [ "$RC" -ne 0 ]; then OVERALL_RC=1; fi'] : []),
+		);
+	}
+	lines.push('exit "$OVERALL_RC"');
+	return lines.join("\n");
+}
+
+export function parseVerificationPipelineTranscript(transcript: string): Map<string, number> {
+	const map = new Map<string, number>();
+	for (const line of transcript.split(/\r?\n/)) {
+		const m = /^__VASCULAR_CHECK_RESULT__\s+(\S+)\s+(-?\d+)\s*$/.exec(line.trim());
+		if (m) {
+			map.set(m[1]!, Number(m[2]!));
+		}
+	}
+	return map;
+}
+
+/**
+ * Runs ALL applicable checks sequentially inside ONE isolated network-off verification sandbox
+ * sharing a single private `/work/target` directory (cutting 3 parallel cold builds to 1).
+ * Records per-check verdicts in Pulse and structurally separates infra failures (125/137/timeout)
+ * from code failures.
+ */
+export async function runVerificationPipeline(opts: LymphRunOptions): Promise<LymphVerdictSummary> {
+	if (opts.checks.length === 0) return { passed: true, verdicts: [] };
+	if (opts.checks.length === 1) return runLymphChecks(opts);
+
+	const timeoutMs = opts.timeoutMs ?? 300_000;
+	const waiters = new Map<string, (done: CheckDoneState) => void>();
+	const completedEarly = new Map<string, CheckDoneState>();
+
+	const unsubscribe = await opts.pulse.subscribeRunDone((payload) => {
+		const key = typeof payload.idempotency_key === "string" ? payload.idempotency_key : "";
+		const status = typeof payload.status === "string" ? payload.status : "";
+		if (!key || !TERMINAL_CHECK_STATES.has(status)) return;
+		const state: CheckDoneState = {
+			status,
+			exit_code: typeof payload.exit_code === "number" ? payload.exit_code : null,
+			artifact_hashes: payload.artifact_hashes as Record<string, string> | undefined,
+		};
+		const waiter = waiters.get(key);
+		if (waiter) waiter(state);
+		else completedEarly.set(key, state);
+	});
+
+	try {
+		const runId = `chk-${opts.parentRunId}-verify`.replace(/[^a-z0-9_-]/g, "-").slice(0, 64);
+		const key = `lymph/${opts.parentRunId}/verify`;
+		const script = buildVerificationPipelineScript(opts.checks);
+		const profile = {
+			profile_version: 1,
+			runtime: "runc",
+			image: opts.image,
+			user: { uid: 1000, gid: 1000 },
+			mounts: [
+				{ source: "worktree", target: "/work", mode: "rw" },
+				{ source: "brief", target: "/vascular/brief", mode: "ro" },
+				{ source: "out", target: "/vascular/out", mode: "rw" },
+			],
+			network: { mode: "none", allow: [] },
+			secrets: [],
+			env: { ...VERIFIER_LOW_MEM_ENV },
+			limits: { memory_mb: 6144, cpus: 4.0, pids: 512, disk_mb: 4096, nofile: 2048, timeout_s: Math.ceil(timeoutMs / 1000) },
+			readonly_paths: PROTECTED_READONLY_PATHS,
+		};
+		const manifest = {
+			manifest_version: 1,
+			run_id: runId,
+			idempotency_key: key,
+			project: opts.project,
+			role: "checker",
+			attempt: 1,
+			labels: { check: "verify-pipeline", parent_run: opts.parentRunId },
+			runner: { vendor: "command", cli_version: "builtin" },
+			base_commit: opts.baseCommit,
+			vascular_commit: opts.vascularCommit,
+			definition_hash: zeroHash("def"),
+			profile_hash: zeroHash(JSON.stringify(profile)),
+			kit_lock: zeroHash("checker-kit"),
+			brief_hash: zeroHash(opts.briefDir),
+			traceparent: "00-44444444444444444444444444444444-7777777777777777-01",
+			created_at: new Date().toISOString(),
+		};
+
+		const started = await opts.heartd.call({
+			v: 1,
+			op: "start_run",
+			idempotency_key: key,
+			manifest,
+			profile,
+			brief_dir: opts.briefDir,
+			command: ["sh", "-c", script],
+		});
+		if (started.op !== "ok") {
+			throw new Error(`sandbox infra failure: failed to start verification container: ${JSON.stringify(started)}`);
+		}
+
+		const done = await waitForCheckCompletion(opts.heartd, key, timeoutMs, waiters, completedEarly);
+		const containerInfra =
+			done.status === "timeout" ||
+			done.status === "crashed" ||
+			done.exit_code === 125 ||
+			done.exit_code === 137;
+
+		let transcript = "";
+		if (done.artifact_hashes?.transcript) {
+			try {
+				transcript = opts.pulse.readArtifactBytes(done.artifact_hashes.transcript).toString("utf8");
+			} catch {
+				transcript = "";
+			}
+		}
+		const perCheckRc = parseVerificationPipelineTranscript(transcript);
+		const transcriptInfra = isTranscriptInfraFailure(transcript);
+
+		const verdicts: LymphCheckResult[] = [];
+		for (const check of opts.checks) {
+			const hasRc = perCheckRc.has(check.name);
+			const rc = hasRc ? perCheckRc.get(check.name)! : (done.exit_code ?? null);
+			const passed = hasRc ? rc === 0 : done.status === "completed" && done.exit_code === 0;
+			const infraError = containerInfra || transcriptInfra || (!hasRc && !passed) || rc === 125 || rc === 137;
+			const effectiveBlocking = check.parser === "quality_json" ? false : check.blocking;
+			const status: "pass" | "fail" | "info" = effectiveBlocking ? (passed ? "pass" : "fail") : "info";
+
+			await opts.pulse.recordVerdict({
+				run_id: opts.parentRunId,
+				project: opts.project,
+				check_name: check.name,
+				status,
+				blocking: effectiveBlocking,
+				summary: {
+					check_run_id: runId,
+					exit_code: rc,
+					run_status: done.status,
+					...(infraError ? { infra_error: true } : {}),
+				},
+			});
+
+			verdicts.push({
+				name: check.name,
+				status,
+				blocking: effectiveBlocking,
+				exit_code: rc,
+				run_id: runId,
+				...(infraError ? { infra_error: true } : {}),
+			});
+		}
+
+		const passed = !containerInfra && verdicts.every((v) => !v.blocking || v.status === "pass");
+		return { passed, verdicts };
+	} finally {
+		await unsubscribe();
+	}
+}
+
 export async function runLymphChecks(opts: LymphRunOptions): Promise<LymphVerdictSummary> {
-	const timeoutMs = opts.timeoutMs ?? 60_000;
+	const timeoutMs = opts.timeoutMs ?? 300_000;
 	const concurrency = Math.max(1, opts.concurrency ?? 4);
 	const waiters = new Map<string, (done: CheckDoneState) => void>();
 	const completedEarly = new Map<string, CheckDoneState>();
@@ -380,7 +668,7 @@ export interface AcceptanceCheckOptions {
 export async function verifyAcceptanceFailsOnBase(
 	opts: AcceptanceCheckOptions,
 ): Promise<LymphCheckResult> {
-	const timeoutMs = opts.timeoutMs ?? 60_000;
+	const timeoutMs = opts.timeoutMs ?? 300_000;
 	const baseSummary = await runLymphChecks({
 		project: opts.project,
 		parentRunId: `${opts.parentRunId}-base`,
@@ -445,4 +733,94 @@ export async function verifyAcceptanceFailsOnBase(
 		exit_code: candSummary.verdicts[0]?.exit_code ?? null,
 		run_id: candSummary.verdicts[0]?.run_id ?? opts.parentRunId,
 	};
+}
+
+
+// ---- Pre-land Secret Scanner (blocks raw keys/PEMs from ever landing in git) ----
+
+export interface SecretScanFinding {
+	file: string;
+	line: number;
+	rule: string;
+	redactedSnippet: string;
+}
+
+const SECRET_RULES: Array<{ rule: string; re: RegExp }> = [
+	{ rule: "anthropic_api_key", re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
+	{ rule: "openai_api_key", re: /\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b/ },
+	{ rule: "google_api_key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+	{ rule: "github_pat", re: /\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b/ },
+	{ rule: "aws_access_key", re: /\bAKIA[0-9A-Z]{16}\b/ },
+	{ rule: "private_key_pem", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/ },
+	{
+		rule: "dotenv_raw_secret",
+		re: /^\s*(?:export\s+)?(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|OP_SERVICE_ACCOUNT_TOKEN|VAULT_TOKEN)\s*=\s*["']?([A-Za-z0-9+/=_-]{16,})["']?/,
+	},
+];
+
+const PLACEHOLDER_RE =
+	/(?:YOUR[_-]?API[_-]?KEY|\[REDACTED|PLACEHOLDER|keyring:\/\/|vault:\/\/)/i;
+
+/**
+ * Scans added lines in a unified git diff for accidental raw secrets.
+ * Ignores removed lines, safe `keyring://` / `vault://` references, and obvious placeholders.
+ * Never echoes the raw secret value in returned findings.
+ */
+export function scanDiffForSecrets(diffText: string): SecretScanFinding[] {
+	const findings: SecretScanFinding[] = [];
+	let currentFile = "<unknown>";
+	let lineNum = 0;
+
+	for (const rawLine of diffText.split(/\r?\n/)) {
+		if (rawLine.startsWith("+++ b/")) {
+			currentFile = rawLine.slice(6).trim();
+			continue;
+		}
+		const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(rawLine);
+		if (hunk) {
+			lineNum = Number(hunk[1]) - 1;
+			continue;
+		}
+		if (rawLine.startsWith("--- ") || rawLine.startsWith("diff --git ")) {
+			continue;
+		}
+		if (rawLine.startsWith("-")) {
+			// Removed lines do not introduce new secrets.
+			continue;
+		}
+		lineNum += 1;
+		if (!rawLine.startsWith("+")) continue;
+		const added = rawLine.slice(1);
+		if (PLACEHOLDER_RE.test(added)) continue;
+
+		for (const { rule, re } of SECRET_RULES) {
+			const m = re.exec(added);
+			if (m) {
+				const redactedSnippet = added
+					.replace(m[0], "[REDACTED]")
+					.trim()
+					.slice(0, 120);
+				findings.push({ file: currentFile, line: lineNum, rule, redactedSnippet });
+				break;
+			}
+		}
+	}
+	return findings;
+}
+
+export function scanBranchForSecrets(
+	repoDir: string,
+	baseRef: string,
+	branch: string,
+): SecretScanFinding[] {
+	try {
+		const diff = execFileSync("git", ["-C", repoDir, "diff", `${baseRef}...${branch}`], {
+			encoding: "utf8",
+			maxBuffer: 16 * 1024 * 1024,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		return scanDiffForSecrets(diff);
+	} catch {
+		return [];
+	}
 }

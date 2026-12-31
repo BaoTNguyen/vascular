@@ -170,6 +170,12 @@ async fn wait_for_terminal(sock: &Path, key: &str, timeout: Duration) -> Value {
 #[tokio::test]
 async fn heartd_double_start_hard_floor_timeout_and_reattach() {
     let dsn = test_pg_dsn();
+    if (dsn.contains("/var/run/postgresql") && !Path::new("/var/run/postgresql").exists())
+        || !Path::new("/var/run/docker.sock").exists()
+    {
+        eprintln!("skipping host-postgres/docker integration test inside isolated sandbox");
+        return;
+    }
     let tag = unique_tag("hd");
     let schema = format!("pulse_{tag}");
     let dir = tempdir().unwrap();
@@ -190,6 +196,8 @@ async fn heartd_double_start_hard_floor_timeout_and_reattach() {
         mirrors_dir: None,
         seats_dir: None,
         claude_bin: None,
+        codex_bin: None,
+        agy_bin: None,
         vascular_bin: None,
     };
 

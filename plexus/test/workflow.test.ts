@@ -107,7 +107,11 @@ test("selectSeat walks role fallback chain and skips exhausted seats", async () 
 	}
 });
 
-test("Stage 1.6 tracer bullet completes end-to-end across plexus kill -9 with one sandbox", async () => {
+test("Stage 1.6 tracer bullet completes end-to-end across plexus kill -9 with one sandbox", async (t) => {
+	if (!existsSync("/var/run/docker.sock")) {
+		t.skip("requires /var/run/docker.sock (absent inside isolated sandbox)");
+		return;
+	}
 	if (!existsSync(HEARTD_BIN)) {
 		execFileSync("cargo", ["build", "-p", "heartd"], { cwd: REPO_ROOT, stdio: "inherit" });
 	}
@@ -172,11 +176,21 @@ test("Stage 1.6 tracer bullet completes end-to-end across plexus kill -9 with on
 		});
 		await waitForFile(socketPath, 10_000);
 
+		await pulse.emit({
+			ts: new Date().toISOString(),
+			source: "plexus",
+			kind: "workflow.failed",
+			project: "toy",
+			run_id: "earlier-run",
+			payload: { reason: "priorfailmark: add() returned None" },
+		});
 		const workflowId = `tracer-${suffix}`;
 		const wfCfg: TracerWorkflowConfig = {
 			workflowId,
 			project: "toy",
 			spec: "Add function add(a, b) to mathlib.py so tests pass.",
+			logAccess: { reach: "project", detail: "full" },
+			logRole: "builder-low",
 			repoDir,
 			baseRef: "main",
 			pushRemote: remoteDir,
@@ -187,7 +201,8 @@ test("Stage 1.6 tracer bullet completes end-to-end across plexus kill -9 with on
 			builderCommand: [
 				"sh",
 				"-c",
-				"sleep 1.5 && printf 'def add(a, b):\\n    return a + b\\n' > /work/mathlib.py && printf '# Report\\nAdded add(a, b).\\n' > /vascular/out/report.md",
+				// The search runs after worker 1 is killed, so it needs the restarted worker to reopen the socket.
+				"sleep 1.5; for i in $(seq 50); do /vascular/brief/pulse-log search priorfailmark > /tmp/past 2>/dev/null && break; sleep 0.2; done; printf 'def add(a, b):\\n    return a + b\\n' > /work/mathlib.py && printf '# Report\\nAdded add(a, b).\\n' > /vascular/out/report.md && cat /tmp/past >> /vascular/out/report.md",
 			],
 			pgConfig: pgConfig(),
 			plexusSchema,
@@ -237,6 +252,7 @@ test("Stage 1.6 tracer bullet completes end-to-end across plexus kill -9 with on
 		assert.ok(builderRuns[0]?.artifact_hashes?.report_md, "expected report_md artifact");
 		const reportText = pulse.readArtifactBytes(builderRuns[0]!.artifact_hashes!.report_md!).toString("utf8");
 		assert.match(reportText, /Added add\(a, b\)/);
+		assert.match(reportText, /run=earlier-run\n.*priorfailmark: add\(\) returned None/s, "the sandboxed builder should read project history");
 
 		// Confirm full ID chain in pulse.events and pushed branch + trailer in remote.git.
 		const events = await pulse.queryEventsByRun(workflowId);
@@ -277,7 +293,11 @@ test("Stage 1.6 tracer bullet completes end-to-end across plexus kill -9 with on
 	}
 });
 
-test("runTracerWorkflow executes distinct workflowIds independently in the same plexusSchema while replaying identical workflowId idempotently", async () => {
+test("runTracerWorkflow executes distinct workflowIds independently in the same plexusSchema while replaying identical workflowId idempotently", async (t) => {
+	if (!existsSync("/var/run/docker.sock")) {
+		t.skip("requires /var/run/docker.sock (absent inside isolated sandbox)");
+		return;
+	}
 	if (!existsSync(HEARTD_BIN)) {
 		execFileSync("cargo", ["build", "-p", "heartd"], { cwd: REPO_ROOT, stdio: "inherit" });
 	}

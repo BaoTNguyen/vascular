@@ -20,6 +20,50 @@ if [ "$OFFLINE" = "1" ]; then
   CARGO_FLAGS+=(--offline)
 fi
 
+# Inside an isolated offline sandbox (no host Postgres socket), spin up an ephemeral
+# local PostgreSQL instance in /tmp/pgdata + /tmp/pgsock (symlinked from /var/run/postgresql)
+# so 100% of real Postgres integration tests execute hermetically with zero host access.
+EPHEMERAL_PG=0
+cleanup_pg() {
+  if [ "$EPHEMERAL_PG" = "1" ]; then
+    pg_ctl -D /tmp/pgdata -m immediate stop >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_pg EXIT
+if [ "$OFFLINE" = "1" ]; then
+  export USER="${USER:-$(id -un)}"
+fi
+if [ "$OFFLINE" = "1" ] && [ ! -S /var/run/postgresql/.s.PGSQL.5432 ] && command -v initdb >/dev/null 2>&1; then
+  step "postgres: starting ephemeral in-sandbox instance"
+  rm -rf /tmp/pgdata /tmp/pgsock
+  mkdir -p /tmp/pgdata /tmp/pgsock
+  initdb -D /tmp/pgdata --auth=trust --no-sync >/dev/null 2>&1
+  pg_ctl -D /tmp/pgdata -l /tmp/pg.log -o "-k /tmp/pgsock -h '' -F" start >/dev/null 2>&1
+  EPHEMERAL_PG=1
+  export PGUSER="${PGUSER:-$(id -un)}"
+  export PGDATABASE="${PGDATABASE:-vascular_test}"
+  createdb -h /tmp/pgsock vascular_test >/dev/null 2>&1 || true
+fi
+
+# Materialize container-baked node_modules into the worktree before tests run.
+# We symlink each third-party package from $VASCULAR_ROOT_NODE_MODULES into ./node_modules
+# and point @vascular/* workspace packages at this worktree's own ./contracts and ./plexus
+# (never stale copies inside /opt/vascular-deps).
+link_baked_node_modules() {
+  if [ "$OFFLINE" = "1" ] && [ ! -e node_modules ] && [ -n "${VASCULAR_ROOT_NODE_MODULES:-}" ] && [ -d "$VASCULAR_ROOT_NODE_MODULES" ]; then
+    mkdir -p node_modules/@vascular
+    for entry in "$VASCULAR_ROOT_NODE_MODULES"/* "$VASCULAR_ROOT_NODE_MODULES"/.[!.]*; do
+      [ -e "$entry" ] || continue
+      base="$(basename "$entry")"
+      [ "$base" = "@vascular" ] && continue
+      ln -sfn "$entry" "node_modules/$base"
+    done
+    [ -d contracts/ts ] && ln -sfn ../../contracts/ts node_modules/@vascular/contracts
+    [ -d plexus ] && ln -sfn ../../plexus node_modules/@vascular/plexus
+  fi
+}
+link_baked_node_modules
+
 step "toolchain: devcontainer pins match rust-toolchain.toml"
 rust_channel=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
 grep -q "ARG RUST_TOOLCHAIN=${rust_channel}$" .devcontainer/Dockerfile
@@ -29,6 +73,7 @@ if [ "$FAST" = "0" ]; then
   step "rust: lint";    cargo clippy --workspace --all-targets "${CARGO_FLAGS[@]}" -- -D warnings
 fi
 step "rust: test";      cargo test --workspace "${CARGO_FLAGS[@]}"
+step "rust: build heartd"; cargo build --quiet "${CARGO_FLAGS[@]}" -p heartd --bin heartd
 step "structure: crate & module DAG"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- structure check
 step "pins: CLI & toolchain pins"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- pins check
 step "lint: custom project AST rules"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- lint

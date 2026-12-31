@@ -6,7 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
 import type { HeartdRpc } from "@vascular/contracts";
-import { loadChecksFromMain, runLymphChecks, verifyAcceptanceFailsOnBase } from "../src/lymph.ts";
+import {
+	buildVerificationPipelineScript,
+	filterChecksByPaths,
+	loadChecksFromMain,
+	parseVerificationPipelineTranscript,
+	runLymphChecks,
+	verifyAcceptanceFailsOnBase,
+} from "../src/lymph.ts";
 import { PulseClient } from "../src/pulse.ts";
 import type { HeartdClient } from "../src/heartd-client.ts";
 
@@ -153,4 +160,37 @@ test("lymph acceptance-fails-on-base rejects tests that already pass on base", a
 		await pulse.close();
 		rmSync(home, { recursive: true, force: true });
 	}
+});
+
+test("verification pipeline script + parser + safe-by-default path scoping", () => {
+	const checks = [
+		{ name: "always", command: ["cargo", "fmt", "--check"] as [string, ...string[]], parser: "exit_code" as const, blocking: true },
+		{ name: "web", command: ["npm", "run", "check"] as [string, ...string[]], parser: "exit_code" as const, blocking: true, paths: ["web/"] },
+		{ name: "rust", command: ["cargo", "test"] as [string, ...string[]], parser: "exit_code" as const, blocking: true, paths: ["crates/"] },
+	];
+
+	// Empty changedFiles -> safe default runs all checks.
+	assert.equal(filterChecksByPaths(checks, []).length, 3);
+	// Pure web/-only diff -> runs only matching web check (fast path, skips Rust build).
+	assert.deepEqual(
+		filterChecksByPaths(checks, ["web/src/App.svelte"]).map((c) => c.name),
+		["web"],
+	);
+	// Backend diff -> runs unscoped always + matching rust check, skips web.
+	assert.deepEqual(
+		filterChecksByPaths(checks, ["crates/heartd/src/main.rs"]).map((c) => c.name),
+		["always", "rust"],
+	);
+	// Unscoped file (e.g. Cargo.toml) -> safe fallback runs all checks.
+	assert.equal(filterChecksByPaths(checks, ["Cargo.toml"]).length, 3);
+	// Pipeline script includes write-probe (exit 125) and per-check sentinels.
+	const script = buildVerificationPipelineScript(checks);
+	assert.match(script, /exit 125/);
+	assert.match(script, /__VASCULAR_CHECK_RESULT__/);
+
+	const parsed = parseVerificationPipelineTranscript(
+		"some output\n__VASCULAR_CHECK_RESULT__ always 0\n__VASCULAR_CHECK_RESULT__ web 1\n",
+	);
+	assert.equal(parsed.get("always"), 0);
+	assert.equal(parsed.get("web"), 1);
 });

@@ -18,6 +18,7 @@ RUN set -eu; \
     chmod +x /tmp/rustup-init; \
     /tmp/rustup-init -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" --component rustfmt,clippy; \
     rm -f /tmp/rustup-init
+ENV RUSTUP_HOME=/home/node/.rustup
 ENV PATH=/home/node/.cargo/bin:${PATH}
 RUN test "$(node --version)" = "v22.23.2" && rustc --version | grep -q "^rustc ${RUST_TOOLCHAIN} "
 WORKDIR /workspaces/vascular

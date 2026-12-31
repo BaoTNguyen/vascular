@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,9 +21,80 @@ fn load_project_mirrors() -> HashMap<String, PathBuf> {
     serde_json::from_str::<HashMap<String, PathBuf>>(&raw).unwrap_or_default()
 }
 
+fn discover_cli_bin(env_key: &str, name: &str) -> Option<PathBuf> {
+    if let Ok(val) = std::env::var(env_key) {
+        let p = PathBuf::from(val);
+        if let Ok(canon) = std::fs::canonicalize(&p) {
+            return Some(resolve_native_codex(name, canon));
+        }
+    }
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        dirs.push(h.join(".local/bin"));
+        dirs.push(h.join(".npm-global/bin"));
+    }
+    for dir in dirs {
+        let candidate = dir.join(name);
+        if candidate.is_file()
+            && let Ok(canon) = std::fs::canonicalize(&candidate)
+        {
+            return Some(resolve_native_codex(name, canon));
+        }
+    }
+    None
+}
+
+/// If `codex` resolves to the npm JS wrapper (`@openai/codex/bin/codex.js`), locate the
+/// bundled static musl ELF binary so it can be bind-mounted directly into sandboxes.
+fn resolve_native_codex(name: &str, canon: PathBuf) -> PathBuf {
+    if name == "codex"
+        && canon.extension().and_then(|e| e.to_str()) == Some("js")
+        && let Some(pkg_root) = canon.parent().and_then(|p| p.parent())
+    {
+        let musl = pkg_root.join(
+            "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+        );
+        if musl.is_file()
+            && let Ok(abs) = std::fs::canonicalize(musl)
+        {
+            return abs;
+        }
+    }
+    canon
+}
+
+fn acquire_instance_lock(
+    home: &std::path::Path,
+) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(home)?;
+    let lock_path = home.join("heartd.lock");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.try_lock().map_err(|_| {
+        let holder = std::fs::read_to_string(&lock_path).unwrap_or_default();
+        format!(
+            "heartd: another instance already holds {} (pid={})",
+            lock_path.display(),
+            holder.trim()
+        )
+    })?;
+    file.set_len(0)?;
+    writeln!(file, "{}", std::process::id())?;
+    file.flush()?;
+    Ok(file)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let home = PathBuf::from(env_or("VASCULAR_HOME", "/tmp/vascular-home"));
+    let _instance_lock = acquire_instance_lock(&home)?;
     let socket = PathBuf::from(env_or(
         "HEARTD_SOCKET",
         &home.join("heartd.sock").to_string_lossy(),
@@ -45,21 +118,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .map(PathBuf::from),
         seats_dir: Some(home.join("seats")),
-        claude_bin: std::env::var("VASCULAR_CLAUDE_BIN").ok().map(PathBuf::from),
+        claude_bin: discover_cli_bin("VASCULAR_CLAUDE_BIN", "claude"),
+        codex_bin: discover_cli_bin("VASCULAR_CODEX_BIN", "codex"),
+        agy_bin: discover_cli_bin("VASCULAR_AGY_BIN", "agy"),
+        // Only bind-mount a host vascular binary when explicitly requested via VASCULAR_CLI_BIN;
+        // otherwise the container image's own ABI-matched /usr/local/bin/vascular is used.
         vascular_bin: std::env::var("VASCULAR_CLI_BIN")
             .ok()
+            .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
-            .and_then(|p| std::fs::canonicalize(p).ok())
-            .or_else(|| {
-                let sandbox_bin = PathBuf::from("target/sandbox/vascular");
-                if let Ok(abs) = std::fs::canonicalize(&sandbox_bin) {
-                    return Some(abs);
-                }
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("vascular")))
-                    .and_then(|p| std::fs::canonicalize(p).ok())
-            }),
+            .and_then(|p| std::fs::canonicalize(p).ok()),
     };
 
     let daemon = HeartdDaemon::start(cfg).await?;

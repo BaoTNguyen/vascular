@@ -98,6 +98,8 @@ pub struct SandboxLaunch {
     pub mirror_dir: Option<PathBuf>,
     pub seat_cred_file: Option<PathBuf>,
     pub claude_bin: Option<PathBuf>,
+    pub codex_bin: Option<PathBuf>,
+    pub agy_bin: Option<PathBuf>,
     pub vascular_bin: Option<PathBuf>,
     pub command: Vec<String>,
     pub scratch_root: PathBuf,
@@ -191,7 +193,8 @@ pub async fn prepare_isolated_clone(
         && sha.len() == 40
         && !sha.chars().all(|c| c == '0')
     {
-        let _ = run_git(vec![
+        // Starting on another commit could hand the agent a different project's code.
+        run_git(vec![
             "-C".into(),
             d.clone(),
             "-c".into(),
@@ -203,7 +206,7 @@ pub async fn prepare_isolated_clone(
             "-q".into(),
             sha.to_owned(),
         ])
-        .await;
+        .await?;
     }
     run_git(vec![
         "-C".into(),
@@ -265,7 +268,16 @@ pub fn build_phase2_run_args(
         "--user".into(),
         format!("{}:{}", p.user.uid, p.user.gid),
         "--tmpfs".into(),
-        "/tmp:rw,nosuid,nodev,size=64m".into(),
+        if launch
+            .manifest
+            .role
+            .as_ref()
+            .is_some_and(|r| r.as_str() == "checker")
+        {
+            "/tmp:rw,nosuid,nodev,exec,size=512m".into()
+        } else {
+            "/tmp:rw,nosuid,nodev,size=512m".into()
+        },
         "--label".into(),
         format!("vascular.instance={}", launch.instance),
         "--label".into(),
@@ -308,6 +320,29 @@ pub fn build_phase2_run_args(
             format!("{}:/usr/local/bin/claude:ro", bin.display()),
         ]);
     }
+    if let Some(bin) = &launch.codex_bin {
+        args.extend([
+            "-v".into(),
+            format!("{}:/usr/local/bin/codex:ro", bin.display()),
+        ]);
+        if let Some(code_mode) = bin.parent().map(|d| d.join("codex-code-mode-host"))
+            && code_mode.is_file()
+        {
+            args.extend([
+                "-v".into(),
+                format!(
+                    "{}:/usr/local/bin/codex-code-mode-host:ro",
+                    code_mode.display()
+                ),
+            ]);
+        }
+    }
+    if let Some(bin) = &launch.agy_bin {
+        args.extend([
+            "-v".into(),
+            format!("{}:/usr/local/bin/agy:ro", bin.display()),
+        ]);
+    }
     if let Some(bin) = &launch.vascular_bin {
         args.extend([
             "-v".into(),
@@ -315,11 +350,15 @@ pub fn build_phase2_run_args(
         ]);
     }
 
+    // heartd stays strictly language-agnostic: project-specific toolchain paths
+    // (RUSTUP_HOME, CARGO_HOME, node_modules, etc.) belong in the project's container image.
     args.extend([
         "-e".into(),
         "HOME=/tmp".into(),
         "-e".into(),
         "CLAUDE_CONFIG_DIR=/run/claude-config".into(),
+        "-e".into(),
+        "CODEX_HOME=/run/claude-config".into(),
     ]);
     for (k, v) in &p.env {
         args.extend(["-e".into(), format!("{}={v}", k.as_str())]);
@@ -735,6 +774,18 @@ async fn stream_and_wait(
             )
             .await;
         }
+        // Drain stderr concurrently with stdout so verbose stderr cannot deadlock the pipe,
+        // and emit stderr chunks to Pulse for command/checker runs so failures are visible.
+        let stderr_handle = tokio::spawn(async move {
+            let mut err_lines = Vec::new();
+            if let Some(err_stream) = stderr {
+                let mut lines = BufReader::new(err_stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    err_lines.push(line);
+                }
+            }
+            err_lines
+        });
         if let Some(out) = stdout {
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -801,12 +852,22 @@ async fn stream_and_wait(
                 }
             }
         }
-        if let Some(err_stream) = stderr {
-            let mut lines = BufReader::new(err_stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+        if let Ok(err_lines) = stderr_handle.await {
+            for line in err_lines {
                 transcript.push_str("[stderr] ");
                 transcript.push_str(&line);
                 transcript.push('\n');
+                if !is_structured && let Ok(ev) = cmd.output_chunk(&format!("[stderr] {line}\n")) {
+                    let val = serde_json::to_value(ev).unwrap_or(Value::Null);
+                    emit_pulse_event(
+                        pulse,
+                        &launch.manifest,
+                        &launch.manifest_hash,
+                        "runner.event",
+                        val,
+                    )
+                    .await;
+                }
             }
         }
         let _ = logs_child.wait().await;
