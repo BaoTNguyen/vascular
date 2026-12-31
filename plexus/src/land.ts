@@ -88,11 +88,12 @@ export type LandResult =
 	| { status: "check_failed"; reason: string };
 
 function gitExec(cwd: string, args: string[], envExtra?: Record<string, string>): string {
-	return execFileSync("git", ["-C", cwd, ...args], {
+	const output = execFileSync("git", ["-C", cwd, ...args], {
 		encoding: "utf8",
 		env: envExtra ? { ...process.env, ...envExtra } : process.env,
 		stdio: ["ignore", "pipe", "pipe"],
-	}).trim();
+	});
+	return args.includes("-z") ? output : output.trim();
 }
 
 function findAlreadyLandedCommit(workDir: string, targetRef: string, runId: string): string | null {
@@ -120,21 +121,33 @@ function fastForwardLocalBranch(
 	const checkedOut = listWorktrees(absRepo).find((w) => w.branch === baseBranch);
 
 	if (checkedOut) {
-		const statusOut = gitExec(checkedOut.path, ["status", "--porcelain"]);
-		const dirtyFiles = statusOut
-			.split(/\r?\n/)
-			.map((l) => l.trim())
-			.filter(Boolean)
-			.map((l) => l.slice(3).trim());
-		if (dirtyFiles.length > 0) {
+		const cwd = checkedOut.path;
+		try {
+			gitExec(cwd, ["merge", "--ff-only", "--no-autostash", "-q", candidateSha], { LC_ALL: "C" });
+			return { ok: true };
+		} catch (err) {
+			const stderr = String((err as { stderr?: string }).stderr);
+			if (!/would be (overwritten|removed) by merge/.test(stderr)) throw err;
+
+			const changed = new Set(gitExec(cwd, [
+				"diff", "--name-only", "--no-renames", "-z", `refs/heads/${baseBranch}`, candidateSha, "--",
+			]).split("\0"));
+			const entries = gitExec(cwd, ["status", "--porcelain", "-z", "--untracked-files=all"]).split("\0");
+			const dirty = new Set<string>();
+			for (let i = 0; i < entries.length - 1; i++) {
+				const entry = entries[i]!;
+				dirty.add(entry.slice(3));
+				if (entry.slice(0, 2).includes("R")) dirty.add(entries[++i]!);
+				else if (entry.slice(0, 2).includes("C")) i++;
+			}
+			const dirtyFiles = [...dirty].filter((path) => changed.has(path));
+			if (!dirtyFiles.length) throw err;
 			return {
 				ok: false,
 				dirtyFiles,
-				reason: `cannot fast-forward checked-out ${baseBranch} in ${checkedOut.path}: working tree has uncommitted changes (${dirtyFiles.slice(0, 5).join(", ")})`,
+				reason: `cannot fast-forward checked-out ${baseBranch} in ${cwd}: overlapping edits in ${dirtyFiles.join(", ")}`,
 			};
 		}
-		gitExec(checkedOut.path, ["merge", "--ff-only", "-q", candidateSha]);
-		return { ok: true };
 	}
 
 	// Branch is not checked out in any worktree: safe to fast-forward ref directly.
@@ -187,7 +200,7 @@ function publishViaPr(opts: {
  * - Crash-idempotent via ancestry check on the `Vascular-Run: <runId>` trailer.
  * - **Local worktree mode** (`repoDir` set): reuses a single `_merge` worktree (no `git clone origin`!),
  *   rebases `branch` onto `baseBranch`, runs `preLandCheck`, fast-forwards local `baseBranch`
- *   (refusing cleanly if checked-out working tree is dirty), removes the task worktree, and executes
+ *   (preserving unrelated working tree edits), removes the task worktree, and executes
  *   the decoupled `publish` policy (`"local"` | `"push"` | `"pr"`).
  * - **Bare-remote fallback** (`repoDir` omitted, `remoteUrl` set): preserves compatibility for
  *   bare-remote test harnesses.

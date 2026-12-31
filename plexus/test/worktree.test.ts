@@ -125,6 +125,9 @@ test("landBranch local worktree mode: offline fast-forward, workdir_dirty guard,
 
 	try {
 		const repoDir = initHostRepo(root);
+		writeFileSync(join(repoDir, "other.txt"), "base");
+		git(repoDir, ["add", "other.txt"]);
+		git(repoDir, ["commit", "-qm", "unrelated file"]);
 		const baseCommit = git(repoDir, ["rev-parse", "HEAD"]);
 		const branch = taskBranchName("offline-task-1");
 
@@ -136,6 +139,12 @@ test("landBranch local worktree mode: offline fast-forward, workdir_dirty guard,
 				"@@ -1 +1,2 @@",
 				" hello",
 				"+offline land",
+				"diff --git a/new.txt b/new.txt",
+				"new file mode 100644",
+				"--- /dev/null",
+				"+++ b/new.txt",
+				"@@ -0,0 +1 @@",
+				"+new",
 				"",
 			].join("\n"),
 			"utf8",
@@ -150,21 +159,21 @@ test("landBranch local worktree mode: offline fast-forward, workdir_dirty guard,
 		const wt = materializeTaskWorktree(repoDir, branch);
 		assert.ok(existsSync(wt.worktreePath));
 
-		// Premortem P4: dirty host working tree must refuse cleanly without clobbering user edits.
-		writeFileSync(join(repoDir, "uncommitted.txt"), "do not clobber\n");
-		const dirtyRes = await landBranch(pool, pulse, {
-			project: "vascular",
-			runId: "offline-task-1",
-			repoDir,
-			branch,
-			publish: "local",
-			expectedSha: candSha,
-		});
-		assert.equal(dirtyRes.status, "workdir_dirty");
-		assert.ok(dirtyRes.dirtyFiles.includes("uncommitted.txt"));
-		rmSync(join(repoDir, "uncommitted.txt"));
+		writeFileSync(join(repoDir, "other.txt"), "local edit");
+		writeFileSync(join(repoDir, "uncommitted.txt"), "do not clobber");
+		for (const path of ["README.md", "new.txt"]) {
+			writeFileSync(join(repoDir, path), "my work");
+			const dirty = await landBranch(pool, pulse, {
+				project: "vascular", runId: "offline-task-1", repoDir, branch, expectedSha: candSha,
+			});
+			assert.equal(dirty.status, "workdir_dirty");
+			assert.deepEqual(dirty.dirtyFiles, [path]);
+			assert.equal(git(repoDir, ["rev-parse", "main"]), baseCommit);
+			assert.equal(readFileSync(join(repoDir, path), "utf8"), "my work");
+			if (path === "README.md") writeFileSync(join(repoDir, path), "hello\n");
+			else rmSync(join(repoDir, path));
+		}
 
-		// Clean host working tree: lands locally, updates local main, and removes takeover worktree.
 		const landed = await landBranch(pool, pulse, {
 			project: "vascular",
 			runId: "offline-task-1",
@@ -175,6 +184,8 @@ test("landBranch local worktree mode: offline fast-forward, workdir_dirty guard,
 		});
 		assert.equal(landed.status, "landed");
 		assert.equal(landed.publish, "local");
+		assert.equal(readFileSync(join(repoDir, "other.txt"), "utf8"), "local edit");
+		assert.equal(readFileSync(join(repoDir, "uncommitted.txt"), "utf8"), "do not clobber");
 		assert.equal(git(repoDir, ["rev-parse", "main"]), landed.commitSha);
 		assert.equal(readFileSync(join(repoDir, "README.md"), "utf8"), "hello\noffline land\n");
 		assert.equal(existsSync(wt.worktreePath), false);
