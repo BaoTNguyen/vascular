@@ -1,13 +1,23 @@
 version = 1
 project = "vascular"
 
+[publish]
+mode = "local"
+
 [env]
 image = "vascular-dev:0"
 test = ["./ci", "fast", "--offline"]
-lint = ["./ci", "--offline"]
+
+[checks.web]
+command = ["sh", "-lc", "ln -sfn \"$VASCULAR_WEB_NODE_MODULES\" web/node_modules && npm --prefix web run check && npm --prefix web run build"]
+paths = ["web/"]
+blocking = true
+phase = "pre_land"
+parser = "exit_code"
 
 [checks.security]
 command = ["cargo", "run", "--quiet", "--locked", "--offline", "-p", "vascular", "--", "scan"]
+paths = ["crates/", "contracts/", "plexus/", "factory.toml", "vascular.toml"]
 blocking = true
 phase = "pre_land"
 parser = "exit_code"

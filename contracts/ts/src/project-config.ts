@@ -6,6 +6,9 @@
 export interface ProjectConfig {
 	version: 1;
 	project: string;
+	publish?: {
+		mode?: "local" | "push" | "pr";
+	};
 	env: {
 		image?: string;
 		setup?: string[];
@@ -22,6 +25,10 @@ export interface ProjectConfig {
 					 * @minItems 1
 					 */
 					command: [string, ...string[]];
+					/**
+					 * @minItems 1
+					 */
+					paths?: [string, ...string[]];
 					blocking: boolean;
 					phase: "pre_land" | "post_land" | "surveillance";
 					parser?: "exit_code" | "quality_json" | "cargo_test";
