@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -166,12 +167,56 @@ test("live metrics, file-scope leases, hybrid search, task snapshots, and Lab AP
 			assert.equal(mBody.tokenEquivalentCostUsd, 3.0);
 			assert.equal(mBody.localFreeTokens, 2_200_000);
 
+			const demoRepo = join(scratch, "demo-git-repo");
+			mkdirSync(demoRepo, { recursive: true });
+			execFileSync("git", ["-C", demoRepo, "init", "-b", "develop"], { stdio: "ignore" });
+			execFileSync("git", ["-C", demoRepo, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+			execFileSync("git", ["-C", demoRepo, "config", "user.name", "Test"], { stdio: "ignore" });
+			writeFileSync(join(demoRepo, "README.md"), "# Demo\n");
+			execFileSync("git", ["-C", demoRepo, "add", "README.md"], { stdio: "ignore" });
+			execFileSync("git", ["-C", demoRepo, "commit", "-m", "init"], { stdio: "ignore" });
+
+			// Reject missing path, non-git dir, and invalid project names (e.g. spaces).
+			const badPathRes = await fetch(`${srv.url}/api/projects`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ repo_path: join(scratch, "does-not-exist"), name: "missing" }),
+			});
+			assert.equal(badPathRes.status, 400);
+
+			const nonGitRes = await fetch(`${srv.url}/api/projects`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ repo_path: scratch, name: "not-a-git-repo" }),
+			});
+			assert.equal(nonGitRes.status, 400);
+
+			const badNameRes = await fetch(`${srv.url}/api/projects`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ repo_path: demoRepo, name: "Jarvis CUA" }),
+			});
+			assert.equal(badNameRes.status, 400);
+
 			const pRes = await fetch(`${srv.url}/api/projects`, {
 				method: "POST",
 				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ repo_path: scratch, name: "demo-repo" }),
+				body: JSON.stringify({ repo_path: demoRepo, name: "demo-repo" }),
 			});
 			assert.equal(pRes.status, 201);
+			const pBody = (await pRes.json()) as { project: { name: string; default_branch: string } };
+			assert.equal(pBody.project.name, "demo-repo");
+			assert.equal(pBody.project.default_branch, "develop");
+
+			// Disconnect (undo) works and returns 404 when already removed.
+			const delRes = await fetch(`${srv.url}/api/projects/demo-repo`, { method: "DELETE" });
+			assert.equal(delRes.status, 200);
+			const delAgainRes = await fetch(`${srv.url}/api/projects/demo-repo`, { method: "DELETE" });
+			assert.equal(delAgainRes.status, 404);
+
+			// "all" project query works for code-health.
+			const allHealthRes = await fetch(`${srv.url}/api/code-health/all`);
+			assert.equal(allHealthRes.status, 200);
 
 			const kRes = await fetch(`${srv.url}/api/knowledge/search`, {
 				method: "POST",

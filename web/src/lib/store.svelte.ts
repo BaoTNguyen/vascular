@@ -1419,15 +1419,44 @@ export class CockpitStore {
     }
   }
 
-  async registerProject(repoPath: string, name?: string) {
-    if (!repoPath.trim()) return;
+  async registerProject(repoPath: string, name?: string, defaultBranch?: string): Promise<string | null> {
+    if (!repoPath.trim()) return 'Repository path is required';
     try {
-      await api.registerProject(repoPath, name);
+      await api.registerProject(repoPath, name, defaultBranch);
       this.connectRepoOpen = false;
       this.showToast('Repository connected');
       await this.refresh(true);
+      return null;
     } catch (err) {
-      this.showToast(`Connect failed: ${err instanceof Error ? err.message : String(err)}`);
+      const raw = err instanceof Error ? err.message : String(err);
+      let friendly = raw;
+      const jsonIdx = raw.indexOf('{');
+      if (jsonIdx >= 0) {
+        try {
+          const parsed = JSON.parse(raw.slice(jsonIdx)) as { error?: string };
+          if (parsed.error) friendly = parsed.error;
+        } catch {
+          // Keep raw error message.
+        }
+      }
+      this.showToast(`Connect failed: ${friendly}`);
+      return friendly;
+    }
+  }
+
+  async disconnectProject(name: string): Promise<string | null> {
+    try {
+      await api.disconnectProject(name);
+      if (this.project === name) {
+        this.project = 'all';
+      }
+      this.showToast(`Disconnected ${name}`);
+      await this.refresh(true);
+      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.showToast(`Disconnect failed: ${msg}`);
+      return msg;
     }
   }
 
@@ -1492,25 +1521,33 @@ export class CockpitStore {
     }
   }
 
-  async handoffToRex(runId: string) {
+  async openTaskTerminal(runId: string) {
     try {
-      this.rexHandoff = await api.handoffToRex(runId);
-      this.showToast(`Handed off to ${this.rexHandoff.rex_label || 'Rex'}`);
+      this.rexHandoff = await api.openTaskTerminal(runId, true);
+      this.showToast(`Opened Rex terminal (${this.rexHandoff.rex_label || 'Rex'})`);
       await this.loadRun(runId);
     } catch (err) {
-      this.showToast(`Handoff failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.showToast(`Terminal open failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  async returnFromRex(runId: string) {
+  async closeTaskTerminal(runId: string) {
     try {
-      await api.returnFromRex(runId);
+      await api.closeTaskTerminal(runId);
       this.rexHandoff = null;
-      this.showToast('Returned control from Rex');
+      this.showToast('Closed task Rex terminal');
       await this.loadRun(runId);
     } catch (err) {
-      this.showToast(`Return from Rex failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.showToast(`Close terminal failed: ${err instanceof Error ? err.message : String(err)}`);
     }
+  }
+
+  async handoffToRex(runId: string) {
+    return this.openTaskTerminal(runId);
+  }
+
+  async returnFromRex(runId: string) {
+    return this.closeTaskTerminal(runId);
   }
 }
 

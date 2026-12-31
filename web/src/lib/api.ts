@@ -86,7 +86,7 @@ async function deleteJson<T>(path: string): Promise<T> {
 }
 
 export async function fetchSnapshot(project: string): Promise<FleetSnapshot> {
-  const healthProj = project === 'all' ? 'vascular' : project;
+  const effectiveProject = project || 'all';
   const projectQuery = project && project !== 'all' ? `?project=${encodeURIComponent(project)}` : '';
   const tracker = { ok: 0, fail: 0, lastError: null as string | null };
 
@@ -107,7 +107,7 @@ export async function fetchSnapshot(project: string): Promise<FleetSnapshot> {
     prefsWrap,
     taskGraph,
   ] = await Promise.all([
-    getTracked<FleetSnapshot['briefing']>(`/api/briefing?project=${encodeURIComponent(healthProj)}`, {
+    getTracked<FleetSnapshot['briefing']>(`/api/briefing?project=${encodeURIComponent(effectiveProject)}`, {
       generatedAt: '',
       counts: {
         active: 0,
@@ -122,14 +122,14 @@ export async function fetchSnapshot(project: string): Promise<FleetSnapshot> {
     }, tracker),
     getTracked<{ goals: GoalRow[] }>('/api/goals', { goals: [] }, tracker),
     getTracked<{ runs: FleetSnapshot['runs'] }>('/api/runs', { runs: [] }, tracker),
-    getTracked<FleetSnapshot['codeHealth']>(`/api/code-health/${encodeURIComponent(healthProj)}`, {
-      project: healthProj,
+    getTracked<FleetSnapshot['codeHealth']>(`/api/code-health/${encodeURIComponent(effectiveProject)}`, {
+      project: effectiveProject,
       snapshotCount: 0,
       points: [],
       topWorstFunctions: [],
       driftBadge: { level: 'ok', nonBlocking: true, reasons: [] },
     }, tracker),
-    getTracked<FleetSnapshot['ledger']>(`/api/ledger?project=${encodeURIComponent(healthProj)}`, {
+    getTracked<FleetSnapshot['ledger']>(`/api/ledger?project=${encodeURIComponent(effectiveProject)}`, {
       accepted: [],
       proposed: [],
     }, tracker),
@@ -436,11 +436,14 @@ export const api = {
     postJson<Record<string, unknown>>(`/api/goals/${encodeURIComponent(goalId)}/dispatch`, {}),
   dismissGoal: (goalId: string, reason?: string) =>
     postJson<GoalRow>(`/api/goals/${encodeURIComponent(goalId)}/dismiss`, { reason }),
-  registerProject: (repoPath: string, name?: string) => {
+  registerProject: (repoPath: string, name?: string, defaultBranch?: string) => {
     const body: Record<string, string> = { repo_path: repoPath.trim() };
     if (name?.trim()) body.name = name.trim();
+    if (defaultBranch?.trim()) body.default_branch = defaultBranch.trim();
     return postJson('/api/projects', body);
   },
+  disconnectProject: (name: string) =>
+    deleteJson<{ ok: boolean; name: string }>(`/api/projects/${encodeURIComponent(name)}`),
   steerRun: (runId: string, message: string) =>
     postJson(`/api/runs/${encodeURIComponent(runId)}/steer`, { message }),
   enqueueTurn: (runId: string, message: string) =>
@@ -458,10 +461,18 @@ export const api = {
     postJson(`/api/runs/${encodeURIComponent(runId)}/reflect`, {}),
   stopRun: (runId: string) =>
     postJson(`/api/runs/${encodeURIComponent(runId)}/stop`, { reason: 'stopped from web cockpit' }),
+  openTaskTerminal: (runId: string, withContextPane = true) =>
+    postJson<RexHandoffReply>(`/api/runs/${encodeURIComponent(runId)}/terminal/open`, {
+      with_context_pane: withContextPane,
+    }),
+  closeTaskTerminal: (runId: string) =>
+    postJson(`/api/runs/${encodeURIComponent(runId)}/terminal/close`, {}),
   handoffToRex: (runId: string) =>
-    postJson<RexHandoffReply>(`/api/runs/${encodeURIComponent(runId)}/handoff`, {}),
+    postJson<RexHandoffReply>(`/api/runs/${encodeURIComponent(runId)}/terminal/open`, {
+      with_context_pane: true,
+    }),
   returnFromRex: (runId: string) =>
-    postJson(`/api/runs/${encodeURIComponent(runId)}/rex/return`, {}),
+    postJson(`/api/runs/${encodeURIComponent(runId)}/terminal/close`, {}),
   setSnapshotGolden: (snapshotId: string, golden: boolean) =>
     postJson(`/api/lab/snapshots/${encodeURIComponent(snapshotId)}/golden`, { golden }),
   decideLedger: (id: number, accept: boolean) =>

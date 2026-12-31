@@ -2,7 +2,8 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { basename, join, relative } from "node:path";
+import { homedir } from "node:os";
+import { basename, join, relative, resolve as resolvePath } from "node:path";
 import type pg from "pg";
 import { ArteriesClient } from "./arteries.ts";
 import {
@@ -44,18 +45,122 @@ export interface ExtendedApiContext {
 	sendJson: (res: ServerResponse, status: number, body: unknown) => void;
 }
 
-const INDEXABLE_EXTS = new Set([".rs", ".ts", ".tsx", ".js", ".py", ".md", ".toml", ".sql"]);
+const PROJECT_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+const INDEXABLE_EXTS = new Set([".rs", ".ts", ".tsx", ".js", ".jsx", ".svelte", ".py", ".go", ".md", ".toml", ".sql", ".json", ".yaml", ".yml"]);
 const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", ".venv", "__pycache__"]);
+
+export function expandRepoPath(raw: string): string {
+	const trimmed = raw.trim();
+	if (trimmed === "~") return homedir();
+	if (trimmed.startsWith("~/")) return resolvePath(homedir(), trimmed.slice(2));
+	return resolvePath(trimmed);
+}
+
+export function slugifyProjectName(raw: string): string {
+	let slug = raw
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	if (!slug || !/^[a-z]/.test(slug)) {
+		slug = `p-${slug || "project"}`;
+	}
+	return slug.slice(0, 64);
+}
+
+function isGitRepo(repoPath: string): boolean {
+	try {
+		execFileSync("git", ["-C", repoPath, "rev-parse", "--git-dir"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function detectGitBranch(repoPath: string): string {
+	try {
+		const current = execFileSync("git", ["-C", repoPath, "branch", "--show-current"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		if (current) return current;
+	} catch {
+		// Fall through to symbolic-ref.
+	}
+	try {
+		const sym = execFileSync("git", ["-C", repoPath, "symbolic-ref", "--short", "HEAD"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		if (sym) return sym;
+	} catch {
+		// Fall through to default.
+	}
+	return "main";
+}
 
 function collectLightweightRepoChunks(
 	project: string,
 	repoPath: string,
-	maxFiles = 80,
+	maxFiles = 500,
+	maxChars = 16_000,
 ): { chunkId: string; project: string; sourceKind: "code" | "doc"; path: string; symbol: string | null; content: string }[] {
 	if (!existsSync(repoPath)) return [];
 	const out: { chunkId: string; project: string; sourceKind: "code" | "doc"; path: string; symbol: string | null; content: string }[] = [];
-	const queue: string[] = [repoPath];
 
+	const addFile = (full: string, rel: string) => {
+		if (out.length >= maxFiles) return;
+		const dotIdx = rel.lastIndexOf(".");
+		const ext = dotIdx >= 0 ? rel.slice(dotIdx).toLowerCase() : "";
+		if (!INDEXABLE_EXTS.has(ext)) return;
+		let st;
+		try {
+			st = statSync(full);
+		} catch {
+			return;
+		}
+		if (!st.isFile() || st.size > 256_000) return;
+		try {
+			const content = readFileSync(full, "utf8").slice(0, maxChars);
+			const chunkId = createHash("sha256").update(`${project}:${rel}`).digest("hex").slice(0, 24);
+			out.push({
+				chunkId,
+				project,
+				sourceKind: ext === ".md" ? "doc" : "code",
+				path: rel,
+				symbol: null,
+				content,
+			});
+		} catch {
+			// Skip unreadable files.
+		}
+	};
+
+	// Prefer tracked git files so .gitignore is respected automatically.
+	let tracked: string[] = [];
+	try {
+		const raw = execFileSync("git", ["-C", repoPath, "ls-files"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			maxBuffer: 4 * 1024 * 1024,
+		});
+		tracked = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+	} catch {
+		tracked = [];
+	}
+
+	if (tracked.length > 0) {
+		for (const rel of tracked) {
+			if (out.length >= maxFiles) break;
+			addFile(join(repoPath, rel), rel);
+		}
+		return out;
+	}
+
+	const queue: string[] = [repoPath];
 	while (queue.length > 0 && out.length < maxFiles) {
 		const dir = queue.shift()!;
 		let entries: string[] = [];
@@ -78,24 +183,7 @@ function collectLightweightRepoChunks(
 				queue.push(full);
 				continue;
 			}
-			const dotIdx = name.lastIndexOf(".");
-			const ext = dotIdx >= 0 ? name.slice(dotIdx).toLowerCase() : "";
-			if (!INDEXABLE_EXTS.has(ext) || st.size > 128_000) continue;
-			try {
-				const content = readFileSync(full, "utf8").slice(0, 6000);
-				const rel = relative(repoPath, full);
-				const chunkId = createHash("sha256").update(`${project}:${rel}`).digest("hex").slice(0, 24);
-				out.push({
-					chunkId,
-					project,
-					sourceKind: ext === ".md" ? "doc" : "code",
-					path: rel,
-					symbol: null,
-					content,
-				});
-			} catch {
-				// Skip unreadable files.
-			}
+			addFile(full, relative(repoPath, full));
 		}
 	}
 	return out;
@@ -209,16 +297,39 @@ export async function handleExtendedApiRoute(
 
 	if (method === "POST" && path === "/api/projects") {
 		const body = await ctx.readJsonBody(req);
-		const repoPath = String(body.repo_path ?? body.path ?? "").trim();
-		if (!repoPath) {
+		const rawPath = String(body.repo_path ?? body.path ?? "").trim();
+		if (!rawPath) {
 			ctx.sendJson(res, 400, { error: "repo_path is required" });
 			return true;
 		}
-		const name =
-			typeof body.name === "string" && body.name.trim()
-				? body.name.trim()
-				: basename(repoPath.replace(/\/+$/, "").replace(/\.git$/, "")) || "project";
-		const defaultBranch = typeof body.default_branch === "string" && body.default_branch.trim() ? body.default_branch.trim() : "main";
+		const repoPath = expandRepoPath(rawPath);
+		if (!existsSync(repoPath) || !statSync(repoPath).isDirectory()) {
+			ctx.sendJson(res, 400, { error: `Repository path does not exist or is not a directory: ${repoPath}` });
+			return true;
+		}
+		if (!isGitRepo(repoPath)) {
+			ctx.sendJson(res, 400, { error: `Path is not a git repository: ${repoPath}` });
+			return true;
+		}
+
+		let name: string;
+		if (typeof body.name === "string" && body.name.trim()) {
+			name = body.name.trim();
+			if (!PROJECT_NAME_RE.test(name)) {
+				ctx.sendJson(res, 400, {
+					error: `Invalid project name "${name}". Use lowercase letters, digits, hyphens, and underscores, starting with a letter (e.g. "${slugifyProjectName(name)}").`,
+				});
+				return true;
+			}
+		} else {
+			const folder = basename(repoPath.replace(/\/+$/, "").replace(/\.git$/, "")) || "project";
+			name = slugifyProjectName(folder);
+		}
+
+		const defaultBranch =
+			typeof body.default_branch === "string" && body.default_branch.trim()
+				? body.default_branch.trim()
+				: detectGitBranch(repoPath);
 		const chunks = collectLightweightRepoChunks(name, repoPath);
 		if (chunks.length > 0) await ctx.pulse.upsertKnowledgeChunks(chunks);
 
@@ -258,9 +369,28 @@ export async function handleExtendedApiRoute(
 			source: "plexus",
 			kind: "project.registered",
 			project: name,
-			payload: { repo_path: repoPath, indexed_chunks: chunks.length, arteries_indexed: arteriesIndexed },
+			payload: { repo_path: repoPath, default_branch: defaultBranch, indexed_chunks: chunks.length, arteries_indexed: arteriesIndexed },
 		});
 		ctx.sendJson(res, 201, { project: row, indexed_chunks: chunks.length, arteries_indexed: arteriesIndexed });
+		return true;
+	}
+
+	const deleteProjectMatch = /^\/api\/projects\/([^/]+)$/.exec(path);
+	if (method === "DELETE" && deleteProjectMatch) {
+		const name = decodeURIComponent(deleteProjectMatch[1]!);
+		const deleted = await ctx.pulse.deleteProject(name);
+		if (!deleted) {
+			ctx.sendJson(res, 404, { error: `Project not found: ${name}` });
+			return true;
+		}
+		await ctx.pulse.emit({
+			ts: new Date().toISOString(),
+			source: "plexus",
+			kind: "project.disconnected",
+			project: name,
+			payload: { name },
+		});
+		ctx.sendJson(res, 200, { ok: true, name });
 		return true;
 	}
 

@@ -26,6 +26,7 @@ import {
 import { HeartdClient } from "./heartd-client.ts";
 import {
 	filterChecksByPaths,
+	hasCommittedProjectToml,
 	loadChecksFromMain,
 	runVerificationPipeline,
 	type LymphCheckResult,
@@ -33,7 +34,8 @@ import {
 import { assertSchemaName, PulseClient, TERMINAL_RUN_STATES } from "./pulse.ts";
 import { LOG_ROLE_LABEL, openSandboxLog, SANDBOX_LOG_HINT, type LogAccess } from "./pulse-search.ts";
 import { selectSeat } from "./seats.ts";
-import { commitPatchToTaskBranch, taskBranchName } from "./worktree.ts";
+import { ensureTaskSession, waitTaskBlock, type RexLauncher } from "./rex.ts";
+import { commitPatchToTaskBranch, materializeTaskWorktree, taskBranchName } from "./worktree.ts";
 
 
 const PROTECTED_READONLY_PATHS = [
@@ -83,6 +85,11 @@ export interface TracerWorkflowConfig {
 	readOnly?: boolean;
 	/** Optional deterministic verification oracle command run as a blocking Lymph check on the candidate commit. */
 	verifyCmd?: string;
+	/** Execution host for the builder: isolated `sandbox` (default) or durable 1:1 `rex-host` terminal. */
+	executionMode?: "sandbox" | "rex-host";
+	/** Optional Rex binary / launcher override when `executionMode === "rex-host"`. */
+	rexBin?: string;
+	rexLauncher?: RexLauncher;
 }
 
 export interface TracerWorkflowOutcome {
@@ -136,6 +143,9 @@ type WorkflowState =
 			kitLock: string;
 			builderRunId: string;
 			builderKey: string;
+			rexWorktreePath?: string;
+			rexBranch?: string;
+			rexExitCode?: number | null;
 	  };
 
 const WorkflowDoc = defineDoc<{
@@ -330,6 +340,73 @@ function makeTracerTask(
 				const cp = task.state.checkpoint as Extract<WorkflowState, { phase: "launch" }>;
 				const builderRunId = builderRunIdFor(task.input.workflowId);
 				const builderKey = `builder/${task.input.workflowId}/1`;
+				const command: [string, ...string[]] = cfg.builderCommand ?? [
+					"claude",
+					"-p",
+					"--output-format",
+					"stream-json",
+					"--verbose",
+					specWithHint,
+				];
+
+				// Durable 1:1 Rex-hosted execution mode: runs the CLI directly in the task's
+				// persistent Rex session (`vascular-<workflowId>`) on its host worktree, then
+				// verifies the resulting commit inside a strict `--network none` heartd sandbox.
+				if (cfg.executionMode === "rex-host") {
+					const branchName = taskBranchName(task.input.workflowId);
+					const wt = materializeTaskWorktree(cfg.repoDir, branchName, cp.baseCommit);
+					const session = await ensureTaskSession(
+						{
+							runId: task.input.workflowId,
+							cwd: wt.worktreePath,
+							branch: wt.branch,
+							headSha: wt.headSha,
+							command,
+							keepOpen: true,
+							withContextPane: false,
+							rexBin: cfg.rexBin,
+						},
+						cfg.rexLauncher,
+					);
+					await pulse.emit({
+						ts: new Date().toISOString(),
+						source: "plexus",
+						kind: "rex.task_started",
+						project: cfg.project,
+						run_id: task.input.workflowId,
+						vascular_commit: vascularCommit,
+						payload: {
+							rex_session_id: session.rexSessionId,
+							rex_block_id: session.blockId,
+							rex_label: session.label,
+							worktree_path: wt.worktreePath,
+							branch: wt.branch,
+						},
+					});
+					const waited = session.blockId
+						? await waitTaskBlock(session.blockId, { rexBin: cfg.rexBin }, cfg.rexLauncher)
+						: { ended: true, alreadyClosed: false, exitCode: 0, rawPayload: null };
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: {
+								phase: "verify_and_push",
+								briefDir: cp.briefDir,
+								baseCommit: cp.baseCommit,
+								seatId: cp.seatId,
+								kitLock: cp.kitLock,
+								builderRunId,
+								builderKey,
+								rexWorktreePath: wt.worktreePath,
+								rexBranch: wt.branch,
+								rexExitCode: waited.exitCode,
+							},
+						}),
+						ctx,
+					);
+					return;
+				}
+
 				const netMode = cfg.networkMode ?? (cp.runner === "command" ? "none" : "proxy");
 				const rawSecrets = cfg.secretsOverride ?? (cp.runner === "command" ? [] : cp.secrets);
 				const profileSecrets = rawSecrets.map((s) =>
@@ -377,14 +454,6 @@ function makeTracerTask(
 					traceparent: "00-55555555555555555555555555555555-8888888888888888-01",
 					created_at: new Date().toISOString(),
 				};
-				const command: [string, ...string[]] = cfg.builderCommand ?? [
-					"claude",
-					"-p",
-					"--output-format",
-					"stream-json",
-					"--verbose",
-					specWithHint,
-				];
 				const reply = await heartd.call({
 					v: 1,
 					op: "start_run",
@@ -423,11 +492,65 @@ function makeTracerTask(
 				const cp = task.state.checkpoint as Extract<WorkflowState, { phase: "verify_and_push" }>;
 				// Checkers mount the same brief directory; they judge the code and get no log access.
 				await closeSandboxLog();
-				const sig = await runtime.readSignal(HeartdDone, cp.builderKey, ctx);
-				if (!sig || !("value" in sig)) {
-					throw new Error(`missing HeartdDone signal for ${cp.builderKey}`);
+
+				let done: {
+					status: string;
+					exit_code: number;
+					diff_patch_hash: string;
+					report_md_hash: string;
+					tokens_in: number;
+					tokens_out: number;
+					cost_usd: number;
+				};
+				let candidateCommit: string | null = null;
+				const branchName = cp.rexBranch ?? taskBranchName(task.input.workflowId);
+
+				if (cp.rexWorktreePath) {
+					const exitCode = cp.rexExitCode ?? 0;
+					done = {
+						status: exitCode === 0 ? "completed" : "failed",
+						exit_code: exitCode,
+						diff_patch_hash: "",
+						report_md_hash: "",
+						tokens_in: 0,
+						tokens_out: 0,
+						cost_usd: 0,
+					};
+					if (exitCode === 0) {
+						// Stage & commit any dirty edits in the task's Rex worktree with the Vascular-Run trailer.
+						const porcelain = gitOut(cp.rexWorktreePath, ["status", "--porcelain"]);
+						if (porcelain.length > 0) {
+							execFileSync("git", ["-C", cp.rexWorktreePath, "add", "-A"], { stdio: "pipe" });
+							execFileSync(
+								"git",
+								[
+									"-C",
+									cp.rexWorktreePath,
+									"-c",
+									"user.name=vascular-plexus",
+									"-c",
+									"user.email=plexus@vascular.invalid",
+									"commit",
+									"-q",
+									"-m",
+									`vascular: ${task.input.workflowId}\n\nVascular-Run: ${task.input.workflowId}`,
+								],
+								{ stdio: "pipe" },
+							);
+						}
+						const wtHead = gitOut(cp.rexWorktreePath, ["rev-parse", "HEAD"]);
+						if (wtHead !== cp.baseCommit) {
+							candidateCommit = wtHead;
+							done.diff_patch_hash = "rex-worktree-commit";
+						}
+					}
+				} else {
+					const sig = await runtime.readSignal(HeartdDone, cp.builderKey, ctx);
+					if (!sig || !("value" in sig)) {
+						throw new Error(`missing HeartdDone signal for ${cp.builderKey}`);
+					}
+					done = sig.value;
 				}
-				const done = sig.value;
 				if (cp.seatId) {
 					await pulse.releaseSeatSlot(cp.seatId);
 					await pulse.recordSeatUsage({
@@ -495,15 +618,16 @@ function makeTracerTask(
 					return;
 				}
 
-				const branchName = taskBranchName(task.input.workflowId);
-				const patchBytes = pulse.readArtifactBytes(done.diff_patch_hash);
-				const candidateCommit = commitPatchToTaskBranch({
-					repoDir: cfg.repoDir,
-					baseCommit: cp.baseCommit,
-					branchName,
-					runId: task.input.workflowId,
-					patchBytes,
-				});
+				if (!candidateCommit) {
+					const patchBytes = pulse.readArtifactBytes(done.diff_patch_hash);
+					candidateCommit = commitPatchToTaskBranch({
+						repoDir: cfg.repoDir,
+						baseCommit: cp.baseCommit,
+						branchName,
+						runId: task.input.workflowId,
+						patchBytes,
+					});
+				}
 
 				if (hasUncommittedProjectTomlDiff(cfg.repoDir, baseRef)) {
 					await pulse.emit({
@@ -533,6 +657,20 @@ function makeTracerTask(
 						.filter(Boolean);
 				} catch {
 					changedFiles = [];
+				}
+				if (!hasCommittedProjectToml(cfg.repoDir, baseRef)) {
+					await pulse.emit({
+						ts: new Date().toISOString(),
+						source: "plexus",
+						kind: "config.missing_vascular_toml",
+						project: cfg.project,
+						run_id: task.input.workflowId,
+						vascular_commit: vascularCommit,
+						payload: {
+							base_ref: baseRef,
+							warning: `no committed vascular.toml found on ${baseRef}; skipping repo-defined checks`,
+						},
+					});
 				}
 				const checks = filterChecksByPaths(loadChecksFromMain(cfg.repoDir, baseRef), changedFiles);
 				if (cfg.verifyCmd?.trim()) {

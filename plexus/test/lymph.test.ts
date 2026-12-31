@@ -194,3 +194,20 @@ test("verification pipeline script + parser + safe-by-default path scoping", () 
 	assert.equal(parsed.get("always"), 0);
 	assert.equal(parsed.get("web"), 1);
 });
+
+test("lymph loadChecksFromMain returns empty array when vascular.toml is not committed", () => {
+	const repo = mkdtempSync(join(tmpdir(), "vascular-lymph-no-toml-"));
+	try {
+		execFileSync("git", ["-C", repo, "init", "-b", "main"], { stdio: "ignore" });
+		execFileSync("git", ["-C", repo, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+		execFileSync("git", ["-C", repo, "config", "user.name", "Test"], { stdio: "ignore" });
+		writeFileSync(join(repo, "README.md"), "# No vascular.toml\n");
+		execFileSync("git", ["-C", repo, "add", "README.md"], { stdio: "ignore" });
+		execFileSync("git", ["-C", repo, "commit", "-m", "init"], { stdio: "ignore" });
+		// Even if an uncommitted working-tree vascular.toml exists, loadChecksFromMain must NOT load it.
+		writeFileSync(join(repo, "vascular.toml"), '[env]\ntest = ["echo", "untrusted"]\n');
+		assert.deepEqual(loadChecksFromMain(repo, "main"), []);
+	} finally {
+		rmSync(repo, { recursive: true, force: true });
+	}
+});

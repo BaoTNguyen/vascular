@@ -77,6 +77,7 @@ export class LedgerClient {
 	}
 
 	async listProposed(project: string): Promise<LedgerEntryRow[]> {
+		const isAll = !project || project === "all";
 		const res = await this.#pool.query<{
 			id: string;
 			project: string;
@@ -89,12 +90,18 @@ export class LedgerClient {
 			created_at: string;
 			decided_at: string | null;
 		}>(
-			`SELECT id::text, project, scope, title, rationale, status, author_run_id,
+			isAll
+				? `SELECT id::text, project, scope, title, rationale, status, author_run_id,
+			        supersedes_id::text, created_at::text, decided_at::text
+			 FROM "${this.#schema}".entries
+			 WHERE status = 'proposed'
+			 ORDER BY id ASC`
+				: `SELECT id::text, project, scope, title, rationale, status, author_run_id,
 			        supersedes_id::text, created_at::text, decided_at::text
 			 FROM "${this.#schema}".entries
 			 WHERE project = $1 AND status = 'proposed'
 			 ORDER BY id ASC`,
-			[project],
+			isAll ? [] : [project],
 		);
 		return res.rows.map((r) => ({
 			...r,
@@ -104,6 +111,7 @@ export class LedgerClient {
 	}
 
 	async listAccepted(project: string): Promise<LedgerEntryRow[]> {
+		const isAll = !project || project === "all";
 		const res = await this.#pool.query<{
 			id: string;
 			project: string;
@@ -116,12 +124,18 @@ export class LedgerClient {
 			created_at: string;
 			decided_at: string | null;
 		}>(
-			`SELECT id::text, project, scope, title, rationale, status, author_run_id,
+			isAll
+				? `SELECT id::text, project, scope, title, rationale, status, author_run_id,
+			        supersedes_id::text, created_at::text, decided_at::text
+			 FROM "${this.#schema}".entries
+			 WHERE status = 'accepted'
+			 ORDER BY id ASC`
+				: `SELECT id::text, project, scope, title, rationale, status, author_run_id,
 			        supersedes_id::text, created_at::text, decided_at::text
 			 FROM "${this.#schema}".entries
 			 WHERE project = $1 AND status = 'accepted'
 			 ORDER BY id ASC`,
-			[project],
+			isAll ? [] : [project],
 		);
 		return res.rows.map((r) => ({
 			...r,

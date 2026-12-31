@@ -1560,6 +1560,16 @@ export class PulseClient {
 		return res.rows;
 	}
 
+	async deleteProject(name: string): Promise<boolean> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		await this.#pool.query(`DELETE FROM "${this.#schema}".knowledge_chunks WHERE project = $1`, [name]);
+		const res = await this.#pool.query(
+			`DELETE FROM "${this.#schema}".projects WHERE name = $1 RETURNING name`,
+			[name],
+		);
+		return (res.rowCount ?? 0) > 0;
+	}
+
 	async upsertKnowledgeChunks(
 		chunks: {
 			chunkId: string;

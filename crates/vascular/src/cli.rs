@@ -137,6 +137,10 @@ pub enum Cmd {
     RepoList {
         plexus_url: String,
     },
+    RepoDisconnect {
+        name: String,
+        plexus_url: String,
+    },
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
@@ -651,6 +655,7 @@ pub async fn execute(cmd: Cmd, env: &RuntimeEnv) -> Result<String> {
             &plexus_url,
         ),
         Cmd::RepoList { plexus_url } => exec_repo_list(&plexus_url),
+        Cmd::RepoDisconnect { name, plexus_url } => exec_repo_disconnect(&name, &plexus_url),
     }
 }
 
@@ -714,6 +719,28 @@ fn parse_repo(args: &[String]) -> Result<Cmd> {
                 plexus_url,
             })
         }
+        "disconnect" | "remove" => {
+            let mut name: Option<String> = None;
+            let mut idx = 1;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--url" => plexus_url = next_arg(args, &mut idx, "--url")?,
+                    val if !val.starts_with("--") && name.is_none() => {
+                        name = Some(val.to_owned());
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "unknown repo disconnect arg: {other}"
+                        )));
+                    }
+                }
+                idx += 1;
+            }
+            let name = name.ok_or_else(|| {
+                CliError::Usage("vascular repo disconnect <name> [--url <url>]".into())
+            })?;
+            Ok(Cmd::RepoDisconnect { name, plexus_url })
+        }
         other => Err(CliError::Usage(format!("unknown repo action: {other}"))),
     }
 }
@@ -765,6 +792,26 @@ fn exec_repo_list(plexus_url: &str) -> Result<String> {
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(CliError::Usage(format!("repo list failed: {}", err.trim())));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn exec_repo_disconnect(name: &str, plexus_url: &str) -> Result<String> {
+    let url = format!(
+        "{}/api/projects/{}",
+        plexus_url.trim_end_matches('/'),
+        name
+    );
+    let out = Command::new("curl")
+        .args(["-sS", "--fail-with-body", "-X", "DELETE", &url])
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        return Err(CliError::Usage(format!(
+            "repo disconnect failed: {}",
+            err.trim()
+        )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }

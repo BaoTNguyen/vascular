@@ -388,6 +388,22 @@ async function handleRunControlRoute(
 		sendJson(res, 200, await cp.forkRun(runId, typeof body.message === "string" ? body.message : undefined));
 		return true;
 	}
+	if (action === "terminal/open") {
+		const opened = await cp.openTaskTerminal(runId, {
+			cwd: typeof body.cwd === "string" ? body.cwd : undefined,
+			withContextPane: body.with_context_pane === true,
+		});
+		sendJson(res, 200, opened);
+		return true;
+	}
+	if (action === "terminal/close") {
+		sendJson(res, 200, await cp.closeTaskTerminal(runId));
+		return true;
+	}
+	if (action === "terminal/inspect") {
+		sendJson(res, 200, await cp.inspectTaskTerminal(runId));
+		return true;
+	}
 	if (action === "handoff") {
 		const handoff = await cp.handoffToRex(runId, typeof body.cwd === "string" ? body.cwd : undefined);
 		sendJson(res, 200, handoff);
@@ -487,11 +503,16 @@ export async function startManagerServer(opts: {
 	heartbeat.unref();
 
 	async function loadCodeHealth(project: string): Promise<CodeHealthReport> {
+		const isAll = !project || project === "all";
 		const res = await opts.pool.query<{ ts: string; envelope: Record<string, unknown> }>(
-			`SELECT ts::text, envelope FROM "${schema}".events
+			isAll
+				? `SELECT ts::text, envelope FROM "${schema}".events
+			 WHERE kind = 'quality.snapshot'
+			 ORDER BY ts ASC LIMIT 60`
+				: `SELECT ts::text, envelope FROM "${schema}".events
 			 WHERE project = $1 AND kind = 'quality.snapshot'
 			 ORDER BY ts ASC LIMIT 60`,
-			[project],
+			isAll ? [] : [project],
 		);
 		const points: QualitySnapshotPoint[] = res.rows.map((row) => {
 			const payload = (row.envelope.payload ?? {}) as Record<string, unknown>;

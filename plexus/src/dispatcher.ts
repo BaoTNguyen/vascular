@@ -400,7 +400,7 @@ function defaultBuilderCommandForSeat(
 async function projectRepo(
 	opts: FactoryGoalDispatcherOptions,
 	project: string,
-): Promise<{ dir: string; registered: boolean } | { reason: string }> {
+): Promise<{ dir: string; registered: boolean; defaultBranch: string } | { reason: string }> {
 	const privateProjects = opts.routing.privateProjects ?? [];
 	const projects = await opts.pulse.listProjects();
 	const own = projects.find((p) => p.name === project);
@@ -411,7 +411,8 @@ async function projectRepo(
 	if (own && !existsSync(dir)) return { reason: `the folder registered for "${project}" is missing: ${dir}` };
 	if (!own && privateProjects.includes(project)) return { reason: `project "${project}" is private and has no registered folder; register its repo first` };
 	if (!own && sharing.length > 0) return { reason: `project "${project}" is not registered, and ${dir} belongs to "${sharing[0]}"; register its repo first` };
-	return { dir, registered: Boolean(own) };
+	const defaultBranch = own?.default_branch?.trim() || "main";
+	return { dir, registered: Boolean(own), defaultBranch };
 }
 
 /** heartd copies a sandbox's code from `<home>/mirrors/<project>` (VASCULAR_MIRRORS_DIR), so point that at the project's repo. */
@@ -439,10 +440,10 @@ async function mergeRemote(dir: string): Promise<string> {
 	return remote;
 }
 
-/** Main as the remote has it. The local copy does not move when a milestone lands, so later ones would build on old code. */
-function fetchRemoteMain(workdir: string, remote: string): string {
-	const ref = "refs/vascular/main";
-	execFileSync("git", ["-C", workdir, "fetch", "-q", "--no-tags", remote, `+refs/heads/main:${ref}`], { stdio: "pipe" });
+/** Default branch as the remote has it. The local copy does not move when a milestone lands, so later ones would build on old code. */
+function fetchRemoteMain(workdir: string, remote: string, branch = "main"): string {
+	const ref = `refs/vascular/${branch}`;
+	execFileSync("git", ["-C", workdir, "fetch", "-q", "--no-tags", remote, `+refs/heads/${branch}:${ref}`], { stdio: "pipe" });
 	return ref;
 }
 
@@ -519,7 +520,7 @@ export async function mergeOrAsk(
 		runId: offer.runId,
 		...(useLocalWorktree ? { repoDir: opts.workdir } : {}),
 		...(remote && remote !== "local" ? { remoteUrl: remote } : {}),
-		baseBranch: baseRef === "refs/vascular/main" ? "main" : baseRef,
+		baseBranch: baseRef.startsWith("refs/vascular/") ? baseRef.slice("refs/vascular/".length) : baseRef,
 		branch: offer.branch,
 		publish: effectivePublish,
 		expectedSha: offer.sha,
@@ -829,7 +830,8 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 								const logAccess = opts.routing.roles[role]?.logAccess;
 								const prompt = logAccess && logAccess.reach !== "none" ? `${fullSpec}\n\n${SANDBOX_LOG_HINT}` : fullSpec;
 								const effectiveNetworkMode = isPrivate ? "none" : opts.networkMode;
-								const mainBaseRef = pushRemote ? fetchRemoteMain(repo.dir, pushRemote) : "main";
+								const defaultBranch = repo.defaultBranch || "main";
+								const mainBaseRef = pushRemote ? fetchRemoteMain(repo.dir, pushRemote, defaultBranch) : defaultBranch;
 								const baseRef = lastCandidateCommit ?? mainBaseRef;
 								const outcome = await runTracerWorkflow({
 									workflowId,

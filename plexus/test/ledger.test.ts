@@ -31,6 +31,17 @@ test("Stage 3.4 TS ledger hides proposed entries until accepted and renders deci
 		assert.equal(accepted[0]?.id, id);
 		const mdAfter = await ledger.renderDecisionsMd("vascular");
 		assert.equal(mdAfter.includes("Keep heartd minimal TCB"), true);
+
+		// Multi-project "all" query aggregates across projects.
+		const id2 = await ledger.propose({
+			project: "jarvis-cua",
+			scope: "runtime",
+			title: "Use local tests",
+			rationale: "Keep tests deterministic.",
+		});
+		assert.equal((await ledger.listProposed("all")).length, 1);
+		await ledger.accept(id2);
+		assert.equal((await ledger.listAccepted("all")).length, 2);
 	} finally {
 		await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
 		await pool.end();

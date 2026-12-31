@@ -147,11 +147,27 @@ export function parseChecksFromProjectToml(tomlText: string): LymphCheckSpec[] {
 	return checks;
 }
 
+export function hasCommittedProjectToml(repoDir: string, ref = "main"): boolean {
+	try {
+		execFileSync("git", ["-C", repoDir, "cat-file", "-e", `${ref}:vascular.toml`], {
+			stdio: ["ignore", "ignore", "ignore"],
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Always reads check rules from the trusted base branch (default `main`),
  * never from the agent's working tree or unlanded branch.
+ * If the repo has no committed `vascular.toml` on `ref`, returns `[]` cleanly
+ * so newly connected repos without a `vascular.toml` can still run goals.
  */
 export function loadChecksFromMain(repoDir: string, ref = "main"): LymphCheckSpec[] {
+	if (!hasCommittedProjectToml(repoDir, ref)) {
+		return [];
+	}
 	const tomlText = execFileSync("git", ["-C", repoDir, "show", `${ref}:vascular.toml`], {
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
