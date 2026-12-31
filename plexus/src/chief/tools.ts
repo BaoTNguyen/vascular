@@ -1,7 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { relative, resolve as resolvePath } from "node:path";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { isIPv4 } from "node:net";
+import { homedir } from "node:os";
+import { basename, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import type pg from "pg";
 import type { CardAction, CardService, CardStatus, PreferencesService, StandingDirectionScope } from "../cards.ts";
 import type { ControlPlane } from "../control-plane.ts";
@@ -45,6 +48,7 @@ export interface ChiefToolDeps {
 	/** What the Chief may search in Pulse while working in `project`. */
 	logScope: (project: string) => LogScope;
 	privateProjects: string[];
+	homeDir?: string;
 	/** Called when a heartbeat row is addressed (moved/asked/let_wait) during a turn. */
 	onHeartbeatAction?: (info: {
 		subjectId: string;
@@ -69,6 +73,53 @@ function reqStr(args: Record<string, unknown>, key: string): string | null {
 function optStr(args: Record<string, unknown>, key: string): string | undefined {
 	const v = args[key];
 	return typeof v === "string" && v.trim() ? v.trim() : undefined;
+}
+
+const SKIP_FOLDERS = new Set(["node_modules", "target", "dist", "venv", "__pycache__"]);
+const MAX_FOLDERS = 10_000;
+const MAX_MATCHES = 20;
+
+function normalizeRepoName(name: string): string {
+	return name.toLowerCase().replace(/[ _-]+/g, "-");
+}
+
+async function isGitRepo(path: string): Promise<boolean> {
+	const marker = await lstat(join(path, ".git")).catch(() => null);
+	return !!marker && (marker.isDirectory() || marker.isFile());
+}
+
+async function findLocalRepos(home: string, query: string, registered: Set<string>) {
+	const matches: { name: string; path: string; registered: boolean }[] = [];
+	const needle = normalizeRepoName(query);
+	let visited = 0;
+
+	async function search(parent: string, depth: number): Promise<boolean> {
+		const entries = await readdir(parent, { withFileTypes: true }).catch(() => []);
+		for (const entry of entries) {
+			const { name } = entry;
+			if (!entry.isDirectory() || name.startsWith(".") || SKIP_FOLDERS.has(name)) continue;
+			const path = join(parent, name);
+			visited++;
+			const repo = await isGitRepo(path);
+			if (repo && normalizeRepoName(name).includes(needle)) {
+				matches.push({ name, path, registered: registered.has(path) });
+			}
+			if (visited >= MAX_FOLDERS || matches.length >= MAX_MATCHES) return true;
+			if (!repo && depth < 6 && await search(path, depth + 1)) return true;
+		}
+		return false;
+	}
+
+	const truncated = await search(home, 1);
+	return { matches, truncated };
+}
+
+function projectsUrl(): string {
+	const host = process.env.PLEXUS_HOST ?? "127.0.0.1";
+	const port = Number(process.env.PLEXUS_PORT ?? "8787");
+	if (["::", "::1", "[::1]"].includes(host)) return `http://[::1]:${port}/api/projects`;
+	const loopback = isIPv4(host) && host.startsWith("127.") ? host : "127.0.0.1";
+	return `http://${loopback}:${port}/api/projects`;
 }
 
 /** Every argument that names a run, goal or card. `execute` checks them all before any tool runs. */
@@ -375,6 +426,79 @@ export class ChiefToolRegistry {
 						reason: optStr(args, "reason") ?? "Set by Chief of Staff",
 					});
 					return { ok: true, data: row };
+				},
+			},
+			{
+				name: "find_local_repos",
+				description: "Find local Git repositories by folder name under the operator's home directory and check which are registered.",
+				tier: "read",
+				inputSchema: {
+					type: "object",
+					required: ["query"],
+					properties: { query: { type: "string", minLength: 1 } },
+				},
+				execute: async (args) => {
+					const query = reqStr(args, "query");
+					if (!query) return { ok: false, refusal: "find_local_repos requires a non-empty query." };
+					const projects = await deps.pulse.listProjects();
+					const registered = new Set(projects.map((p) => resolvePath(p.repo_path)));
+					return { ok: true, data: await findLocalRepos(await realpath(deps.homeDir ?? homedir()), query, registered) };
+				},
+			},
+			{
+				name: "connect_project",
+				description:
+					"Connect a local Git repository to Vascular. Connecting a project lets cloud models read its code unless it is marked private in factory.toml.",
+				tier: "asked",
+				inputSchema: {
+					type: "object",
+					required: ["path"],
+					properties: {
+						path: { type: "string", description: "Local repository path from find_local_repos." },
+						name: { type: "string", description: "Project name (defaults to the folder name)." },
+						default_branch: { type: "string" },
+						consent_ref: { type: "string", description: "Source citation if connecting from a prior card/turn." },
+					},
+				},
+				execute: async (args, ctx) => {
+					const path = reqStr(args, "path");
+					if (!path) return { ok: false, refusal: "connect_project requires a path." };
+					const consent = await consentCitation(args, ctx);
+					if (!consent) {
+						return { ok: false, refusal: "connect_project requires operator consent. Supply consent_ref or emit a decision card." };
+					}
+					const home = await realpath(deps.homeDir ?? homedir());
+					const repo = await realpath(path.startsWith("~/") ? join(home, path.slice(2)) : path).catch(() => null);
+					const rel = repo && relative(home, repo);
+					if (!repo || !rel || isAbsolute(rel) || rel.split(sep).some((part) => part.startsWith(".")) || !(await isGitRepo(repo))) {
+						return { ok: false, refusal: "Choose a Git repository inside the home directory with no hidden folders." };
+					}
+					const name = args.name === undefined ? basename(repo) : args.name;
+					if (typeof name !== "string" || !/^[A-Za-z0-9_-]+$/.test(name)) {
+						const suggestion = (typeof name === "string" && name ? name : basename(repo)).replace(/[^A-Za-z0-9_-]+/g, "-");
+						return { ok: false, refusal: `Use only letters, digits, underscores and hyphens. Try "${suggestion}".` };
+					}
+					const existing = (await deps.pulse.listProjects()).find((p) => p.name === name);
+					if (existing && resolvePath(existing.repo_path) !== repo) {
+						return { ok: false, refusal: `Project "${name}" is already registered to another path. Choose another name.` };
+					}
+					const response = await fetch(projectsUrl(), {
+						method: "POST",
+						redirect: "error",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({ repo_path: repo, name, default_branch: optStr(args, "default_branch") }),
+					});
+					if (!response.ok) {
+						const error = await response.text();
+						let message: unknown;
+						try {
+							message = asObj(JSON.parse(error)).error;
+						} catch {
+							// The route may return plain text.
+						}
+						return { ok: false, refusal: typeof message === "string" ? message : error || response.statusText };
+					}
+					return { ok: true, data: await response.json() };
 				},
 			},
 			{
