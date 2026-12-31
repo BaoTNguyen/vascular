@@ -61,6 +61,14 @@
               "additionalProperties": false
             }
           },
+          "log_reach": {
+            "description": "Whose Pulse logs this role may search: none (the default), its own project, or every project that is not private. Checkers never get log access, whatever this says.",
+            "enum": ["none", "project", "factory"]
+          },
+          "log_detail": {
+            "description": "full shows everything; facts (the default) shows only allowlisted fields such as status, file and commit, never text an agent wrote.",
+            "enum": ["full", "facts"]
+          },
           "allowed_secrets": {
             "type": "object",
             "propertyNames": { "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
@@ -82,6 +90,29 @@
               "timeout_s": { "type": "integer", "minimum": 1, "maximum": 7200 }
             },
             "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "projects": {
+      "description": "Settings for individual projects, keyed by the project name used in Pulse.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "private": {
+            "description": "Keeps this project's logs out of every other project's reach, and runs in it from searching beyond it.",
+            "type": "boolean"
+          },
+          "auto_merge": {
+            "description": "Pushes this project's finished work to its repo's origin and merges it unless it needs the user. Off when unset; a private project is never pushed.",
+            "type": "boolean"
+          },
+          "always_review": {
+            "description": "Files and folders in this project whose changes always wait for the user before merging, whatever the decision model says. Written on one line.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "pattern": "^[^/]" }
           }
         },
         "additionalProperties": false

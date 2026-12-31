@@ -22,6 +22,24 @@ fn repo_factory_toml_is_valid() {
 }
 
 #[test]
+fn log_access_settings_are_checked() {
+    let raw = std::fs::read_to_string(repo_root().join("factory.toml")).unwrap();
+    let private = format!("{raw}\n[projects.client]\nprivate = true\n");
+    parse_factory_toml(&private).expect("private project accepted");
+    let review = |v: &str| format!("{raw}\n[projects.shop]\nalways_review = {v}\n");
+    parse_factory_toml(&review("[\"src/billing/\"]")).expect("review paths accepted");
+    assert!(parse_factory_toml(&review("[\"/etc\"]")).is_err());
+    let merge = |v: &str| format!("{raw}\n[projects.shop]\nauto_merge = {v}\n");
+    parse_factory_toml(&merge("true")).expect("auto_merge accepted");
+    assert!(parse_factory_toml(&merge("\"true\"")).is_err());
+    assert!(parse_factory_toml(&review("\"src/\"")).is_err());
+    assert!(parse_factory_toml(&private.replace("private = true", "private = \"yes\"")).is_err());
+    assert!(
+        parse_factory_toml(&raw.replace("log_reach = \"none\"", "log_reach = \"all\"")).is_err()
+    );
+}
+
+#[test]
 fn repo_vascular_toml_is_valid() {
     let cfg = load_project_toml(repo_root().join("vascular.toml")).expect("vascular.toml valid");
     assert_eq!(cfg.version, 1);

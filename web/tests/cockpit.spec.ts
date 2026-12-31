@@ -703,4 +703,84 @@ test.describe('Vascular Cockpit UI', () => {
     await stopDialog.getByRole('button', { name: 'Cancel' }).click();
     await expect(stopDialog).toHaveCount(0);
   });
+
+  test('RUNNING deduplicates active goal + child builder run and opens TaskView with goal title', async ({
+    page,
+  }) => {
+    await page.route('**/api/goals', (route) =>
+      route.fulfill({
+        json: {
+          goals: [
+            {
+              goal_id: 'goal-4b5f3b6f',
+              project: 'vascular',
+              spec: 'Two small changes to the Vascular web cockpit.\n\nDetails here.',
+              status: 'running',
+              plan_card: { planId: 'plan-1', decisions: [] },
+            },
+          ],
+        },
+      })
+    );
+    await page.route('**/api/runs', (route) =>
+      route.fulfill({
+        json: {
+          runs: [
+            {
+              run_id: 'bld-goal-4b5f3b6f-m1-r3-a1',
+              idempotency_key: 'builder/goal-4b5f3b6f/m1/r3/a1',
+              project: 'vascular',
+              seat_id: 'codex-high',
+              model: 'gpt-6.3-astra',
+              status: 'running',
+              tokens_in: 1200,
+              tokens_out: 300,
+              cost_usd: 0.04,
+            },
+          ],
+        },
+      })
+    );
+    await page.route('**/api/runs/bld-goal-4b5f3b6f-m1-r3-a1', (route) =>
+      route.fulfill({
+        json: {
+          run: {
+            run_id: 'bld-goal-4b5f3b6f-m1-r3-a1',
+            idempotency_key: 'builder/goal-4b5f3b6f/m1/r3/a1',
+            project: 'vascular',
+            seat_id: 'codex-high',
+            model: 'gpt-6.3-astra',
+            status: 'running',
+            tokens_in: 1200,
+            tokens_out: 300,
+            cost_usd: 0.04,
+          },
+          events: [],
+          verdicts: [],
+        },
+      })
+    );
+    await page.route('**/api/runs/bld-goal-4b5f3b6f-m1-r3-a1/queue', (route) =>
+      route.fulfill({ json: { items: [] } })
+    );
+    await page.route('**/api/cards', (route) => route.fulfill({ json: { cards: [] } }));
+
+    await page.goto('/?view=chief&theme=day');
+
+    const rail = page.locator('aside');
+    const runningBtn = rail.getByRole('button', { name: /Running/ });
+    // Count is 1 (deduplicated), NOT 2!
+    await expect(runningBtn).toContainText('1');
+    await runningBtn.click();
+
+    // Displays parent Goal's human title, NOT raw "Builder/goal 4b5f3b6f..."
+    const itemBtn = rail.getByRole('button', { name: /Two small changes to the Vascular web cockpit/ });
+    await expect(itemBtn).toBeVisible();
+    await expect(rail.getByText(/Builder\/goal/i)).toHaveCount(0);
+
+    // Clicking opens TaskView with the human Goal title
+    await itemBtn.click();
+    await expect(page.getByRole('heading', { name: 'Two small changes to the Vascular web cockpit.' })).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/running-deduplicated-task.png` });
+  });
 });

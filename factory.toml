@@ -10,25 +10,25 @@ default_image = "vascular-dev:0"
 vendor = "agy"
 cli_version = "1.5.25"
 max_concurrency = 10
-model = "gemini-4-neon-high"
+model = "gemini-4-neon"
 
 [seats.agy-carbon]
 vendor = "agy"
 cli_version = "1.5.25"
 max_concurrency = 6
-model = "gemini-4-carbon-high"
+model = "gemini-4-carbon"
 
 [seats.agy-hydrogen]
 vendor = "agy"
 cli_version = "1.5.25"
 max_concurrency = 10
-model = "gemini-4-hydrogen-high"
+model = "gemini-4-hydrogen"
 
 [seats.codex-high]
 vendor = "codex"
-cli_version = "0.172.0"
+cli_version = "0.180.0"
 max_concurrency = 6
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 
 [seats.codex-primary]
 vendor = "codex"
@@ -38,9 +38,9 @@ model = "gpt-6.2-sol"
 
 [seats.claude-high]
 vendor = "claude-code"
-cli_version = "2.1.340"
+cli_version = "2.1.358"
 max_concurrency = 6
-model = "claude-opus-5-5"
+model = "claude-opus-5-6"
 
 [seats.claude-primary]
 vendor = "claude-code"
@@ -48,27 +48,40 @@ cli_version = "2.1.340"
 max_concurrency = 10
 model = "claude-sonnet-5-5"
 
-[seats.local-default]
+[seats.local]
 vendor = "local"
 cli_version = "1.0.0"
 max_concurrency = 2
 model = "qwen4-35b-a3b"
 endpoint = "http://127.0.0.1:8001/v1"
 
-[seats.local-heavy]
-vendor = "local"
-cli_version = "1.0.0"
-max_concurrency = 1
-model = "qwen3.8-27b"
-endpoint = "http://127.0.0.1:8001/v1"
+# Pulse log access per role. log_reach: none | project | factory (every project not marked private).
+# log_detail: full | facts (statuses, files and commits, no text written by agents). Unset means none.
+# Keep a project's logs out of the factory view, and its runs inside their own project:
+# [projects.client-name]
+# private = true
+
+# Finished work merges by itself unless it reaches far or touches something vital (plexus/src/blast-radius.ts).
+# Migrations, contracts, sign-in, secrets, payments, production setup and CI always wait for you, in every project.
+# auto_merge = true pushes finished work to the repo's own `origin` and merges it by the rules above. Off unless set.
+# Private projects are never pushed.
+# always_review adds this project's own fundamental parts. Keep it on one line.
+[projects.vascular]
+auto_merge = true
+always_review = ["crates/heartd/", "crates/policy/", "crates/pulse/", "plexus/src/blast-radius.ts", "plexus/src/dispatcher.ts", "plexus/src/land.ts", "plexus/src/forge.ts", "plexus/src/workflow.ts", "plexus/src/lymph.ts", "plexus/src/ledger.ts", "plexus/src/project-view.ts", "plexus/src/self-update.ts", "scripts/supervise-plexus.sh"]
 
 # Tier 0: Single Main Agent ("Chief of Staff" — inner-loop planning, steering, handoff)
+# Antigravity seats are reserved strictly for unmodified worker subagents (`agy acp` in heartd).
 [roles.chief]
-fallback_chain = ["claude-high", "codex-high"]
+log_reach = "factory"
+log_detail = "full"
+fallback_chain = ["claude-high", "codex-high", "local"]
 allow_network = true
 allowed_network = [
   { host = "api.anthropic.com", port = 443 },
   { host = "api.openai.com", port = 443 },
+  { host = "chatgpt.com", port = 443 },
+  { host = "generativelanguage.googleapis.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
 
@@ -84,17 +97,22 @@ disk_mb = 2048
 nofile = 2048
 timeout_s = 1800
 
-# Tier 1: High-end inner-loop architecture, deep refactors, hard debugging (Codex High -> Claude Primary)
+# Tier 1: High-end inner-loop architecture, deep refactors, hard debugging (NEON -> Codex High -> Claude Primary)
 [roles.builder-high]
-fallback_chain = ["codex-high", "claude-primary"]
+log_reach = "project"
+log_detail = "full"
+fallback_chain = ["codex-high", "claude-primary", "agy-neon"]
 allow_network = true
 allowed_network = [
+  { host = "generativelanguage.googleapis.com", port = 443 },
   { host = "api.openai.com", port = 443 },
+  { host = "chatgpt.com", port = 443 },
   { host = "api.anthropic.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
 
 [roles.builder-high.allowed_secrets]
+agy-seat = "file"
 codex-seat = "file"
 claude-seat = "file"
 
@@ -106,17 +124,22 @@ disk_mb = 2048
 nofile = 2048
 timeout_s = 1800
 
-# Tier 2: Low-to-medium inner-loop execution (Codex + Claude Code + Local Heavy)
+# Tier 2: Low-to-medium inner-loop execution (NEON + Codex + Claude Code + Local)
 [roles.builder-mid]
-fallback_chain = ["codex-primary", "claude-primary", "local-heavy"]
+log_reach = "project"
+log_detail = "full"
+fallback_chain = ["codex-primary", "claude-primary", "agy-neon", "local"]
 allow_network = true
 allowed_network = [
+  { host = "generativelanguage.googleapis.com", port = 443 },
   { host = "api.openai.com", port = 443 },
+  { host = "chatgpt.com", port = 443 },
   { host = "api.anthropic.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
 
 [roles.builder-mid.allowed_secrets]
+agy-seat = "file"
 codex-seat = "file"
 claude-seat = "file"
 
@@ -128,17 +151,22 @@ disk_mb = 2048
 nofile = 2048
 timeout_s = 1800
 
-# Tier 3: Low-end & background inner-loop tasks (Local dual-3090 always-on default -> Codex/Claude fallback)
+# Tier 3: Low-end & background inner-loop tasks (Codex/NEON/Claude -> Local fallback; private projects pin to local)
 [roles.builder-low]
-fallback_chain = ["local-default", "codex-primary", "claude-primary"]
+log_reach = "project"
+log_detail = "full"
+fallback_chain = ["codex-primary", "agy-neon", "claude-primary", "local"]
 allow_network = true
 allowed_network = [
+  { host = "generativelanguage.googleapis.com", port = 443 },
   { host = "api.openai.com", port = 443 },
+  { host = "chatgpt.com", port = 443 },
   { host = "api.anthropic.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
 
 [roles.builder-low.allowed_secrets]
+agy-seat = "file"
 codex-seat = "file"
 claude-seat = "file"
 
@@ -152,10 +180,13 @@ timeout_s = 1200
 
 # Backwards-compatible default builder alias (inner loop: Codex + Claude + Local)
 [roles.builder]
-fallback_chain = ["codex-primary", "claude-primary", "local-heavy"]
+log_reach = "project"
+log_detail = "full"
+fallback_chain = ["codex-primary", "claude-primary", "local"]
 allow_network = true
 allowed_network = [
   { host = "api.openai.com", port = 443 },
+  { host = "chatgpt.com", port = 443 },
   { host = "api.anthropic.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
@@ -174,10 +205,13 @@ timeout_s = 1800
 
 # Cross-family independent inner-loop code reviewer (Codex <-> Claude)
 [roles.reviewer]
+log_reach = "project"
+log_detail = "facts"
 fallback_chain = ["codex-high", "claude-primary"]
 allow_network = true
 allowed_network = [
   { host = "api.openai.com", port = 443 },
+  { host = "chatgpt.com", port = 443 },
   { host = "api.anthropic.com", port = 443 },
 ]
 allowed_writable_paths = ["/work", "/vascular/out"]
@@ -196,6 +230,8 @@ timeout_s = 900
 
 # Outer Loop: Important factory-level improvements, harness/evals optimization, high-leverage upgrades
 [roles.outer-loop]
+log_reach = "factory"
+log_detail = "full"
 fallback_chain = ["agy-carbon", "agy-neon", "agy-hydrogen"]
 allow_network = true
 allowed_network = [
@@ -215,6 +251,7 @@ nofile = 2048
 timeout_s = 1800
 
 [roles.checker]
+log_reach = "none"
 fallback_chain = ["command"]
 allow_network = false
 allowed_network = []

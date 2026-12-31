@@ -1,6 +1,7 @@
-import { execFile } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type pg from "pg";
-import { resolveExecutableOnPath } from "./editors.ts";
 
 export interface ModelRateCard {
 	model: string;
@@ -23,7 +24,7 @@ export const MODEL_API_RATES: readonly ModelRateCard[] = [
 	{ model: "claude-sonnet-5-5", seatHint: "claude-primary", inRatePerM: 2.0, cachedRatePerM: 0.1, outRatePerM: 10.0, localFree: false },
 	{ model: "claude-opus-5-5", seatHint: "claude-high", inRatePerM: 15.0, cachedRatePerM: 1.5, outRatePerM: 75.0, localFree: false },
 	{ model: "gemini-4-hydrogen", seatHint: "agy-hydrogen", inRatePerM: 1.5, cachedRatePerM: 0.075, outRatePerM: 7.5, localFree: false },
-	{ model: "qwen4-35b-a3b", seatHint: "local-default", inRatePerM: 0, cachedRatePerM: 0, outRatePerM: 0, localFree: true },
+	{ model: "qwen4-35b-a3b", seatHint: "local", inRatePerM: 0, cachedRatePerM: 0, outRatePerM: 0, localFree: true },
 ];
 
 export function findRateCard(seatOrModel: string): ModelRateCard {
@@ -295,131 +296,274 @@ export interface SeatQuotaRow {
 }
 
 let quotaCache: { at: number; rows: SeatQuotaRow[] } | null = null;
+let claudeLastPoll: { at: number; row: SeatQuotaRow } | null = null;
+let claudeRateLimitUntil = 0;
 
-interface CodexBarProviderSpec {
-	id: string;
-	label: string;
-	sources: readonly (string | null)[];
-}
+const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
+const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+const CLAUDE_MIN_POLL_MS = 5 * 60 * 1000;
 
-function summarizeCodexBarError(message: string): string {
-	const low = message.toLowerCase();
-	if (low.includes("language server not detected")) return "launch Antigravity IDE";
-	if (low.includes("not logged in") || low.includes("auth not found")) return "not logged in";
-	if (low.includes("only supported on macos")) return "macOS web only";
-	const clean = message.replace(/^error:\s*/i, "").trim();
-	return clean.length > 36 ? `${clean.slice(0, 33)}...` : clean || "session inactive";
-}
-
-function execCodexBarOnce(
-	bin: string,
-	providerId: string,
-	source: string | null,
-): Promise<{ ok: boolean; remainingPct: number | null; resetsIn: string | null; note?: string }> {
-	const args = ["usage", "--provider", providerId, "--json-only"];
-	if (source) args.push("--source", source);
-	return new Promise((resolve) => {
-		execFile(bin, args, { timeout: 10_000, maxBuffer: 1024 * 1024 }, (_err, stdout) => {
-			const raw = stdout.trim();
-			if (!raw) {
-				resolve({ ok: false, remainingPct: null, resetsIn: null, note: "session inactive" });
-				return;
-			}
-			try {
-				const doc = JSON.parse(raw);
-				const entry = (Array.isArray(doc) ? doc[0] : doc) as Record<string, unknown> | undefined;
-				const errObj = entry?.error as Record<string, unknown> | undefined;
-				const errMsg = typeof errObj?.message === "string" ? errObj.message : null;
-				const usage = (entry?.usage ?? {}) as Record<string, unknown>;
-				const bucket = ((usage.primary ?? usage.secondary) ?? {}) as Record<string, unknown>;
-				const usedPct = typeof bucket.usedPercent === "number" ? bucket.usedPercent : null;
-				if (usedPct === null) {
-					resolve({
-						ok: false,
-						remainingPct: null,
-						resetsIn: null,
-						note: errMsg ? summarizeCodexBarError(errMsg) : "session inactive",
-					});
-					return;
-				}
-				const remainingPct = Math.max(0, Math.min(100, Math.round(100 - usedPct)));
-				const resetsIn =
-					typeof bucket.resetDescription === "string"
-						? bucket.resetDescription
-						: typeof bucket.resetsAt === "string"
-							? bucket.resetsAt
-							: null;
-				resolve({ ok: true, remainingPct, resetsIn });
-			} catch {
-				resolve({ ok: false, remainingPct: null, resetsIn: null, note: "parse unavailable" });
-			}
-		});
+function formatResetTime(resetsAt: string | number | null | undefined): string | null {
+	if (resetsAt === null || resetsAt === undefined) return null;
+	let ms: number;
+	if (typeof resetsAt === "number") {
+		ms = resetsAt > 1e12 ? resetsAt : resetsAt * 1000;
+	} else {
+		const parsed = Date.parse(resetsAt);
+		if (!Number.isFinite(parsed)) return resetsAt;
+		ms = parsed;
+	}
+	const d = new Date(ms);
+	const now = new Date();
+	const sameDay =
+		d.getFullYear() === now.getFullYear() &&
+		d.getMonth() === now.getMonth() &&
+		d.getDate() === now.getDate();
+	if (sameDay) {
+		return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+	}
+	return d.toLocaleString([], {
+		month: "short",
+		day: "numeric",
+		hour: "numeric",
+		minute: "2-digit",
 	});
 }
 
-async function pollSingleProvider(bin: string, provider: CodexBarProviderSpec): Promise<SeatQuotaRow> {
-	let lastNote = "session inactive";
-	for (const source of provider.sources) {
-		const res = await execCodexBarOnce(bin, provider.id, source);
-		if (res.ok && res.remainingPct !== null) {
-			return {
-				provider: provider.id,
-				label: provider.label,
-				remainingPct: res.remainingPct,
-				resetsIn: res.resetsIn,
-				available: true,
-			};
-		}
-		if (res.note && lastNote === "session inactive") {
-			lastNote = res.note;
-		}
+function readJsonFileSafe(path: string): Record<string, unknown> | null {
+	if (!existsSync(path)) return null;
+	try {
+		const parsed = JSON.parse(readFileSync(path, "utf8"));
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: null;
+	} catch {
+		return null;
 	}
+}
+
+export function extractChatGptAccountId(jwt: string): string | null {
+	const parts = jwt.split(".");
+	if (parts.length !== 3 || !parts[1]) return null;
+	try {
+		const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<
+			string,
+			unknown
+		>;
+		const claim = payload["https://api.openai.com/auth"] as Record<string, unknown> | undefined;
+		return typeof claim?.chatgpt_account_id === "string" ? claim.chatgpt_account_id : null;
+	} catch {
+		return null;
+	}
+}
+
+export function parseNativeClaudeUsage(doc: unknown): SeatQuotaRow {
+	const root = doc && typeof doc === "object" ? (doc as Record<string, unknown>) : null;
+	if (!root) {
+		return { provider: "claude", label: "Claude", remainingPct: null, resetsIn: null, available: false, note: "unreadable response" };
+	}
+	const fiveHour = root.five_hour as Record<string, unknown> | undefined;
+	const sevenDay = root.seven_day as Record<string, unknown> | undefined;
+	const slot =
+		(fiveHour && typeof fiveHour.utilization === "number" ? fiveHour : null) ??
+		(sevenDay && typeof sevenDay.utilization === "number" ? sevenDay : null);
+	if (!slot || typeof slot.utilization !== "number") {
+		return { provider: "claude", label: "Claude", remainingPct: null, resetsIn: null, available: false, note: "no active window" };
+	}
+	const usedPct = slot.utilization <= 1 ? slot.utilization * 100 : slot.utilization;
+	const remainingPct = Math.max(0, Math.min(100, Math.round(100 - usedPct)));
+	const resetsIn = formatResetTime(typeof slot.resets_at === "string" ? slot.resets_at : null);
+	return { provider: "claude", label: "Claude", remainingPct, resetsIn, available: true };
+}
+
+export function parseNativeCodexUsage(doc: unknown): SeatQuotaRow {
+	const root = doc && typeof doc === "object" ? (doc as Record<string, unknown>) : null;
+	if (!root) {
+		return { provider: "codex", label: "Codex", remainingPct: null, resetsIn: null, available: false, note: "unreadable response" };
+	}
+	const rate = (root.rate_limit ?? root.rateLimit ?? root) as Record<string, unknown>;
+	const primary = (rate.primary_window ?? rate.primaryWindow) as Record<string, unknown> | undefined;
+	const secondary = (rate.secondary_window ?? rate.secondaryWindow) as Record<string, unknown> | undefined;
+	const slot = primary ?? secondary;
+	const rawUsed =
+		typeof slot?.used_percent === "number"
+			? slot.used_percent
+			: typeof slot?.usedPercent === "number"
+				? slot.usedPercent
+				: null;
+	if (rawUsed === null) {
+		return { provider: "codex", label: "Codex", remainingPct: null, resetsIn: null, available: false, note: "no active window" };
+	}
+	const remainingPct = Math.max(0, Math.min(100, Math.round(100 - rawUsed)));
+	const resetVal =
+		typeof slot?.reset_at === "number"
+			? slot.reset_at
+			: typeof slot?.reset_after_seconds === "number"
+				? Math.floor(Date.now() / 1000) + slot.reset_after_seconds
+				: null;
 	return {
-		provider: provider.id,
-		label: provider.label,
-		remainingPct: null,
-		resetsIn: null,
-		available: false,
-		note: lastNote,
+		provider: "codex",
+		label: "Codex",
+		remainingPct,
+		resetsIn: formatResetTime(resetVal),
+		available: true,
 	};
 }
 
+async function fetchNativeClaudeQuota(): Promise<SeatQuotaRow> {
+	const now = Date.now();
+	if (now < claudeRateLimitUntil && claudeLastPoll) {
+		return { ...claudeLastPoll.row, note: "rate limited (cached)" };
+	}
+	if (claudeLastPoll && now - claudeLastPoll.at < CLAUDE_MIN_POLL_MS) {
+		return claudeLastPoll.row;
+	}
+	const creds = readJsonFileSafe(join(homedir(), ".claude", ".credentials.json"));
+	const oauth = creds?.claudeAiOauth as Record<string, unknown> | undefined;
+	const token =
+		(typeof oauth?.accessToken === "string" && oauth.accessToken) ||
+		(typeof creds?.accessToken === "string" && creds.accessToken) ||
+		(typeof creds?.access_token === "string" && creds.access_token) ||
+		null;
+	if (!token) {
+		return { provider: "claude", label: "Claude", remainingPct: null, resetsIn: null, available: false, note: "not signed in" };
+	}
+	const ctrl = new AbortController();
+	const timer = setTimeout(() => ctrl.abort(), 5_000);
+	try {
+		const res = await fetch(CLAUDE_USAGE_URL, {
+			headers: {
+				authorization: `Bearer ${token}`,
+				"anthropic-beta": "oauth-2025-04-20",
+				accept: "application/json",
+			},
+			signal: ctrl.signal,
+		});
+		if (res.status === 429) {
+			const retryAfter = Number(res.headers.get("retry-after") ?? "600");
+			const waitMs = Math.max(10 * 60 * 1000, Math.min(24 * 60 * 60 * 1000, (Number.isFinite(retryAfter) ? retryAfter : 600) * 1000));
+			claudeRateLimitUntil = Date.now() + waitMs;
+			return claudeLastPoll?.row ?? { provider: "claude", label: "Claude", remainingPct: null, resetsIn: null, available: false, note: "rate limited" };
+		}
+		if (res.status === 401) {
+			return { provider: "claude", label: "Claude", remainingPct: null, resetsIn: null, available: false, note: "sign in required" };
+		}
+		if (!res.ok) {
+			return claudeLastPoll?.row ?? { provider: "claude", label: "Claude", remainingPct: null, resetsIn: null, available: false, note: `HTTP ${res.status}` };
+		}
+		const row = parseNativeClaudeUsage(await res.json());
+		claudeLastPoll = { at: Date.now(), row };
+		return row;
+	} catch {
+		return claudeLastPoll?.row ?? { provider: "claude", label: "Claude", remainingPct: null, resetsIn: null, available: false, note: "unavailable" };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function fetchNativeCodexQuota(): Promise<SeatQuotaRow> {
+	const auth = readJsonFileSafe(join(homedir(), ".codex", "auth.json"));
+	const tokens = auth?.tokens as Record<string, unknown> | undefined;
+	const token =
+		(typeof tokens?.access_token === "string" && tokens.access_token) ||
+		(typeof auth?.access_token === "string" && auth.access_token) ||
+		null;
+	if (!token) {
+		return { provider: "codex", label: "Codex", remainingPct: null, resetsIn: null, available: false, note: "not signed in" };
+	}
+	const accountId =
+		(typeof tokens?.account_id === "string" && tokens.account_id) ||
+		extractChatGptAccountId(token);
+	const headers: Record<string, string> = {
+		authorization: `Bearer ${token}`,
+		accept: "application/json",
+	};
+	if (accountId) headers["ChatGPT-Account-Id"] = accountId;
+
+	const ctrl = new AbortController();
+	const timer = setTimeout(() => ctrl.abort(), 5_000);
+	try {
+		const res = await fetch(CODEX_USAGE_URL, { headers, signal: ctrl.signal });
+		if (res.status === 401) {
+			return { provider: "codex", label: "Codex", remainingPct: null, resetsIn: null, available: false, note: "sign in required" };
+		}
+		if (!res.ok) {
+			return { provider: "codex", label: "Codex", remainingPct: null, resetsIn: null, available: false, note: `HTTP ${res.status}` };
+		}
+		return parseNativeCodexUsage(await res.json());
+	} catch {
+		return { provider: "codex", label: "Codex", remainingPct: null, resetsIn: null, available: false, note: "unavailable" };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /**
- * Polls live cloud-seat quotas via `codexbar usage --provider <id> --json-only` in parallel
- * with per-provider Linux-compatible source fallbacks and a 30s cache.
- * Local models are strictly excluded since they have zero quota limits.
+ * Native zero-dependency quota sensor (replaces external `codexbar` binary):
+ * - Claude: direct Anthropic OAuth usage endpoint (5m min interval + 429 backoff)
+ * - Codex: direct ChatGPT wham/usage endpoint
+ * - Antigravity: honest unpolled status (tracked per session, never fake 0%)
  */
-export async function pollCodexBarQuotas(binOverride?: string): Promise<SeatQuotaRow[]> {
-	if (!binOverride && quotaCache && Date.now() - quotaCache.at < 30_000) {
-		return quotaCache.rows;
-	}
-	const bin =
-		binOverride ??
-		resolveExecutableOnPath("codexbar") ??
-		resolveExecutableOnPath("/home/linuxbrew/.linuxbrew/bin/codexbar") ??
-		resolveExecutableOnPath("/opt/homebrew/bin/codexbar");
+let quotaRefreshInFlight: Promise<SeatQuotaRow[]> | null = null;
+let quotaPollerTimer: ReturnType<typeof setInterval> | null = null;
 
-	const providers: CodexBarProviderSpec[] = [
-		{ id: "antigravity", label: "Antigravity", sources: [null, "oauth"] },
-		{ id: "codex", label: "Codex", sources: [null, "cli"] },
-		{ id: "claude", label: "Claude", sources: ["oauth", "cli"] },
-	];
-
-	if (!bin) {
-		return providers.map((p) => ({
-			provider: p.id,
-			label: p.label,
-			remainingPct: null,
-			resetsIn: null,
-			available: false,
-			note: "codexbar not installed",
-		}));
-	}
-
-	const rows = await Promise.all(providers.map((p) => pollSingleProvider(bin, p)));
-	if (!binOverride) quotaCache = { at: Date.now(), rows };
+async function fetchQuotasFresh(): Promise<SeatQuotaRow[]> {
+	const [codex, claude] = await Promise.all([fetchNativeCodexQuota(), fetchNativeClaudeQuota()]);
+	const antigravity: SeatQuotaRow = {
+		provider: "antigravity",
+		label: "Antigravity",
+		remainingPct: null,
+		resetsIn: null,
+		available: false,
+		note: "tracked per session",
+	};
+	const rows = [antigravity, codex, claude];
+	quotaCache = { at: Date.now(), rows };
 	return rows;
 }
+
+/**
+ * Starts a non-blocking background quota poller (every 60s) so `/api/quotas`
+ * answers in <1ms from warm cache instead of blocking UI requests.
+ */
+export function startQuotaPoller(intervalMs = 60_000): () => void {
+	if (quotaPollerTimer) return () => stopQuotaPoller();
+	void pollCodexBarQuotas();
+	quotaPollerTimer = setInterval(() => {
+		void fetchQuotasFresh().catch(() => {});
+	}, intervalMs);
+	quotaPollerTimer.unref?.();
+	return () => stopQuotaPoller();
+}
+
+export function stopQuotaPoller(): void {
+	if (quotaPollerTimer) {
+		clearInterval(quotaPollerTimer);
+		quotaPollerTimer = null;
+	}
+}
+
+export async function pollNativeQuotas(): Promise<SeatQuotaRow[]> {
+	if (quotaCache) {
+		if (Date.now() - quotaCache.at >= 30_000 && !quotaRefreshInFlight) {
+			quotaRefreshInFlight = fetchQuotasFresh()
+				.catch(() => quotaCache?.rows ?? [])
+				.finally(() => {
+					quotaRefreshInFlight = null;
+				});
+		}
+		return quotaCache.rows;
+	}
+	if (!quotaRefreshInFlight) {
+		quotaRefreshInFlight = fetchQuotasFresh().finally(() => {
+			quotaRefreshInFlight = null;
+		});
+	}
+	return quotaRefreshInFlight;
+}
+
+/** Backwards-compatible alias for `pollNativeQuotas` (no longer invokes codexbar). */
+export const pollCodexBarQuotas = pollNativeQuotas;
 
 export interface RiskGateInput {
 	touchedFiles: string[];

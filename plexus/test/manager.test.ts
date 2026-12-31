@@ -68,7 +68,7 @@ test("Stage 3.7 manager serves Code Health drift trends, liveness stall detectio
 		assert.equal(health.driftBadge.nonBlocking, true);
 		assert.ok(health.driftBadge.reasons.length >= 1);
 
-		const html = await (await fetch(`${srv.url}/?project=vascular`)).text();
+		const html = await (await fetch(`${srv.url}/legacy?project=vascular`)).text();
 		assert.match(html, /data-drift="yellow"/);
 		assert.match(html, /<svg/);
 

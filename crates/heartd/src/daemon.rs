@@ -40,6 +40,8 @@ pub struct HeartdConfig {
     pub mirrors_dir: Option<PathBuf>,
     pub seats_dir: Option<PathBuf>,
     pub claude_bin: Option<PathBuf>,
+    pub codex_bin: Option<PathBuf>,
+    pub agy_bin: Option<PathBuf>,
     pub vascular_bin: Option<PathBuf>,
 }
 
@@ -321,11 +323,11 @@ impl HeartdDaemon {
         drop(active);
 
         let seat_cred_file = req.seat_id.as_ref().and_then(|sid| {
-            self.cfg
-                .seats_dir
-                .as_ref()
-                .map(|d| d.join(sid.as_str()).join(".credentials.json"))
-                .filter(|p| p.exists())
+            let base = self.cfg.seats_dir.as_ref()?.join(sid.as_str());
+            [".credentials.json", "auth.json"]
+                .into_iter()
+                .map(|name| base.join(name))
+                .find(|p| p.exists())
         });
         let mirror_dir = self.resolve_mirror_dir(manifest.project.as_str());
         let launch = SandboxLaunch {
@@ -338,6 +340,8 @@ impl HeartdDaemon {
             mirror_dir,
             seat_cred_file,
             claude_bin: self.cfg.claude_bin.clone(),
+            codex_bin: self.cfg.codex_bin.clone(),
+            agy_bin: self.cfg.agy_bin.clone(),
             vascular_bin: self.cfg.vascular_bin.clone(),
             command: req.command,
             scratch_root: self.cfg.home.join("scratch"),
@@ -561,6 +565,8 @@ impl HeartdDaemon {
             mirror_dir,
             seat_cred_file,
             claude_bin: self.cfg.claude_bin.clone(),
+            codex_bin: self.cfg.codex_bin.clone(),
+            agy_bin: self.cfg.agy_bin.clone(),
             vascular_bin: self.cfg.vascular_bin.clone(),
             command: resume_cmd.clone(),
             scratch_root: self.cfg.home.join("scratch"),
@@ -727,17 +733,20 @@ fn build_resume_launch_specs(
         "claude-code" => (
             "proxy",
             json!([{ "host": "api.anthropic.com", "port": 443 }]),
-            json!(["claude-seat"]),
+            json!([{ "name": "claude-seat", "via": "file" }]),
         ),
         "codex" => (
             "proxy",
-            json!([{ "host": "api.openai.com", "port": 443 }]),
-            json!(["codex-seat"]),
+            json!([
+                { "host": "api.openai.com", "port": 443 },
+                { "host": "chatgpt.com", "port": 443 }
+            ]),
+            json!([{ "name": "codex-seat", "via": "file" }]),
         ),
         "agy" => (
             "proxy",
             json!([{ "host": "generativelanguage.googleapis.com", "port": 443 }]),
-            json!(["agy-seat"]),
+            json!([{ "name": "agy-seat", "via": "file" }]),
         ),
         _ => ("none", json!([]), json!([])),
     };
@@ -829,6 +838,7 @@ fn handle_resolve_policy(rp: ResolvePolicy) -> String {
     if allow_net {
         allowed_secrets.insert("claude-seat".to_owned(), SecretDelivery::File);
         allowed_secrets.insert("codex-seat".to_owned(), SecretDelivery::File);
+        allowed_secrets.insert("agy-seat".to_owned(), SecretDelivery::File);
     }
     let ceiling = RoleCeiling {
         allow_network: allow_net,
@@ -840,6 +850,14 @@ fn handle_resolve_policy(rp: ResolvePolicy) -> String {
                 },
                 HostPort {
                     host: "api.openai.com".into(),
+                    port: 443,
+                },
+                HostPort {
+                    host: "chatgpt.com".into(),
+                    port: 443,
+                },
+                HostPort {
+                    host: "generativelanguage.googleapis.com".into(),
                     port: 443,
                 },
             ]

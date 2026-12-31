@@ -8,25 +8,15 @@
     MessageSquareWarning,
   } from '@lucide/svelte';
   import { cockpit } from '../store.svelte';
-  import type { GoalRow, RunRow, UnifiedAttentionItem } from '../types';
-  import { humanStatus } from '../vocabulary';
+  import type { UnifiedAttentionItem } from '../types';
 
   let reviewOpen = $state(true);
-
-  function isRexOwned(run: RunRow): boolean {
-    return Boolean(run.writer_owner?.includes('rex'));
-  }
-
-  function isRunning(status: string): boolean {
-    return status === 'running' || status === 'queued';
-  }
 
   let attentionItems = $derived(cockpit.attentionItems);
   let reviewCount = $derived(attentionItems.length);
   let totalGlobalReview = $derived(cockpit.globalAttentionCount);
-  let runningRuns = $derived(cockpit.filteredRuns.filter((r) => isRunning(r.status) && !isRexOwned(r)));
-  let runningGoals = $derived(cockpit.runningGoals);
-  let runningCount = $derived(runningRuns.length + runningGoals.length);
+  let runningItems = $derived(cockpit.runningItems);
+  let runningCount = $derived(runningItems.length);
 
   function badgeClass(tone: UnifiedAttentionItem['badgeTone']): string {
     if (tone === 'rex') return 'bg-[var(--rex-soft)] text-[var(--rex)]';
@@ -43,36 +33,13 @@
     if (tone === 'accent') return 'text-[var(--accent)]';
     return 'text-[var(--text-muted)]';
   }
-
-  function goalLabel(goal: GoalRow): string {
-    const firstLine = (goal.spec ?? '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find((l) => l.length > 0);
-    return firstLine || goal.goal_id;
-  }
-
-  function runLabel(run: RunRow): string {
-    if (run.title) return run.title;
-    if (run.idempotency_key) {
-      return run.idempotency_key
-        .replace(/^goal[-_]/, '')
-        .replace(/[-_]+/g, ' ')
-        .replace(/^\w/, (c) => c.toUpperCase());
-    }
-    return run.run_id.slice(0, 12);
-  }
-
-  function runModel(run: RunRow): string {
-    return cockpit.formatSeatLabel(run.seat_id, run.model);
-  }
 </script>
 
 <aside
   class="flex flex-col h-full w-full border-r border-[var(--border)] bg-[var(--bg-rail)] select-none"
 >
   <!-- Minimal brand header (no redundant project label; top-center bar owns project scope) -->
-  <div class="h-12 px-4 border-b border-[var(--border)] shrink-0 flex items-center gap-2">
+  <div class="h-12 px-4 shrink-0 flex items-center gap-2">
     <span class="h-2 w-2 rounded-full bg-[var(--accent)] shrink-0"></span>
     <span class="text-sm font-semibold tracking-tight text-[var(--text-strong)]">Vascular</span>
   </div>
@@ -106,37 +73,25 @@
               No active background tasks.
             </div>
           {:else}
-            {#each runningGoals as goal (goal.goal_id)}
+            {#each runningItems as item (item.id)}
+              {@const selected =
+                item.runId != null && cockpit.view === 'task' && cockpit.selectedRunId === item.runId}
               <button
                 type="button"
-                onclick={() => cockpit.focusGoal(goal.goal_id)}
-                class="w-full text-left px-2.5 py-2 rounded-md transition-colors cursor-pointer border border-transparent hover:bg-[var(--bg-hover)] text-[var(--text)]"
-              >
-                <div class="flex items-center gap-1.5 min-w-0">
-                  <Activity class="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
-                  <span class="text-xs font-medium truncate">{goalLabel(goal)}</span>
-                </div>
-                <div class="mt-1 pl-5 flex items-center justify-between text-[11px] text-[var(--text-dim)]">
-                  <span class="truncate">{goal.goal_id} · {humanStatus(goal.status)}</span>
-                </div>
-              </button>
-            {/each}
-            {#each runningRuns as run (run.run_id)}
-              {@const selected = cockpit.view === 'task' && cockpit.selectedRunId === run.run_id}
-              <button
-                type="button"
-                onclick={() => cockpit.openRun(run.run_id)}
+                onclick={() => cockpit.openRunningItem(item)}
                 class="w-full text-left px-2.5 py-2 rounded-md transition-colors cursor-pointer border {selected
                   ? 'bg-[var(--bg-card)] border-[var(--border-strong)] text-[var(--text-strong)]'
                   : 'border-transparent hover:bg-[var(--bg-hover)] text-[var(--text)]'}"
               >
                 <div class="flex items-center gap-1.5 min-w-0">
                   <Activity class="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
-                  <span class="text-xs font-medium truncate">{runLabel(run)}</span>
+                  <span class="text-xs font-medium truncate">{item.title}</span>
                 </div>
-                <div class="mt-1 pl-5 flex items-center justify-between text-[11px] text-[var(--text-dim)]">
-                  <span class="truncate">{runModel(run)}</span>
-                  <span class="font-mono tabular-nums shrink-0">${run.cost_usd.toFixed(2)}</span>
+                <div class="mt-1 pl-5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
+                  <span class="truncate">{item.subtitle}</span>
+                  {#if item.costUsd != null}
+                    <span class="font-mono tabular-nums shrink-0">${item.costUsd.toFixed(2)}</span>
+                  {/if}
                 </div>
               </button>
             {/each}

@@ -16,6 +16,9 @@ export interface PlanDecision {
 export interface PlanCard {
 	planId: string;
 	decisions: PlanDecision[];
+	preferredSeatId?: string;
+	readOnly?: boolean;
+	verifyCmd?: string;
 }
 
 export type MilestoneTier = "low" | "mid" | "high";

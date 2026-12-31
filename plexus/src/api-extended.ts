@@ -1,16 +1,30 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, join, relative } from "node:path";
 import type pg from "pg";
 import { ArteriesClient } from "./arteries.ts";
+import {
+	CardService,
+	PreferencesService,
+	renderCardFrameHtml,
+	type CardAction,
+	type CardEvidence,
+	type CardMessageAuthor,
+	type DecoratedCard,
+} from "./cards.ts";
 import type { ControlPlane } from "./control-plane.ts";
-import { discoverInstalledEditors, launchEditor, loadWorktreeGitDiff } from "./editors.ts";
+import { loadFactoryRoutingConfig } from "./dispatcher.ts";
+import { loadWorktreeGitDiff } from "./worktree.ts";
 import { buildLabOverview, exportTaskSnapshotsJsonl } from "./evals.ts";
 import { computeLiveOperationsMetrics, pollCodexBarQuotas } from "./metrics.ts";
+import { ModelDiscoveryService } from "./model-discovery.ts";
 import type { PulseClient } from "./pulse.ts";
+import { logScopeForHost, serveLogMcp } from "./pulse-search.ts";
 import type { WormCheckpointerHandle } from "./pulse-worm.ts";
+import { SelfUpdateService } from "./self-update.ts";
+import { TaskGraphStore } from "./task-graph.ts";
 import { buildPerfettoChromeTrace, classifySpanCategory, computeSpanDepths } from "./tracer.ts";
 
 export interface ExtendedApiContext {
@@ -18,6 +32,13 @@ export interface ExtendedApiContext {
 	pulse: PulseClient;
 	controlPlane?: ControlPlane;
 	wormCheckpointer?: WormCheckpointerHandle;
+	cards?: CardService;
+	/** Tells whoever raised the card what the user chose or asked. */
+	onCardAnswered?: (card: DecoratedCard, said: { choice?: CardAction; note?: string; messageId?: number }) => Promise<void>;
+	preferences?: PreferencesService;
+	taskGraph?: TaskGraphStore;
+	selfUpdate?: SelfUpdateService;
+	modelDiscovery?: ModelDiscoveryService;
 	defaultWorkdir: string;
 	readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
 	sendJson: (res: ServerResponse, status: number, body: unknown) => void;
@@ -128,11 +149,6 @@ export async function handleExtendedApiRoute(
 	if (method === "GET" && path === "/api/quotas") {
 		const quotas = await pollCodexBarQuotas();
 		ctx.sendJson(res, 200, { quotas, polledAt: new Date().toISOString() });
-		return true;
-	}
-
-	if (method === "GET" && path === "/api/editors") {
-		ctx.sendJson(res, 200, { editors: discoverInstalledEditors() });
 		return true;
 	}
 
@@ -248,6 +264,11 @@ export async function handleExtendedApiRoute(
 		return true;
 	}
 
+	if (path === "/mcp") {
+		await serveLogMcp(req, res, logScopeForHost(ctx.pulse, loadFactoryRoutingConfig(ctx.defaultWorkdir), url.searchParams));
+		return true;
+	}
+
 	if (method === "POST" && path === "/api/knowledge/search") {
 		const body = await ctx.readJsonBody(req);
 		const query = String(body.query ?? "").trim();
@@ -315,12 +336,13 @@ export async function handleExtendedApiRoute(
 		return true;
 	}
 
-	return handleRunExtendedRoutes(req, res, path, ctx);
+	return handleRunExtendedRoutes(req, res, url, path, ctx);
 }
 
 async function handleRunExtendedRoutes(
 	req: IncomingMessage,
 	res: ServerResponse,
+	url: URL,
 	path: string,
 	ctx: ExtendedApiContext,
 ): Promise<boolean> {
@@ -391,69 +413,6 @@ async function handleRunExtendedRoutes(
 		return true;
 	}
 
-	const edOpenMatch = /^\/api\/runs\/([^/]+)\/editor\/open$/.exec(path);
-	if (method === "POST" && edOpenMatch) {
-		const runId = decodeURIComponent(edOpenMatch[1]!);
-		const body = await ctx.readJsonBody(req);
-		const run = await ctx.pulse.getRun(runId);
-		const project = run?.project ?? (typeof body.project === "string" ? body.project : "vascular");
-		const worktree =
-			typeof body.worktree === "string" && existsSync(body.worktree)
-				? body.worktree
-				: resolveRunWorktree(run?.manifest ?? {}, ctx.defaultWorkdir);
-		const editorId = String(body.editor_id ?? "codium");
-		const owner = `editor:${editorId}`;
-		const files = Array.isArray(body.files)
-			? (body.files as string[])
-			: detectChangedFiles(worktree);
-
-		const launch = launchEditor({
-			editorId,
-			worktreePath: worktree,
-			targetFile: typeof body.target_file === "string" ? body.target_file : undefined,
-			customCommand: typeof body.custom_command === "string" ? body.custom_command : undefined,
-		});
-		if (!launch.ok) {
-			ctx.sendJson(res, 400, launch);
-			return true;
-		}
-
-		await ctx.pulse.acquireWriterLock(runId, owner).catch(() => {});
-		const lease = await ctx.pulse.acquireFileLease({ project, runId, owner, mode: "editor", files });
-		await ctx.pulse.updateTaskSnapshotOutcome(runId, { riskLabel: "high" }).catch(() => {});
-		await ctx.pulse.emit({
-			ts: new Date().toISOString(),
-			source: "plexus",
-			kind: "editor.opened",
-			project,
-			run_id: runId,
-			payload: { editor_id: launch.editorId, label: launch.label, worktree, pid: launch.pid, leased_files: lease.files },
-		});
-		ctx.sendJson(res, 200, { ...launch, lease });
-		return true;
-	}
-
-	const edReturnMatch = /^\/api\/runs\/([^/]+)\/editor\/return$/.exec(path);
-	if (method === "POST" && edReturnMatch) {
-		const runId = decodeURIComponent(edReturnMatch[1]!);
-		const run = await ctx.pulse.getRun(runId);
-		const project = run?.project ?? "vascular";
-		const worktree = resolveRunWorktree(run?.manifest ?? {}, ctx.defaultWorkdir);
-		if (run?.writer_owner) await ctx.pulse.releaseWriterLock(runId, run.writer_owner).catch(() => {});
-		const released = await ctx.pulse.releaseFileLease(runId);
-		const changed = detectChangedFiles(worktree);
-		await ctx.pulse.emit({
-			ts: new Date().toISOString(),
-			source: "plexus",
-			kind: "editor.returned",
-			project,
-			run_id: runId,
-			payload: { worktree, released_leases: released, changed_files: changed },
-		});
-		ctx.sendJson(res, 200, { ok: true, run_id: runId, released_leases: released, changed_files: changed });
-		return true;
-	}
-
 	const rexReturnMatch = /^\/api\/runs\/([^/]+)\/rex\/return$/.exec(path);
 	if (method === "POST" && rexReturnMatch) {
 		const runId = decodeURIComponent(rexReturnMatch[1]!);
@@ -470,6 +429,525 @@ async function handleRunExtendedRoutes(
 			payload: { released_leases: released },
 		});
 		ctx.sendJson(res, 200, { ok: true, run_id: runId, released_leases: released });
+		return true;
+	}
+
+	// ---- Interactive Decision Cards, Sandboxed Card Frames, ADR History & Preferences ----
+	const getPreferences = () => ctx.preferences ?? new PreferencesService(ctx.pool);
+	const getCards = () => ctx.cards ?? new CardService(ctx.pool, "pulse", getPreferences());
+	const getTaskGraph = () => ctx.taskGraph ?? new TaskGraphStore({ pool: ctx.pool });
+
+	const frameMatch = /^\/card-frame\/([^/]+)$/.exec(path);
+	if (method === "GET" && frameMatch) {
+		const cardId = decodeURIComponent(frameMatch[1]!);
+		const found = await getCards().getCardWithThread(cardId);
+		if (!found) {
+			ctx.sendJson(res, 404, { error: "card_not_found" });
+			return true;
+		}
+		const theme = url.searchParams.get("theme") === "day" ? "day" : "night";
+		const { html, csp } = renderCardFrameHtml(found.card, { theme });
+		res.writeHead(200, {
+			"content-type": "text/html; charset=utf-8",
+			"content-security-policy": csp,
+			"x-content-type-options": "nosniff",
+		});
+		res.end(html);
+		return true;
+	}
+
+	if (method === "GET" && path === "/api/cards") {
+		const project = url.searchParams.get("project") ?? undefined;
+		const cards = await getCards().listOpenCards(project && project !== "all" ? project : undefined, undefined, ["open", "put_off"]);
+		ctx.sendJson(res, 200, { cards });
+		return true;
+	}
+
+	if (method === "POST" && path === "/api/cards") {
+		const body = await ctx.readJsonBody(req);
+		const card = await getCards().emitCard({
+			cardId: typeof body.card_id === "string" ? body.card_id : undefined,
+			taskId: typeof body.task_id === "string" ? body.task_id : undefined,
+			goalId: typeof body.goal_id === "string" ? body.goal_id : undefined,
+			project: String(body.project ?? "vascular"),
+			// Host cards can carry effects, so they are never made from a request.
+			author: body.author === "worker" ? "worker" : "chief",
+			title: String(body.title ?? "Decision"),
+			bodyHtml: String(body.body_html ?? ""),
+			actions: Array.isArray(body.actions) ? (body.actions as never[]) : [],
+			evidence: Array.isArray(body.evidence) ? (body.evidence as CardEvidence[]) : [],
+			dataFiles:
+				body.data_files && typeof body.data_files === "object"
+					? (body.data_files as Record<string, unknown>)
+					: {},
+		});
+		ctx.sendJson(res, 201, { card });
+		return true;
+	}
+
+	const cardDataMatch = /^\/api\/cards\/([^/]+)\/data\/([^/]+)$/.exec(path);
+	if (method === "GET" && cardDataMatch) {
+		const cardId = decodeURIComponent(cardDataMatch[1]!);
+		const name = decodeURIComponent(cardDataMatch[2]!);
+		const found = await getCards().getCardWithThread(cardId);
+		if (!found || !(name in (found.card.data_files_json ?? {}))) {
+			ctx.sendJson(res, 404, { error: "card_data_not_found" });
+			return true;
+		}
+		ctx.sendJson(res, 200, { name, data: found.card.data_files_json[name] });
+		return true;
+	}
+
+	const cardActMatch = /^\/api\/cards\/([^/]+)\/act$/.exec(path);
+	if (method === "POST" && cardActMatch) {
+		const cardId = decodeURIComponent(cardActMatch[1]!);
+		const body = await ctx.readJsonBody(req);
+		const result = await getCards().actOnCard({
+			cardId,
+			actionId: body.action_id ? String(body.action_id) : undefined,
+			offerId: typeof body.offer_id === "string" ? body.offer_id : undefined,
+			replyText: typeof body.reply_text === "string" ? body.reply_text : undefined,
+			formAnswers:
+				body.form_answers && typeof body.form_answers === "object"
+					? (body.form_answers as Record<string, unknown>)
+					: undefined,
+			putOffUntil:
+				body.put_off_until && typeof body.put_off_until === "object"
+					? (body.put_off_until as never)
+					: undefined,
+			actor:
+				body.actor === "chief" || body.actor === "worker" || body.actor === "host"
+					? (body.actor as CardMessageAuthor)
+					: "manager",
+		});
+		const { card } = result;
+		if (card.status === "resolved" && card.resolution_json?.actor === "manager") {
+			const choice = card.displayActions.find((a) => a.id === card.resolution_json?.actionId);
+			await ctx.onCardAnswered?.(card, { choice, note: card.resolution_json.replyText });
+		}
+		ctx.sendJson(res, 200, result);
+		return true;
+	}
+
+	const cardBackMatch = /^\/api\/cards\/([^/]+)\/bring-back$/.exec(path);
+	if (method === "POST" && cardBackMatch) {
+		const card = await getCards().bringBack(decodeURIComponent(cardBackMatch[1]!));
+		ctx.sendJson(res, card ? 200 : 404, card ? { card } : { error: "card_not_put_off" });
+		return true;
+	}
+
+	const cardReplyMatch = /^\/api\/cards\/([^/]+)\/reply$/.exec(path);
+	if (method === "POST" && cardReplyMatch) {
+		const cardId = decodeURIComponent(cardReplyMatch[1]!);
+		const body = await ctx.readJsonBody(req);
+		const result = await getCards().replyToCard({
+			cardId,
+			author: body.author === "chief" || body.author === "worker" || body.author === "host" ? body.author : "manager",
+			body: String(body.body ?? ""),
+			answersMessageId: typeof body.answers_message_id === "number" ? body.answers_message_id : undefined,
+			settles: Boolean(body.settles),
+		});
+		if (result.message.author === "manager") {
+			await ctx.onCardAnswered?.(result.card, { note: result.message.body, messageId: result.message.id });
+		}
+		ctx.sendJson(res, 200, result);
+		return true;
+	}
+
+	const cardDetailMatch = /^\/api\/cards\/([^/]+)$/.exec(path);
+	if (method === "GET" && cardDetailMatch) {
+		const cardId = decodeURIComponent(cardDetailMatch[1]!);
+		const found = await getCards().getCardWithThread(cardId);
+		if (!found) {
+			ctx.sendJson(res, 404, { error: "card_not_found" });
+			return true;
+		}
+		ctx.sendJson(res, 200, found);
+		return true;
+	}
+
+	if (method === "GET" && path === "/api/adr-history") {
+		const project = url.searchParams.get("project") ?? undefined;
+		const projFilter = project && project !== "all" ? project : undefined;
+		const [decisions, directions] = await Promise.all([
+			getCards().listAdrHistory(projFilter),
+			getPreferences().listActiveDirections(projFilter),
+		]);
+		ctx.sendJson(res, 200, { decisions, directions });
+		return true;
+	}
+
+	if (method === "GET" && path === "/api/preferences") {
+		const project = url.searchParams.get("project") ?? undefined;
+		const projFilter = project && project !== "all" ? project : undefined;
+		const [overrides, directions] = await Promise.all([
+			getPreferences().listActiveOverrides({ project: projFilter }),
+			getPreferences().listActiveDirections(projFilter),
+		]);
+		ctx.sendJson(res, 200, { overrides, directions });
+		return true;
+	}
+
+	if (method === "POST" && path === "/api/preferences/override") {
+		const body = await ctx.readJsonBody(req);
+		const override = await getPreferences().setRoutingOverride({
+			scope:
+				body.scope === "task" ||
+				body.scope === "until_reset" ||
+				body.scope === "until_task" ||
+				body.scope === "permanent"
+					? body.scope
+					: "permanent",
+			project: typeof body.project === "string" && body.project !== "all" ? body.project : undefined,
+			taskId: typeof body.task_id === "string" ? body.task_id : undefined,
+			roleOrTier:
+				body.role_or_tier === "low" ||
+				body.role_or_tier === "mid" ||
+				body.role_or_tier === "high" ||
+				body.role_or_tier === "builder" ||
+				body.role_or_tier === "reviewer" ||
+				body.role_or_tier === "chief"
+					? body.role_or_tier
+					: "all",
+			seatId: String(body.seat_id ?? ""),
+			reason: typeof body.reason === "string" ? body.reason : undefined,
+			expiresAt: typeof body.expires_at === "string" ? body.expires_at : undefined,
+			untilTaskId: typeof body.until_task_id === "string" ? body.until_task_id : undefined,
+		});
+		ctx.sendJson(res, 201, { override });
+		return true;
+	}
+
+	const delOverrideMatch = /^\/api\/preferences\/override\/(\d+)$/.exec(path);
+	if (method === "DELETE" && delOverrideMatch) {
+		const id = Number(delOverrideMatch[1]);
+		const ok = await getPreferences().revokeRoutingOverride(id);
+		ctx.sendJson(res, ok ? 200 : 404, { ok, id });
+		return true;
+	}
+
+	if (method === "POST" && path === "/api/preferences/direction") {
+		const body = await ctx.readJsonBody(req);
+		const direction = await getPreferences().setStandingDirection({
+			scope: body.scope === "global" ? "everywhere" : body.scope === "everywhere" || body.scope === "chief" ? body.scope : "project",
+			project: typeof body.project === "string" && body.project !== "all" ? body.project : undefined,
+			title: String(body.title ?? "Standing direction"),
+			body: String(body.body ?? ""),
+			untilTaskId: typeof body.until_task_id === "string" ? body.until_task_id : undefined,
+			supersedesId: typeof body.supersedes_id === "number" ? body.supersedes_id : undefined,
+			sourceCardId: typeof body.source_card_id === "string" ? body.source_card_id : undefined,
+			origin: "user",
+		});
+		ctx.sendJson(res, 201, { direction });
+		return true;
+	}
+
+	// ---- Provider Credential References (zero raw keys in Postgres; blank = subscription seat) ----
+	if (method === "GET" && path === "/api/preferences/secrets") {
+		const refs = await getPreferences().listSecretRefs();
+		const byProv = new Map(refs.map((r) => [r.provider, r]));
+		const providers = ["claude", "codex", "gemini"].map((p) => {
+			const row = byProv.get(p);
+			return {
+				provider: p,
+				secret_ref: row?.secret_ref ?? null,
+				mode: row?.secret_ref ? "secret_ref" : "subscription",
+				updated_at: row?.updated_at ?? null,
+			};
+		});
+		ctx.sendJson(res, 200, { providers });
+		return true;
+	}
+
+	if (method === "PUT" && path === "/api/preferences/secrets") {
+		const body = await ctx.readJsonBody(req);
+		const provider = String(body.provider ?? "").trim();
+		const secretRef = String(body.secret_ref ?? "");
+		try {
+			const saved = await getPreferences().setSecretRef(provider, secretRef);
+			ctx.sendJson(res, 200, {
+				ok: true,
+				...saved,
+				mode: saved.secret_ref ? "secret_ref" : "subscription",
+			});
+		} catch (err) {
+			ctx.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+		}
+		return true;
+	}
+
+	if (method === "POST" && path === "/api/preferences/secrets/keyring") {
+		const body = await ctx.readJsonBody(req);
+		const provider = String(body.provider ?? "").trim().toLowerCase();
+		const namespace = String(body.namespace ?? "vascular").trim();
+		const name = String(body.name ?? provider).trim();
+		const value = String(body.value ?? "");
+		if (!provider || !value.trim()) {
+			ctx.sendJson(res, 400, { error: "provider and non-empty value are required" });
+			return true;
+		}
+		const ref = `keyring://${namespace}/${name}`;
+		const check = PreferencesService.validateSecretRef(ref);
+		if (!check.ok) {
+			ctx.sendJson(res, 400, { error: check.error });
+			return true;
+		}
+		// Pipe secret directly via stdin to OS keyring (never written to disk, Postgres, or argv).
+		try {
+			await new Promise<void>((resolve, reject) => {
+				const child =
+					process.platform === "darwin"
+						? spawn("security", ["add-generic-password", "-U", "-s", namespace, "-a", name, "-w", value], {
+								stdio: ["ignore", "ignore", "pipe"],
+							})
+						: spawn("secret-tool", ["store", "--label", `Vascular ${provider} API key`, "service", namespace, "account", name], {
+								stdio: ["pipe", "ignore", "pipe"],
+							});
+				let stderr = "";
+				child.stderr?.on("data", (d: Buffer) => {
+					stderr += d.toString("utf8");
+				});
+				if (process.platform !== "darwin") {
+					child.stdin?.end(value.trim(), "utf8");
+				}
+				child.on("error", (e) => reject(e));
+				child.on("close", (code) => {
+					if (code === 0) resolve();
+					else reject(new Error(stderr.trim() || `keyring store exited with code ${code}`));
+				});
+			});
+			const saved = await getPreferences().setSecretRef(provider, ref);
+			ctx.sendJson(res, 200, { ok: true, ...saved, mode: "secret_ref" });
+		} catch (err) {
+			ctx.sendJson(res, 500, {
+				error: `Could not store in OS keyring (is libsecret-tools/gnome-keyring unlocked?): ${err instanceof Error ? err.message : String(err)}`,
+			});
+		}
+		return true;
+	}
+
+	// ---- Chief of Staff Model Switcher (backed by live ModelDiscoveryService) ----
+	// Antigravity (`agy`) is reserved strictly for unmodified worker subagents (`agy acp` in heartd).
+	if (method === "GET" && path === "/api/chief/models") {
+		const routing = loadFactoryRoutingConfig(ctx.defaultWorkdir);
+		const requestedProject = url.searchParams.get("project") ?? "";
+		const isPrivate = (routing.privateProjects ?? []).includes(requestedProject);
+		const snap = ctx.modelDiscovery
+			? ctx.modelDiscovery.getSnapshot()
+			: new ModelDiscoveryService({ routing }).getSnapshot();
+		const chiefModels = snap.models.filter((m) =>
+			isPrivate
+				? m.vendor === "local"
+				: m.vendor !== "agy" && !m.seatId.startsWith("agy-"),
+		);
+		const overrides = await getPreferences().listActiveOverrides({ roleOrTier: "chief" });
+		const activeOverride = overrides.find((o) => {
+			if (o.seat_id.startsWith("agy-") || o.seat_id.toLowerCase().includes("gemini-4")) return false;
+			if (isPrivate) {
+				const matchedSeat = routing.seats[o.seat_id] ?? Object.values(routing.seats).find((s) => s.model === o.seat_id);
+				return matchedSeat?.vendor === "local";
+			}
+			return true;
+		}) ?? null;
+		const defaultSeatId = isPrivate
+			? (chiefModels[0]?.seatId ?? "local")
+			: (chiefModels.find((m) => m.isDefault)?.seatId ??
+				chiefModels.find((m) => m.seatId === "claude-high")?.seatId ??
+				chiefModels[0]?.seatId ??
+				"claude-high");
+		const activeSeatId = activeOverride?.seat_id ?? defaultSeatId;
+		const matched = chiefModels.find((m) => m.seatId === activeSeatId || m.model === activeSeatId);
+		ctx.sendJson(res, 200, {
+			activeSeatId,
+			activeModel: matched?.model ?? activeSeatId,
+			activeVendor: matched?.vendor ?? (isPrivate ? "local" : "claude-code"),
+			activeScope: activeOverride?.scope ?? "default",
+			localOnly: isPrivate,
+			expiresAt: activeOverride?.expires_at ?? null,
+			overrideId: activeOverride?.id ?? null,
+			lastRefreshedAt: snap.lastRefreshedAt,
+			sources: snap.sources,
+			models: chiefModels,
+		});
+		return true;
+	}
+
+	if (method === "POST" && path === "/api/chief/models/refresh") {
+		const routing = loadFactoryRoutingConfig(ctx.defaultWorkdir);
+		const svc = ctx.modelDiscovery ?? new ModelDiscoveryService({ routing });
+		const snap = await svc.refreshNow();
+		ctx.sendJson(res, 200, {
+			ok: true,
+			...snap,
+			models: snap.models.filter((m) => m.vendor !== "agy" && !m.seatId.startsWith("agy-")),
+		});
+		return true;
+	}
+
+	if (method === "POST" && path === "/api/chief/model") {
+		const body = await ctx.readJsonBody(req);
+		const seatId = String(body.seat_id ?? "").trim();
+		if (!seatId) {
+			ctx.sendJson(res, 400, { error: "seat_id is required" });
+			return true;
+		}
+		const routing = loadFactoryRoutingConfig(ctx.defaultWorkdir);
+		const directSeat = routing.seats[seatId] ?? Object.values(routing.seats).find((s) => s.model === seatId);
+		const reqProject = typeof body.project === "string" ? body.project : "";
+		if ((routing.privateProjects ?? []).includes(reqProject) && directSeat?.vendor !== "local") {
+			ctx.sendJson(res, 400, {
+				error: `Private project "${reqProject}" is local-only and cannot use cloud seats. Choose a local seat instead.`,
+			});
+			return true;
+		}
+		if (
+			directSeat?.vendor === "agy" ||
+			seatId.toLowerCase().startsWith("agy-") ||
+			seatId.toLowerCase() === "agy"
+		) {
+			ctx.sendJson(res, 400, {
+				error:
+					"Antigravity seats are reserved for unmodified worker subagents (agy acp in heartd) and cannot be selected as the Chief of Staff driver. Choose a Claude, Codex, or Local/API seat instead.",
+			});
+			return true;
+		}
+		const scope =
+			body.scope === "until_reset" || body.scope === "until_task" || body.scope === "task"
+				? body.scope
+				: "permanent";
+		const prefs = getPreferences();
+		// Revoke previous active chief overrides so the switcher is deterministic.
+		const existing = await prefs.listActiveOverrides({ roleOrTier: "chief" });
+		for (const row of existing) {
+			await prefs.revokeRoutingOverride(row.id);
+		}
+		const override = await prefs.setRoutingOverride({
+			scope,
+			roleOrTier: "chief",
+			seatId,
+			reason:
+				typeof body.reason === "string" && body.reason.trim()
+					? body.reason.trim()
+					: "Selected in Chief of Staff chat switcher",
+			expiresAt: typeof body.expires_at === "string" ? body.expires_at : undefined,
+			untilTaskId: typeof body.until_task_id === "string" ? body.until_task_id : undefined,
+		});
+		const matched = directSeat;
+		await ctx.pulse.emit({
+			ts: new Date().toISOString(),
+			source: "plexus",
+			kind: "chief.model_changed",
+			project: typeof body.project === "string" ? body.project : "vascular",
+			payload: { seat_id: seatId, model: matched?.model ?? seatId, scope, override_id: override.id },
+		});
+		ctx.sendJson(res, 200, {
+			ok: true,
+			activeSeatId: seatId,
+			activeModel: matched?.model ?? seatId,
+			activeVendor: matched?.vendor ?? "custom",
+			activeScope: override.scope,
+			expiresAt: override.expires_at,
+			overrideId: override.id,
+		});
+		return true;
+	}
+
+	// ---- Self-Update & Hot-Reload Routes ----
+	const getSelfUpdate = () => ctx.selfUpdate ?? new SelfUpdateService({ workdir: ctx.defaultWorkdir });
+
+	if (method === "GET" && path === "/api/self-update/status") {
+		ctx.sendJson(res, 200, getSelfUpdate().getStatus());
+		return true;
+	}
+
+	if (method === "POST" && path === "/api/self-update/apply") {
+		const body = await ctx.readJsonBody(req);
+		const target = body.target === "web" ? "web" : "all";
+		const force = Boolean(body.force);
+		const result = await getSelfUpdate().applyUpdate({ target, force });
+		await ctx.pulse.emit({
+			ts: new Date().toISOString(),
+			source: "plexus",
+			kind: result.status === "ok" ? "self_update.applied" : "self_update.failed",
+			project: "vascular",
+			payload: { ...result },
+		}).catch(() => {});
+		ctx.sendJson(res, result.status === "rolled_back" || result.status === "failed" ? 500 : 200, result);
+		return true;
+	}
+
+	// ---- Durable Task DAG Routes ----
+	if (method === "GET" && path === "/api/tasks/graph") {
+		const project = url.searchParams.get("project") ?? undefined;
+		const snapshot = await getTaskGraph().getGraph(project && project !== "all" ? project : undefined);
+		ctx.sendJson(res, 200, snapshot);
+		return true;
+	}
+
+	if (method === "POST" && path === "/api/tasks") {
+		const body = await ctx.readJsonBody(req);
+		const task = await getTaskGraph().createTask({
+			taskId: typeof body.task_id === "string" ? body.task_id : undefined,
+			goalId: typeof body.goal_id === "string" ? body.goal_id : undefined,
+			parentId: typeof body.parent_id === "string" ? body.parent_id : undefined,
+			project: String(body.project ?? "vascular"),
+			title: String(body.title ?? "Untitled task"),
+			spec: String(body.spec ?? ""),
+			kind: typeof body.kind === "string" ? body.kind : undefined,
+			tier: body.tier === "low" || body.tier === "high" ? body.tier : "mid",
+			priority: typeof body.priority === "number" ? body.priority : undefined,
+			startPolicy:
+				body.start_policy === "on_request" || body.start_policy === "captain_held"
+					? body.start_policy
+					: "when_ready",
+			overrideSeat: typeof body.override_seat === "string" ? body.override_seat : undefined,
+		});
+		ctx.sendJson(res, 201, { task });
+		return true;
+	}
+
+	const taskLinkMatch = /^\/api\/tasks\/([^/]+)\/links$/.exec(path);
+	if (method === "POST" && taskLinkMatch) {
+		const fromTaskId = decodeURIComponent(taskLinkMatch[1]!);
+		const body = await ctx.readJsonBody(req);
+		const link = await getTaskGraph().addLink({
+			fromTaskId,
+			toTaskId: String(body.to_task_id ?? ""),
+			linkType:
+				body.link_type === "replaced_by" ||
+				body.link_type === "discovered_from" ||
+				body.link_type === "related"
+					? body.link_type
+					: "blocks",
+			needsMoment: body.needs_moment === "approved" ? "approved" : "done",
+			why: typeof body.why === "string" ? body.why : undefined,
+		});
+		ctx.sendJson(res, 201, { link });
+		return true;
+	}
+
+	const taskReplaceMatch = /^\/api\/tasks\/([^/]+)\/replace$/.exec(path);
+	if (method === "POST" && taskReplaceMatch) {
+		const oldTaskId = decodeURIComponent(taskReplaceMatch[1]!);
+		const body = await ctx.readJsonBody(req);
+		const result = await getTaskGraph().replaceTask(oldTaskId, String(body.new_task_id ?? ""));
+		ctx.sendJson(res, 200, result);
+		return true;
+	}
+
+	const taskStatusMatch = /^\/api\/tasks\/([^/]+)\/status$/.exec(path);
+	if (method === "POST" && taskStatusMatch) {
+		const taskId = decodeURIComponent(taskStatusMatch[1]!);
+		const body = await ctx.readJsonBody(req);
+		const status = String(body.status ?? "open") as "open" | "running" | "approved" | "done" | "failed" | "dropped";
+		const updated = await getTaskGraph().setTaskStatus(taskId, status, {
+			branch: typeof body.branch === "string" ? body.branch : undefined,
+			candidateCommit: typeof body.candidate_commit === "string" ? body.candidate_commit : undefined,
+		});
+		if (status === "done" || status === "dropped") {
+			await getPreferences().retireForClosedTask(taskId).catch(() => {});
+		}
+		ctx.sendJson(res, updated ? 200 : 404, { task: updated });
 		return true;
 	}
 

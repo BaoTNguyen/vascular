@@ -1,0 +1,15 @@
+[package]
+name = "vascular-desktop"
+version = "0.1.0"
+description = "Vascular Software Factory native desktop shell (Tauri v2)"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+url = "2"

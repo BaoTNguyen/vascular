@@ -4,6 +4,7 @@ import { join } from "node:path";
 import pg from "pg";
 import { parseEnvelope, type Envelope } from "@vascular/contracts";
 import { PulseSocketClient } from "./pulse-socket.ts";
+import { canSeeSql, type ProjectView } from "./project-view.ts";
 
 export type EmitOutcome = "stored" | "spooled";
 
@@ -163,6 +164,8 @@ export interface EventsPartitionInfo {
 }
 
 export const PULSE_GENESIS_HASH = "0".repeat(64);
+
+export const TERMINAL_RUN_STATES = new Set(["completed", "failed", "timeout", "killed", "crashed"]);
 
 const TERMINAL_EVENT_KINDS = new Set([
 	"land.completed",
@@ -1092,8 +1095,10 @@ export class PulseClient {
 		return res.rows[0] ?? null;
 	}
 
-	async listRuns(limit = 50): Promise<PulseRunRow[]> {
+	async listRuns(limit = 50, view?: ProjectView): Promise<PulseRunRow[]> {
 		if (!this.#pool) throw new Error("postgres unavailable");
+		const values: unknown[] = [limit];
+		const where = view ? `WHERE ${canSeeSql(view, values)}` : "";
 		const res = await this.#pool.query<PulseRunRow>(
 			`SELECT run_id, idempotency_key, project, role, seat_id, status, container_id,
 			        manifest_hash, manifest, exit_code, artifact_hashes,
@@ -1101,8 +1106,8 @@ export class PulseClient {
 			        tokens_in::double precision AS tokens_in,
 			        tokens_out::double precision AS tokens_out,
 			        cost_usd
-			 FROM "${this.#schema}".runs ORDER BY started_at DESC LIMIT $1`,
-			[limit],
+			 FROM "${this.#schema}".runs ${where} ORDER BY started_at DESC LIMIT $1`,
+			values,
 		);
 		return res.rows;
 	}

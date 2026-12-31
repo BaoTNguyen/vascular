@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Search and read the Vascular Pulse log from any agent or shell. Python stdlib only.
+
+  pulse-log search "connection refused" pulse.ts   # all terms must match
+  pulse-log read --id 123                          # events around one event
+  pulse-log read --run-id RUN [--artifact transcript]
+  pulse-log --factory search "retry storm"         # every project that is not private
+  pulse-log mcp                                    # stdio MCP server, for agents that load MCP tools
+
+Inside a sandbox it uses the pulse.sock beside this file. Elsewhere it uses the control plane at
+PULSE_LOG_URL (default http://127.0.0.1:8787) and the project in --project or VASCULAR_PROJECT.
+Each lookup is recorded in Pulse.
+"""
+import argparse, http.client, json, os, socket, sys, urllib.parse
+
+SOCK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulse.sock")
+
+
+def post(body, query):
+    if os.path.exists(SOCK):
+        conn = http.client.HTTPConnection("localhost", timeout=60)
+        conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.sock.settimeout(60)
+        conn.sock.connect(SOCK)
+    else:
+        url = urllib.parse.urlsplit(os.environ.get("PULSE_LOG_URL", "http://127.0.0.1:8787"))
+        cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        conn = cls(url.hostname, url.port, timeout=60)
+    conn.request("POST", "/mcp?" + query, body, {"content-type": "application/json", "accept": "application/json, text/event-stream"})
+    res = conn.getresponse()
+    data = res.read()
+    if res.status not in (200, 202, 400):
+        raise OSError(f"log server answered HTTP {res.status}")
+    return data
+
+
+def serve_stdio(query):
+    for line in sys.stdin.buffer:
+        if not line.strip():
+            continue
+        try:
+            out = post(line, query)
+        except OSError as err:
+            try:
+                req_id = json.loads(line).get("id")
+            except (ValueError, AttributeError):
+                req_id = None
+            if req_id is None:
+                continue
+            out = json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": f"Pulse log unreachable: {err}"}}).encode()
+        if out:
+            sys.stdout.buffer.write(out + b"\n")
+            sys.stdout.buffer.flush()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="pulse-log", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--project", default=os.environ.get("VASCULAR_PROJECT", "vascular"), help="ignored inside a sandbox")
+    ap.add_argument("--factory", action="store_true", help="search every project that is not private; ignored inside a sandbox")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("search", help="find past events")
+    s.add_argument("query", nargs="+")
+    s.add_argument("--any", action="store_true", default=None, help="match any term instead of all")
+    for flag in ("--run-id", "--kind", "--since", "--as-of"):
+        s.add_argument(flag)
+    s.add_argument("--limit", type=int)
+    r = sub.add_parser("read", help="read a run, the events around an event, or an artifact")
+    for flag in ("--id", "--before", "--after", "--after-id", "--limit", "--offset"):
+        r.add_argument(flag, type=int)
+    for flag in ("--run-id", "--artifact", "--as-of"):
+        r.add_argument(flag)
+    sub.add_parser("mcp", help="serve the same tools over stdio MCP")
+    args = vars(ap.parse_args())
+    cmd = args.pop("cmd")
+    query = urllib.parse.urlencode({"project": args.pop("project"), "reach": "factory" if args.pop("factory") else "project"})
+    if cmd == "mcp":
+        return serve_stdio(query)
+    if cmd == "search":
+        # The shell strips quotes, so an argument with spaces is a phrase, unless it is the whole query.
+        words = args["query"]
+        args["query"] = words[0] if len(words) == 1 else " ".join(f'"{w}"' if " " in w and '"' not in w else w for w in words)
+    call = {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "search_logs" if cmd == "search" else "read_log", "arguments": {k: v for k, v in args.items() if v is not None}},
+    }
+    try:
+        reply = json.loads(post(json.dumps(call).encode(), query))
+    except (OSError, ValueError) as err:
+        sys.exit(f"pulse-log: cannot reach the Pulse log: {err}")
+    if "error" in reply:
+        sys.exit(f"pulse-log: {reply['error']['message']}")
+    text = reply["result"]["content"][0]["text"]
+    if reply["result"].get("isError"):
+        sys.exit(f"pulse-log: {text}")
+    print(text)
+
+
+if __name__ == "__main__":
+    main()

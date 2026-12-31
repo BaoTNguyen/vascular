@@ -3,10 +3,15 @@ import { randomBytes, verify as cryptoVerify, type KeyObject } from "node:crypto
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import type pg from "pg";
+import type { CardService, PreferencesService } from "./cards.ts";
+import type { ChiefRunner } from "./chief/runner.ts";
 import type { ControlPlane } from "./control-plane.ts";
 import { handleExtendedApiRoute } from "./api-extended.ts";
+import type { ModelDiscoveryService } from "./model-discovery.ts";
 import type { PulseClient } from "./pulse.ts";
 import type { WormCheckpointerHandle } from "./pulse-worm.ts";
+import type { SelfUpdateService } from "./self-update.ts";
+import type { TaskGraphStore } from "./task-graph.ts";
 
 export interface QualitySnapshotPoint {
 	ts: string;
@@ -192,9 +197,15 @@ async function handleControlPlaneRoute(
 	res: ServerResponse,
 	url: URL,
 	cp: ControlPlane,
+	chiefRunner?: ChiefRunner,
 ): Promise<boolean> {
 	const method = req.method ?? "GET";
 	const path = url.pathname;
+	const threadOf = (threadId: unknown, project: unknown): string =>
+		(chiefRunner?.threadFor.bind(chiefRunner) ?? cp.chiefThread.bind(cp))(
+			typeof threadId === "string" ? threadId : "default",
+			typeof project === "string" ? project : "vascular",
+		);
 
 	if (method === "GET" && path === "/api/briefing") {
 		const project = url.searchParams.get("project") ?? "vascular";
@@ -212,6 +223,10 @@ async function handleControlPlaneRoute(
 			spec: String(body.spec ?? ""),
 			decisions: Array.isArray(body.decisions) ? (body.decisions as never) : undefined,
 			milestones: Array.isArray(body.milestones) ? (body.milestones as never) : undefined,
+			preferredSeatId: typeof body.seat_id === "string" ? body.seat_id : undefined,
+			readOnly: body.read_only === true,
+			verifyCmd: typeof body.verify_cmd === "string" ? body.verify_cmd : undefined,
+			autoApprove: body.auto_approve === true,
 		});
 		sendJson(res, 201, goal);
 		return true;
@@ -243,6 +258,16 @@ async function handleControlPlaneRoute(
 		sendJson(res, 200, outcome);
 		return true;
 	}
+	const dismissGoalMatch = /^\/api\/goals\/([^/]+)\/dismiss$/.exec(path);
+	if (method === "POST" && dismissGoalMatch) {
+		const body = await readJsonBody(req);
+		const dismissed = await cp.dismissGoal(
+			decodeURIComponent(dismissGoalMatch[1]!),
+			typeof body.reason === "string" ? body.reason : undefined,
+		);
+		sendJson(res, 200, dismissed);
+		return true;
+	}
 	if (method === "GET" && path === "/api/ledger") {
 		const project = url.searchParams.get("project") ?? "vascular";
 		sendJson(res, 200, await cp.listLedger(project));
@@ -257,17 +282,61 @@ async function handleControlPlaneRoute(
 		return true;
 	}
 	if (method === "GET" && path === "/api/chief/messages") {
-		const threadId = url.searchParams.get("thread_id") ?? "default";
-		sendJson(res, 200, { messages: await cp.listChiefMessages(threadId) });
+		const threadId = threadOf(url.searchParams.get("thread_id"), url.searchParams.get("project"));
+		sendJson(res, 200, { thread_id: threadId, messages: await cp.listChiefMessages(threadId) });
+		return true;
+	}
+	if (method === "GET" && path === "/api/chief/status" && chiefRunner) {
+		const threadId = threadOf(url.searchParams.get("thread_id"), url.searchParams.get("project"));
+		sendJson(res, 200, await chiefRunner.getThreadStatus(threadId));
+		return true;
+	}
+	if (method === "POST" && path === "/api/chief/interrupt" && chiefRunner) {
+		const body = await readJsonBody(req);
+		const threadId = threadOf(body.thread_id, body.project);
+		const reason = typeof body.reason === "string" ? body.reason : "Interrupted by operator";
+		const interrupted = await chiefRunner.interruptThread(threadId, reason);
+		sendJson(res, 200, { ok: true, interrupted, thread_id: threadId });
+		return true;
+	}
+	if (method === "POST" && path === "/api/chief/retry" && chiefRunner) {
+		const body = await readJsonBody(req);
+		const threadId = threadOf(body.thread_id, body.project);
+		await chiefRunner.retryThread(threadId);
+		sendJson(res, 200, { ok: true, thread_id: threadId });
+		return true;
+	}
+	if (method === "GET" && path === "/api/chief/schedules" && chiefRunner) {
+		sendJson(res, 200, { schedules: await chiefRunner.listSchedules() });
+		return true;
+	}
+	const schedMatch = /^\/api\/chief\/schedules\/([^/]+)\/status$/.exec(path);
+	if (method === "POST" && schedMatch && chiefRunner) {
+		const body = await readJsonBody(req);
+		const status = body.status === "active" ? "active" : body.status === "paused" ? "paused" : null;
+		if (!status) {
+			sendJson(res, 400, { error: 'status must be "active" or "paused"' });
+			return true;
+		}
+		const updated = await chiefRunner.setScheduleStatus(decodeURIComponent(schedMatch[1]!), status);
+		if (!updated) {
+			sendJson(res, 404, { error: "schedule_not_found" });
+			return true;
+		}
+		sendJson(res, 200, { ok: true, schedule: updated });
 		return true;
 	}
 	if (method === "POST" && path === "/api/chief/message") {
 		const body = await readJsonBody(req);
-		const out = await cp.sendChiefMessage({
-			message: String(body.message ?? ""),
-			threadId: typeof body.thread_id === "string" ? body.thread_id : "default",
-			project: typeof body.project === "string" ? body.project : "vascular",
-		});
+		const message = String(body.message ?? "");
+		const threadId = threadOf(body.thread_id, body.project);
+		const project = typeof body.project === "string" ? body.project : "vascular";
+		if (chiefRunner) {
+			const accepted = await chiefRunner.enqueueUserMessage({ message, threadId, project });
+			sendJson(res, 202, accepted);
+			return true;
+		}
+		const out = await cp.sendChiefMessage({ message, threadId, project });
 		sendJson(res, 200, out);
 		return true;
 	}
@@ -324,6 +393,11 @@ async function handleRunControlRoute(
 		sendJson(res, 200, handoff);
 		return true;
 	}
+	if (action === "return-rex") {
+		const returned = await cp.returnFromRex(runId);
+		sendJson(res, 200, returned);
+		return true;
+	}
 	if (action === "reflect") {
 		sendJson(res, 200, await cp.reflectOnRun(runId));
 		return true;
@@ -336,12 +410,23 @@ export async function startManagerServer(opts: {
 	pulse: PulseClient;
 	approvals: PasskeyApprovalStore;
 	controlPlane?: ControlPlane;
+	chiefRunner?: ChiefRunner;
 	wormCheckpointer?: WormCheckpointerHandle;
+	cards?: CardService;
+	preferences?: PreferencesService;
+	taskGraph?: TaskGraphStore;
+	selfUpdate?: SelfUpdateService;
+	modelDiscovery?: ModelDiscoveryService;
 	defaultWorkdir?: string;
 	host?: string;
 	port?: number;
 	stallThresholdMs?: number;
-}): Promise<{ server: Server; url: string; close: () => Promise<void> }> {
+}): Promise<{
+	server: Server;
+	url: string;
+	broadcastSse: (event: string, data: unknown) => void;
+	close: () => Promise<void>;
+}> {
 	const schema = opts.pulse.schema;
 	const stallMs = opts.stallThresholdMs ?? 300_000;
 	const sseClients = new Set<ServerResponse>();
@@ -358,6 +443,9 @@ export async function startManagerServer(opts: {
 		if (unsubscribeEvents) return;
 		unsubscribeEvents = await opts.pulse.subscribeEvents((channel, payload) => {
 			broadcastSse(channel, payload);
+			if (typeof payload.kind === "string" && payload.kind !== channel) {
+				broadcastSse(payload.kind, payload);
+			}
 			// Orca rule: automatically pause queued follow-ups when a run fails.
 			if (
 				opts.controlPlane &&
@@ -367,6 +455,26 @@ export async function startManagerServer(opts: {
 				["failed", "timeout", "killed", "crashed"].includes(payload.status)
 			) {
 				void opts.controlPlane.pauseQueueOnFailure(payload.run_id, `run ended: ${payload.status}`);
+				const { run_id: runId, status } = payload;
+				const { chiefRunner } = opts;
+				if (chiefRunner) {
+					// heartd leaves the project out of some notices. Guessing could tell one project's chat about another's run.
+					void opts.pulse
+						.getRun(runId)
+						.then((run) =>
+							run &&
+							chiefRunner.enqueueEvent({
+								project: run.project,
+								kind: "run_event",
+								priority: 10,
+								dedupeKey: `run_failed:${runId}:${status}`,
+								payload: { run_id: runId, status, summary: `Run ${runId} ended with status=${status}` },
+							}),
+						)
+						.catch((err: Error) => {
+							console.error(JSON.stringify({ service: "plexus", event: "chief_wake_failed", run_id: runId, error: err.message }));
+						});
+				}
 			}
 		});
 	}
@@ -408,7 +516,24 @@ export async function startManagerServer(opts: {
 	const server = createServer(async (req, res) => {
 		try {
 			const url = new URL(req.url ?? "/", "http://localhost");
+			if (req.method === "GET" && url.pathname === "/legacy") {
+				const project = url.searchParams.get("project") ?? "vascular";
+				const health = await loadCodeHealth(project);
+				const html = renderDashboardHtml(health);
+				res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+				res.end(html);
+				return;
+			}
 			if (req.method === "GET" && url.pathname === "/") {
+				const webIndex = resolve(opts.defaultWorkdir ?? process.cwd(), "web", "dist", "index.html");
+				if (existsSync(webIndex)) {
+					res.writeHead(200, {
+						"content-type": "text/html; charset=utf-8",
+						"cache-control": "no-store, no-cache, must-revalidate",
+					});
+					res.end(readFileSync(webIndex));
+					return;
+				}
 				const project = url.searchParams.get("project") ?? "vascular";
 				const health = await loadCodeHealth(project);
 				const html = renderDashboardHtml(health);
@@ -497,6 +622,12 @@ export async function startManagerServer(opts: {
 					pulse: opts.pulse,
 					controlPlane: opts.controlPlane,
 					wormCheckpointer: opts.wormCheckpointer,
+					cards: opts.cards,
+					onCardAnswered: opts.chiefRunner?.cardAnswered.bind(opts.chiefRunner),
+					preferences: opts.preferences,
+					taskGraph: opts.taskGraph,
+					selfUpdate: opts.selfUpdate,
+					modelDiscovery: opts.modelDiscovery,
 					defaultWorkdir: opts.defaultWorkdir ?? process.cwd(),
 					readJsonBody,
 					sendJson,
@@ -504,7 +635,10 @@ export async function startManagerServer(opts: {
 			) {
 				return;
 			}
-			if (opts.controlPlane && (await handleControlPlaneRoute(req, res, url, opts.controlPlane))) {
+			if (
+				opts.controlPlane &&
+				(await handleControlPlaneRoute(req, res, url, opts.controlPlane, opts.chiefRunner))
+			) {
 				return;
 			}
 			if (req.method === "GET" && !url.pathname.startsWith("/api/")) {
@@ -512,10 +646,14 @@ export async function startManagerServer(opts: {
 				if (existsSync(webDist)) {
 					const relPath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
 					const candidate = resolve(webDist, relPath);
-					const target =
-						candidate.startsWith(webDist) && existsSync(candidate) && statSync(candidate).isFile()
-							? candidate
-							: join(webDist, "index.html");
+					const isAsset = relPath.startsWith("assets/");
+					const hasCandidate =
+						candidate.startsWith(webDist) && existsSync(candidate) && statSync(candidate).isFile();
+					if (isAsset && !hasCandidate) {
+						sendJson(res, 404, { error: "asset_not_found" });
+						return;
+					}
+					const target = hasCandidate ? candidate : join(webDist, "index.html");
 					if (existsSync(target)) {
 						const mimeMap: Record<string, string> = {
 							".html": "text/html; charset=utf-8",
@@ -528,6 +666,9 @@ export async function startManagerServer(opts: {
 						};
 						res.statusCode = 200;
 						res.setHeader("content-type", mimeMap[extname(target)] ?? "application/octet-stream");
+						if (extname(target) === ".html") {
+							res.setHeader("cache-control", "no-store, no-cache, must-revalidate");
+						}
 						res.end(readFileSync(target));
 						return;
 					}
@@ -546,6 +687,7 @@ export async function startManagerServer(opts: {
 	return {
 		server,
 		url: baseUrl,
+		broadcastSse,
 		close: async () => {
 			clearInterval(heartbeat);
 			for (const client of sseClients) client.end();

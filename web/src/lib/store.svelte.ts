@@ -22,6 +22,7 @@ import type {
   StandingDirectionItem,
   ThemeMode,
   UnifiedAttentionItem,
+  UnifiedRunningItem,
   ViewTab,
 } from './types';
 
@@ -36,7 +37,7 @@ export class CockpitStore {
   showOps = $state<boolean>(false);
   railWidth = $state<number>(264);
   splitRatio = $state<number>(0.5);
-  project = $state<string>('vascular');
+  project = $state<string>('all');
   theme = $state<ThemeMode>(scheduledTheme());
   manualTheme = $state<boolean>(false);
   railOpen = $state<boolean>(true);
@@ -114,7 +115,6 @@ export class CockpitStore {
   runDiff = $state<RunDiffReply | null>(null);
   runTrace = $state<RunTraceReply | null>(null);
   rexHandoff = $state<RexHandoffReply | null>(null);
-  selectedEditorId = $state<string>('');
 
   private unsubscribeSse: (() => void) | null = null;
   private clockTimer: ReturnType<typeof setInterval> | null = null;
@@ -294,8 +294,18 @@ export class CockpitStore {
     return firstLine || goal.goal_id;
   }
 
-  private runDisplayTitle(run: RunRow): string {
+  private extractGoalIdFromRun(run: RunRow): string | null {
+    const m = /(goal-[a-z0-9]+)/i.exec(run.run_id) ?? /(goal-[a-z0-9]+)/i.exec(run.idempotency_key ?? '');
+    return m ? m[1] : null;
+  }
+
+  displayRunTitle(run: RunRow): string {
     if (run.title) return run.title;
+    const goalId = this.extractGoalIdFromRun(run);
+    if (goalId) {
+      const goal = (this.snapshot?.goals ?? []).find((g) => g.goal_id === goalId);
+      if (goal) return this.goalFirstLine(goal);
+    }
     if (run.idempotency_key) {
       return run.idempotency_key
         .replace(/^goal[-_]/, '')
@@ -303,6 +313,59 @@ export class CockpitStore {
         .replace(/^\w/, (c) => c.toUpperCase());
     }
     return run.run_id.slice(0, 12);
+  }
+
+  private runDisplayTitle(run: RunRow): string {
+    return this.displayRunTitle(run);
+  }
+
+  private buildRunningItems(projectFilter: string): UnifiedRunningItem[] {
+    const matchesProject = (p: string) => projectFilter === 'all' || p === projectFilter;
+    const items: UnifiedRunningItem[] = [];
+    const coveredGoalIds = new Set<string>();
+
+    // 1. Active worker runs (excluding Rex handoffs and sub-checkers)
+    const activeRuns = (this.snapshot?.runs ?? []).filter(
+      (r) =>
+        matchesProject(r.project) &&
+        (r.status === 'running' || r.status === 'queued') &&
+        !r.writer_owner?.includes('rex') &&
+        !this.isSubCheckRun(r)
+    );
+    for (const run of activeRuns) {
+      const gid = this.extractGoalIdFromRun(run);
+      if (gid) coveredGoalIds.add(gid);
+      items.push({
+        id: `run:${run.run_id}`,
+        source: 'run',
+        project: run.project,
+        title: this.displayRunTitle(run),
+        subtitle: this.formatSeatLabel(run.seat_id, run.model),
+        runId: run.run_id,
+        goalId: gid ?? undefined,
+        costUsd: run.cost_usd,
+      });
+    }
+
+    // 2. Running/approved goals that don't yet have an active worker run spawned
+    const activeGoals = (this.snapshot?.goals ?? []).filter(
+      (g) =>
+        matchesProject(g.project) &&
+        (g.status === 'running' || g.status === 'approved') &&
+        !coveredGoalIds.has(g.goal_id)
+    );
+    for (const goal of activeGoals) {
+      items.push({
+        id: `goal:${goal.goal_id}`,
+        source: 'goal',
+        project: goal.project,
+        title: this.goalFirstLine(goal),
+        subtitle: `${goal.goal_id} · ${humanStatus(goal.status)}`,
+        goalId: goal.goal_id,
+      });
+    }
+
+    return items;
   }
 
   private buildAttentionItems(projectFilter: string): UnifiedAttentionItem[] {
@@ -419,13 +482,9 @@ export class CockpitStore {
     (this.snapshot?.goals ?? []).filter((g) => g.status === 'failed')
   );
   globalPutOffCards = $derived.by(() => this.allCards.filter((c) => c.status === 'put_off'));
-  globalRunningTotal = $derived.by(
-    () =>
-      (this.snapshot?.runs ?? []).filter(
-        (r) => (r.status === 'running' || r.status === 'queued') && !r.writer_owner?.includes('rex')
-      ).length +
-      (this.snapshot?.goals ?? []).filter((g) => g.status === 'running' || g.status === 'approved').length
-  );
+  runningItems = $derived.by(() => this.buildRunningItems(this.project));
+  globalRunningItems = $derived.by(() => this.buildRunningItems('all'));
+  globalRunningTotal = $derived.by(() => this.globalRunningItems.length);
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -607,7 +666,7 @@ export class CockpitStore {
         seat_id: trimmed,
         scope,
         expires_at: expiresAt,
-        project: this.project,
+        project: this.project === 'all' ? 'vascular' : this.project,
       });
       this.chiefModelState = {
         ...this.chiefModelState,
@@ -798,10 +857,6 @@ export class CockpitStore {
       }
       if (selfUpdate) {
         this.handleSelfUpdateStatus(selfUpdate);
-      }
-      if (!this.selectedEditorId && this.snapshot.editors.length > 0) {
-        const avail = this.snapshot.editors.find((e) => e.available) ?? this.snapshot.editors[0];
-        this.selectedEditorId = avail.id;
       }
       this.error = null;
       if (this.selectedRunId) {
@@ -1260,6 +1315,14 @@ export class CockpitStore {
     }
   }
 
+  openRunningItem(item: UnifiedRunningItem) {
+    if (item.runId) {
+      void this.openRun(item.runId);
+    } else if (item.goalId) {
+      this.focusGoal(item.goalId);
+    }
+  }
+
   focusGoal(goalId: string) {
     this.view = 'chief';
     this.showChief = true;
@@ -1401,31 +1464,6 @@ export class CockpitStore {
       await this.loadRun(runId);
     } catch (err) {
       this.showToast(`Reflect failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  async openInEditor(runId: string, editorId: string, targetFile?: string) {
-    if (!editorId) return;
-    try {
-      const reply = await api.openInEditor(runId, editorId, targetFile);
-      if (reply.ok) {
-        this.showToast(`Opened in ${reply.label || editorId}`);
-      } else {
-        this.showToast(reply.error || 'Editor launch failed');
-      }
-      await this.loadRun(runId);
-    } catch (err) {
-      this.showToast(`Editor launch failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  async returnFromEditor(runId: string) {
-    try {
-      await api.returnFromEditor(runId);
-      this.showToast('Returned writer lock from editor');
-      await this.loadRun(runId);
-    } catch (err) {
-      this.showToast(`Return failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

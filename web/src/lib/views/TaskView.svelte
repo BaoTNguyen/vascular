@@ -5,7 +5,6 @@
     CheckCircle2,
     Copy,
     Ellipsis,
-    ExternalLink,
     GitFork,
     OctagonX,
     Play,
@@ -29,7 +28,6 @@
   let subTab = $derived(cockpit.taskSubTab);
   let detail = $derived(cockpit.runDetail);
   let run = $derived(detail?.run);
-  let editors = $derived(cockpit.snapshot?.editors ?? []);
   let diffFiles = $derived(cockpit.runDiff?.files ?? []);
   let spans = $derived(cockpit.runTrace?.spans ?? []);
   let verdicts = $derived(detail?.verdicts ?? []);
@@ -56,17 +54,7 @@
     return 'Completed cleanly. Review verification checks and changed files below.';
   });
 
-  let runTitle = $derived.by(() => {
-    if (!run) return '';
-    if (run.title) return run.title;
-    if (run.idempotency_key) {
-      return run.idempotency_key
-        .replace(/^goal[-_]/, '')
-        .replace(/[-_]+/g, ' ')
-        .replace(/^\w/, (c) => c.toUpperCase());
-    }
-    return run.run_id;
-  });
+  let runTitle = $derived.by(() => (run ? cockpit.displayRunTitle(run) : ''));
 
   let runModel = $derived(cockpit.formatSeatLabel(run?.seat_id, run?.model));
   let passedChecks = $derived(verdicts.filter((v) => v.status === 'pass').length);
@@ -208,20 +196,6 @@
                   role="menu"
                   class="absolute right-0 mt-1.5 z-30 w-52 rounded-lg bg-[var(--bg-elev)] border border-[var(--border-strong)] shadow-xl py-1 text-xs"
                 >
-                  {#if editors.length > 0 && cockpit.selectedEditorId}
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onclick={() => {
-                        moreMenuOpen = false;
-                        void cockpit.openInEditor(run.run_id, cockpit.selectedEditorId);
-                      }}
-                      class="w-full text-left px-3 py-1.5 flex items-center gap-2 text-[var(--text)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-strong)] cursor-pointer"
-                    >
-                      <ExternalLink class="w-3.5 h-3.5" />
-                      <span>Open workspace in editor</span>
-                    </button>
-                  {/if}
                   <button
                     type="button"
                     role="menuitem"
@@ -238,40 +212,6 @@
               {/if}
             </div>
           {:else}
-            {#if editors.length > 0}
-              <div class="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] overflow-hidden">
-                <select
-                  aria-label="Choose editor"
-                  bind:value={cockpit.selectedEditorId}
-                  class="px-2 py-1.5 text-xs bg-transparent text-[var(--text-strong)] focus:outline-none"
-                >
-                  {#each editors as ed}
-                    <option value={ed.id} disabled={!ed.available}>
-                      {ed.label}{ed.available ? '' : ' (not installed)'}
-                    </option>
-                  {/each}
-                </select>
-                <button
-                  type="button"
-                  onclick={() => cockpit.openInEditor(run.run_id, cockpit.selectedEditorId)}
-                  class="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border-l border-[var(--border)] text-[var(--text-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                >
-                  <ExternalLink class="w-3.5 h-3.5" />
-                  Open
-                </button>
-              </div>
-            {/if}
-
-            {#if run.writer_owner?.includes('editor')}
-              <button
-                type="button"
-                onclick={() => cockpit.returnFromEditor(run.run_id)}
-                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ok-soft)] text-[var(--ok)] border border-[var(--ok-border)] cursor-pointer"
-              >
-                <RotateCcw class="w-3.5 h-3.5" />
-                Return Editor
-              </button>
-            {/if}
 
             {#if run.writer_owner?.includes('rex')}
               <button
@@ -435,15 +375,6 @@
                       <span class="text-[var(--ok)]">+{file.added}</span>
                       <span class="text-[var(--err)] ml-1.5">-{file.removed}</span>
                     </span>
-                    {#if cockpit.selectedEditorId}
-                      <button
-                        type="button"
-                        onclick={() => cockpit.openInEditor(run.run_id, cockpit.selectedEditorId, file.path)}
-                        class="text-[11px] px-2 py-0.5 rounded bg-[var(--bg-elev)] border border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-strong)] cursor-pointer"
-                      >
-                        Open file
-                      </button>
-                    {/if}
                   </div>
                 </div>
                 <pre class="p-3.5 text-xs font-mono overflow-x-auto leading-relaxed bg-[var(--bg-deep)]">{#each (file.hunkDiff || file.fullContextDiff).split('\n') as line}<div class={line.startsWith('+') && !line.startsWith('+++') ? 'text-[var(--ok)] bg-[var(--ok-soft)] px-1' : line.startsWith('-') && !line.startsWith('---') ? 'text-[var(--err)] bg-[var(--err-soft)] px-1' : 'text-[var(--text-muted)] px-1'}>{line}</div>{/each}</pre>

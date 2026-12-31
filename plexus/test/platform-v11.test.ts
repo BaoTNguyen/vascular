@@ -8,7 +8,6 @@ import {
 	calibrateRubricJudge,
 	classifyDiffRisk,
 	computeLiveOperationsMetrics,
-	discoverInstalledEditors,
 	evaluateAdversarialRun,
 	evaluateRiskClassifier,
 	exportTaskSnapshotsJsonl,
@@ -18,21 +17,6 @@ import {
 	scoreArteriesSearch,
 	startManagerServer,
 } from "../src/index.ts";
-
-test("universal IDE discovery lists available editors first and honors custom entries", () => {
-	const editors = discoverInstalledEditors([
-		{ id: "sh-test", label: "Shell Test", command: "sh", kind: "terminal" },
-		{ id: "missing-ide", label: "Missing IDE", command: "definitely-not-installed-ide-xyz", kind: "gui" },
-	]);
-	const sh = editors.find((e) => e.id === "sh-test");
-	const missing = editors.find((e) => e.id === "missing-ide");
-	assert.ok(sh?.available, "sh should resolve on PATH");
-	assert.equal(missing?.available, false);
-	assert.ok(editors.some((e) => e.id === "codium"));
-	assert.ok(editors.some((e) => e.id === "cursor"));
-	assert.ok(editors.some((e) => e.id === "code"));
-	assert.ok(editors.some((e) => e.id === "grok-build"));
-});
 
 test("2-layer risk gate enforces deterministic Layer 1 safety floor and Layer 2 System-1 threshold", () => {
 	const auth = classifyDiffRisk({
@@ -181,9 +165,6 @@ test("live metrics, file-scope leases, hybrid search, task snapshots, and Lab AP
 			const mBody = (await mRes.json()) as { tokenEquivalentCostUsd: number; localFreeTokens: number };
 			assert.equal(mBody.tokenEquivalentCostUsd, 3.0);
 			assert.equal(mBody.localFreeTokens, 2_200_000);
-
-			const edRes = await fetch(`${srv.url}/api/editors`);
-			assert.equal(edRes.status, 200);
 
 			const pRes = await fetch(`${srv.url}/api/projects`, {
 				method: "POST",

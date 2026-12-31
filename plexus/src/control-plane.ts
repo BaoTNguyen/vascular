@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
+import type { HeartdRpc } from "@vascular/contracts";
 import type { HeartdClient } from "./heartd-client.ts";
 import type { LedgerClient, LedgerEntryRow } from "./ledger.ts";
 import {
@@ -13,7 +14,16 @@ import {
 	type PlanDecision,
 } from "./planner.ts";
 import { assertSchemaName, type PulseClient, type PulseRunRow, type PulseSeatRow } from "./pulse.ts";
-import { launchRexHandoff, type RexLauncher } from "./rex.ts";
+import { loadFactoryRoutingConfig } from "./dispatcher.ts";
+import { canSee, canSeeSql, chiefThreadFor, type ProjectView } from "./project-view.ts";
+import { logScopeForRole, openSandboxLogForRun, recallForPrompt } from "./pulse-search.ts";
+import { launchRexTakeover, type RexLauncher } from "./rex.ts";
+import {
+	inspectWorktreeChanges,
+	materializeTaskWorktree,
+	taskBranchName,
+	type WorktreeReturnInspection,
+} from "./worktree.ts";
 
 export interface QueuedTurnRow {
 	id: number;
@@ -29,10 +39,11 @@ export interface GoalRow {
 	goal_id: string;
 	project: string;
 	spec: string;
-	status: "planning" | "awaiting_approval" | "approved" | "running" | "completed" | "failed";
+	status: "planning" | "awaiting_approval" | "approved" | "running" | "completed" | "failed" | "dismissed";
 	plan_card: PlanCard;
 	milestones: MilestoneNode[];
 	approved_by: string | null;
+	last_error?: string | null;
 	created_at: string;
 	updated_at: string;
 }
@@ -95,6 +106,8 @@ export type ChiefExecutor = (input: {
 	briefing: MorningBriefing;
 	decisionsMd: string;
 	history: ChiefMessageRow[];
+	/** Past factory events matching the message, looked up for the model so it needs no tools. */
+	logMatches: string;
 }) => Promise<{ reply: string; actions?: ChiefAction[] }>;
 
 export interface GoalDispatchOutcome {
@@ -114,6 +127,7 @@ export interface ControlPlaneOptions {
 	workdir?: string;
 	classifier?: MilestoneClassifier;
 	goalDispatcher?: GoalDispatcher;
+	onGoalFailed?: (goal: GoalRow, reason: string) => void;
 	rexLauncher?: RexLauncher;
 	rexBin?: string;
 	vascularBin?: string;
@@ -255,10 +269,12 @@ export class ControlPlane {
 	readonly #workdir: string;
 	readonly #classifier: MilestoneClassifier | undefined;
 	readonly #goalDispatcher: GoalDispatcher | undefined;
+	readonly #onGoalFailed: ControlPlaneOptions["onGoalFailed"];
 	readonly #activeGoalDispatches = new Map<string, Promise<GoalDispatchOutcome>>();
 	readonly #rexLauncher: RexLauncher | undefined;
 	readonly #rexBin: string | undefined;
 	readonly #vascularBin: string | undefined;
+	readonly #rexTakeovers = new Map<string, { worktreePath: string; branch: string; headSha: string }>();
 	readonly #reflector: ReflectionSynthesizer;
 	readonly #chief: ChiefExecutor;
 	readonly #stallMs: number;
@@ -334,6 +350,10 @@ export class ControlPlane {
 		spec: string;
 		decisions?: PlanDecision[];
 		milestones?: MilestoneNode[];
+		preferredSeatId?: string;
+		readOnly?: boolean;
+		verifyCmd?: string;
+		autoApprove?: boolean;
 	}): Promise<GoalRow> {
 		const goalId = `goal-${randomUUID().slice(0, 8)}`;
 		const rawDecisions: PlanDecision[] =
@@ -359,7 +379,13 @@ export class ControlPlane {
 			rawMilestones,
 			this.#classifier,
 		);
-		const planCard: PlanCard = { planId: `plan-${goalId}`, decisions: rawDecisions };
+		const planCard: PlanCard = {
+			planId: `plan-${goalId}`,
+			decisions: rawDecisions,
+			...(input.preferredSeatId ? { preferredSeatId: input.preferredSeatId } : {}),
+			...(input.readOnly ? { readOnly: true } : {}),
+			...(input.verifyCmd?.trim() ? { verifyCmd: input.verifyCmd.trim() } : {}),
+		};
 
 		const res = await this.#pool.query<GoalRow>(
 			`INSERT INTO "${this.#schema}".goals (goal_id, project, spec, status, plan_card, milestones)
@@ -373,16 +399,91 @@ export class ControlPlane {
 			kind: "goal.created",
 			project: input.project,
 			run_id: goalId,
-			payload: { goal_id: goalId, classifications },
+			payload: {
+				goal_id: goalId,
+				classifications,
+				preferred_seat_id: input.preferredSeatId ?? null,
+				read_only: Boolean(input.readOnly),
+			},
+		});
+		const created = res.rows[0]!;
+		if (input.autoApprove) {
+			return this.approveGoal(created.goal_id, "operator");
+		}
+		return created;
+	}
+
+	async reconcileOrphanedChildRuns(goalId?: string, targetStatus: "superseded" | "dismissed" = "superseded"): Promise<number> {
+		if (goalId) {
+			const res = await this.#pool.query(
+				`UPDATE "${this.#schema}".runs
+				 SET status = CASE WHEN status IN ('failed', 'error', 'crashed', 'needs_review', 'awaiting_review', 'stalled', 'blocked') THEN $2 ELSE status END,
+				     writer_owner = NULL,
+				     writer_since = NULL
+				 WHERE run_id LIKE $1`,
+				[`%${goalId}%`, targetStatus],
+			);
+			return res.rowCount ?? 0;
+		}
+		const res = await this.#pool.query(
+			`UPDATE "${this.#schema}".runs r
+			 SET status = CASE
+			       WHEN r.status IN ('failed', 'error', 'crashed', 'needs_review', 'awaiting_review', 'stalled', 'blocked')
+			       THEN CASE WHEN g.status = 'dismissed' THEN 'dismissed' ELSE 'superseded' END
+			       ELSE r.status
+			     END,
+			     writer_owner = NULL,
+			     writer_since = NULL
+			 FROM "${this.#schema}".goals g
+			 WHERE g.status IN ('completed', 'dismissed')
+			   AND r.run_id LIKE '%' || g.goal_id || '%'
+			   AND (
+			     r.status IN ('failed', 'error', 'crashed', 'needs_review', 'awaiting_review', 'stalled', 'blocked')
+			     OR r.writer_owner IS NOT NULL
+			   )`,
+		);
+		return res.rowCount ?? 0;
+	}
+
+	async dismissGoal(goalId: string, reason?: string): Promise<GoalRow> {
+		const goal = await this.getGoal(goalId);
+		if (!goal) throw new Error(`unknown goal: ${goalId}`);
+		const res = await this.#pool.query<GoalRow>(
+			`UPDATE "${this.#schema}".goals
+			 SET status = 'dismissed', updated_at = NOW()
+			 WHERE goal_id = $1
+			 RETURNING goal_id, project, spec, status, plan_card, milestones, approved_by, created_at::text, updated_at::text`,
+			[goalId],
+		);
+		await this.reconcileOrphanedChildRuns(goalId, "dismissed");
+		await this.#pulse.emit({
+			ts: new Date().toISOString(),
+			source: "manager",
+			kind: "goal.dismissed",
+			project: goal.project,
+			run_id: goalId,
+			payload: { goal_id: goalId, reason: reason ?? null },
 		});
 		return res.rows[0]!;
 	}
 
-	async listGoals(limit = 30): Promise<GoalRow[]> {
+	async listGoals(limit = 30, view?: ProjectView): Promise<GoalRow[]> {
+		const values: unknown[] = [limit];
+		const where = view ? `WHERE ${canSeeSql(view, values)}` : "";
 		const res = await this.#pool.query<GoalRow>(
-			`SELECT goal_id, project, spec, status, plan_card, milestones, approved_by, created_at::text, updated_at::text
-			 FROM "${this.#schema}".goals ORDER BY created_at DESC LIMIT $1`,
-			[limit],
+			`SELECT g.goal_id, g.project, g.spec, g.status, g.plan_card, g.milestones, g.approved_by,
+			        CASE WHEN g.status = 'failed' THEN fe.reason ELSE NULL END AS last_error,
+			        g.created_at::text, g.updated_at::text
+			 FROM "${this.#schema}".goals g
+			 LEFT JOIN LATERAL (
+			   SELECT envelope->'payload'->>'reason' AS reason
+			   FROM "${this.#schema}".events
+			   WHERE run_id = g.goal_id AND kind = 'goal.failed'
+			   ORDER BY id DESC
+			   LIMIT 1
+			 ) fe ON TRUE
+			 ${where} ORDER BY g.created_at DESC LIMIT $1`,
+			values,
 		);
 		return res.rows;
 	}
@@ -450,7 +551,7 @@ export class ControlPlane {
 	 * `approved -> running -> completed | failed` and streaming lifecycle events over Pulse/SSE.
 	 * Idempotent while a dispatch for `goalId` is already in flight.
 	 */
-	async dispatchGoal(goalId: string): Promise<GoalDispatchOutcome> {
+	async dispatchGoal(goalId: string, resuming = false): Promise<GoalDispatchOutcome> {
 		const existing = this.#activeGoalDispatches.get(goalId);
 		if (existing) return existing;
 
@@ -462,7 +563,7 @@ export class ControlPlane {
 		const runPromise = (async (): Promise<GoalDispatchOutcome> => {
 			const goal = await this.getGoal(goalId);
 			if (!goal) throw new Error(`unknown goal: ${goalId}`);
-			if (goal.status !== "approved" && goal.status !== "failed") {
+			if (goal.status !== "approved" && goal.status !== "failed" && !(resuming && goal.status === "running")) {
 				return {
 					ok: goal.status === "completed",
 					milestoneResults: [],
@@ -495,10 +596,17 @@ export class ControlPlane {
 			}
 
 			const terminal = outcome.ok ? "completed" : "failed";
-			await this.#pool.query(
-				`UPDATE "${this.#schema}".goals SET status = $2, updated_at = NOW() WHERE goal_id = $1`,
+			const updated = await this.#pool.query(
+				`UPDATE "${this.#schema}".goals SET status = $2, updated_at = NOW() WHERE goal_id = $1 AND status <> 'dismissed'`,
 				[goalId, terminal],
 			);
+			if ((updated.rowCount ?? 0) === 0) {
+				// Goal was dismissed while work was in flight; keep it closed and skip failure/completion hooks.
+				return outcome;
+			}
+			if (terminal === "completed") {
+				await this.reconcileOrphanedChildRuns(goalId, "superseded").catch(() => {});
+			}
 			await this.#pulse.emit({
 				ts: new Date().toISOString(),
 				source: "plexus",
@@ -512,6 +620,7 @@ export class ControlPlane {
 					reason: outcome.reason ?? null,
 				},
 			});
+			if (!outcome.ok) this.#onGoalFailed?.(goal, outcome.reason ?? "no reason recorded");
 			return outcome;
 		})().finally(() => {
 			this.#activeGoalDispatches.delete(goalId);
@@ -519,6 +628,24 @@ export class ControlPlane {
 
 		this.#activeGoalDispatches.set(goalId, runPromise);
 		return runPromise;
+	}
+
+	/**
+	 * Picks up goals a restart cut off, including ones waiting on a merge card. Finished milestones are not redone: each
+	 * workflow returns its stored result.
+	 */
+	async resumeRunningGoals(): Promise<string[]> {
+		await this.reconcileOrphanedChildRuns().catch(() => {});
+		if (!this.#goalDispatcher) return [];
+		const res = await this.#pool.query<{ goal_id: string }>(
+			`SELECT goal_id FROM "${this.#schema}".goals WHERE status = 'running' ORDER BY created_at`,
+		);
+		for (const { goal_id } of res.rows) {
+			void this.dispatchGoal(goal_id, true).catch((err: Error) => {
+				console.error(JSON.stringify({ service: "plexus", event: "goal_resume_failed", goal_id, error: err.message }));
+			});
+		}
+		return res.rows.map((r) => r.goal_id);
 	}
 
 	async waitForIdleGoals(): Promise<void> {
@@ -586,14 +713,7 @@ export class ControlPlane {
 		const item = next.rows[0];
 		if (!item) return { dispatched: false };
 
-		const reply = await this.#heartd.call({
-			v: 1,
-			op: "resume_run",
-			run_id: runId,
-			mode: "headless",
-			owner: "dashboard",
-			message: item.message,
-		});
+		const reply = await this.#resumeHeadless(runId, "dashboard", item.message);
 		if (reply.op !== "ok") {
 			return { dispatched: false, item, reply };
 		}
@@ -605,15 +725,29 @@ export class ControlPlane {
 	}
 
 	async steerRun(runId: string, message: string, owner = "dashboard"): Promise<unknown> {
+		return this.#resumeHeadless(runId, owner, message);
+	}
+
+	/** heartd starts the follow-up sandbox itself, so its log access is opened from here. */
+	async #resumeHeadless(runId: string, owner: string, message?: string): Promise<HeartdRpc> {
 		if (!this.#heartd) throw new Error("heartd client not configured");
-		return this.#heartd.call({
+		const reply = await this.#heartd.call({
 			v: 1,
 			op: "resume_run",
 			run_id: runId,
 			mode: "headless",
 			owner,
-			message,
+			...(message ? { message } : {}),
 		});
+		if (reply.op === "ok" && typeof reply.child_run_id === "string") {
+			const parent = await this.#pulse.getRun(runId);
+			if (parent) {
+				await openSandboxLogForRun(this.#pulse, loadFactoryRoutingConfig(this.#workdir), parent, reply.child_run_id).catch((err: Error) => {
+					console.error(JSON.stringify({ service: "plexus", event: "pulse_log_unavailable", run_id: reply.child_run_id, error: err.message }));
+				});
+			}
+		}
+		return reply;
 	}
 
 	async stopRun(runId: string, reason = "operator requested"): Promise<unknown> {
@@ -623,15 +757,7 @@ export class ControlPlane {
 	}
 
 	async forkRun(runId: string, message?: string): Promise<unknown> {
-		if (!this.#heartd) throw new Error("heartd client not configured");
-		return this.#heartd.call({
-			v: 1,
-			op: "resume_run",
-			run_id: runId,
-			mode: "headless",
-			owner: `fork-${randomUUID().slice(0, 6)}`,
-			...(message ? { message } : {}),
-		});
+		return this.#resumeHeadless(runId, `fork-${randomUUID().slice(0, 6)}`, message);
 	}
 
 	async handoffToRex(runId: string, cwd?: string): Promise<{
@@ -640,6 +766,9 @@ export class ControlPlane {
 		writer_owner: string;
 		rex_session_id: string;
 		rex_label: string;
+		worktree_path: string;
+		branch: string | null;
+		head_sha: string | null;
 		resume_command: string[];
 	}> {
 		if (!this.#heartd) throw new Error("heartd client not configured");
@@ -654,16 +783,42 @@ export class ControlPlane {
 			const msg = reply.op === "error" ? reply.message : JSON.stringify(reply);
 			throw new Error(`heartd handoff rejected: ${msg}`);
 		}
-		const resumeCommand =
-			Array.isArray(reply.resume_command) && reply.resume_command.length > 0
-				? reply.resume_command
-				: ["sh"];
+
+		// Resolve task branch & materialize a real persistent host worktree.
+		let targetCwd = cwd ?? this.#workdir;
+		let branch: string | null = null;
+		let headSha: string | null = null;
+		if (!cwd) {
+			try {
+				const runRow = await this.#pulse.getRun(runId);
+				const labels = (runRow?.manifest as { labels?: Record<string, unknown> } | undefined)?.labels;
+				const workflowId =
+					typeof labels?.workflow_id === "string" && labels.workflow_id.trim()
+						? labels.workflow_id.trim()
+						: runId.replace(/^bld-/, "");
+				const candidateBranch = taskBranchName(workflowId);
+				const wt = materializeTaskWorktree(this.#workdir, candidateBranch);
+				targetCwd = wt.worktreePath;
+				branch = wt.branch;
+				headSha = wt.headSha;
+				this.#rexTakeovers.set(runId, { worktreePath: wt.worktreePath, branch: wt.branch, headSha: wt.headSha });
+			} catch {
+				// Non-git workdir or test stub: fall back gracefully to this.#workdir.
+				targetCwd = this.#workdir;
+			}
+		}
+
+		// Interactive shell in the real host worktree (never replay a broken container session ID).
+		const shell = process.env.SHELL?.trim();
+		const shellCommand = shell ? [shell, "-l"] : ["sh"];
 		try {
-			const launched = await launchRexHandoff(
+			const launched = await launchRexTakeover(
 				{
 					runId,
-					resumeCommand,
-					cwd: cwd ?? this.#workdir,
+					cwd: targetCwd,
+					...(branch ? { branch } : {}),
+					...(headSha ? { headSha } : {}),
+					command: shellCommand,
 					owner: "rex",
 					rexBin: this.#rexBin,
 					vascularBin: this.#vascularBin,
@@ -676,9 +831,13 @@ export class ControlPlane {
 				writer_owner: "rex",
 				rex_session_id: launched.rexSessionId,
 				rex_label: launched.label,
-				resume_command: resumeCommand,
+				worktree_path: targetCwd,
+				branch,
+				head_sha: headSha,
+				resume_command: shellCommand,
 			};
 		} catch (err) {
+			this.#rexTakeovers.delete(runId);
 			// Never leave a stranded writer lock if Rex fails to spawn.
 			await this.#heartd
 				.call({ v: 1, op: "release_writer", run_id: runId, owner: "rex" })
@@ -687,18 +846,69 @@ export class ControlPlane {
 		}
 	}
 
+	/**
+	 * Return path after human exits Rex takeover:
+	 * releases the writer lease and inspects the materialized worktree for new commits or dirty edits
+	 * so the UI/CLI can offer Re-verify or Resume agent from the updated commit.
+	 */
+	async returnFromRex(runId: string): Promise<{
+		run_id: string;
+		released: boolean;
+		inspection: WorktreeReturnInspection | null;
+	}> {
+		let released = false;
+		if (this.#heartd) {
+			const rep = await this.#heartd
+				.call({ v: 1, op: "release_writer", run_id: runId, owner: "rex" })
+				.catch(() => null);
+			released = rep?.op === "ok";
+		}
+		const takeover = this.#rexTakeovers.get(runId);
+		let inspection: WorktreeReturnInspection | null = null;
+		if (takeover) {
+			try {
+				inspection = inspectWorktreeChanges(takeover.worktreePath, takeover.branch, takeover.headSha);
+			} catch {
+				inspection = null;
+			}
+			this.#rexTakeovers.delete(runId);
+		}
+		await this.#pulse
+			.emit({
+				ts: new Date().toISOString(),
+				source: "plexus",
+				kind: "rex.returned",
+				project: "vascular",
+				run_id: runId,
+				payload: {
+					released,
+					has_changes: inspection?.hasChanges ?? false,
+					new_commits: inspection?.newCommits ?? 0,
+					dirty_files: inspection?.dirtyFiles ?? [],
+					head_sha: inspection?.headSha ?? null,
+					branch: inspection?.branch ?? null,
+				},
+			})
+			.catch(() => {});
+		return { run_id: runId, released, inspection };
+	}
+
 	// ---- Morning Briefing & Session Reflection ----
 
-	async buildMorningBriefing(project = "vascular"): Promise<MorningBriefing> {
+	/** `view` limits it to what one chat may see; without it, the operator's own page lists every project. */
+	async buildMorningBriefing(project = "vascular", view?: ProjectView): Promise<MorningBriefing> {
+		const values: unknown[] = [];
+		const where = view ? `WHERE ${canSeeSql(view, values)}` : "";
 		const [runs, seats, usageToday, goals, proposedLedger] = await Promise.all([
-			this.#pulse.listRuns(100),
+			this.#pulse.listRuns(100, view),
 			this.#pulse.listSeats(),
 			this.#pulse.seatUsageToday(),
-			this.listGoals(50),
+			this.listGoals(50, view),
 			this.#ledger.listProposed(project),
 		]);
 		const liveRes = await this.#pool.query<{ run_id: string; project: string; status: string; updated_at: string }>(
-			`SELECT run_id, project, status, updated_at::text FROM "${this.#schema}".runs ORDER BY updated_at DESC LIMIT 100`,
+			`SELECT run_id, project, status, updated_at::text FROM "${this.#schema}".runs ${where} ORDER BY updated_at DESC LIMIT 100`,
+			values,
 		);
 		const now = Date.now();
 		const stalled = liveRes.rows.filter(
@@ -817,13 +1027,19 @@ export class ControlPlane {
 		return res.rows;
 	}
 
+	chiefThread(threadId: string, project: string): string {
+		return chiefThreadFor(threadId, project, loadFactoryRoutingConfig(this.#workdir).privateProjects ?? []);
+	}
+
 	async sendChiefMessage(input: {
 		message: string;
 		threadId?: string;
 		project?: string;
 	}): Promise<{ reply: ChiefMessageRow; actionResults: Record<string, unknown>[] }> {
-		const threadId = input.threadId ?? "default";
 		const project = input.project ?? "vascular";
+		const routing = loadFactoryRoutingConfig(this.#workdir);
+		const view: ProjectView = { project, privateProjects: routing.privateProjects ?? [] };
+		const threadId = this.chiefThread(input.threadId ?? "default", project);
 
 		await this.#pool.query(
 			`INSERT INTO "${this.#schema}".chief_messages (thread_id, role, content, actions)
@@ -831,10 +1047,11 @@ export class ControlPlane {
 			[threadId, input.message],
 		);
 
-		const [briefing, decisionsMd, history] = await Promise.all([
-			this.buildMorningBriefing(project),
+		const [briefing, decisionsMd, history, logMatches] = await Promise.all([
+			this.buildMorningBriefing(project, view),
 			this.#ledger.renderDecisionsMd(project),
 			this.listChiefMessages(threadId, 20),
+			recallForPrompt(logScopeForRole(this.#pulse, routing, "chief", project), input.message),
 		]);
 
 		const out = await this.#chief({
@@ -843,10 +1060,15 @@ export class ControlPlane {
 			briefing,
 			decisionsMd,
 			history,
+			logMatches,
 		});
 
 		const actionResults: Record<string, unknown>[] = [];
 		for (const act of out.actions ?? []) {
+			if (typeof act.params?.run_id === "string") {
+				const run = await this.#pulse.getRun(act.params.run_id);
+				if (run && !canSee(view, run.project)) continue;
+			}
 			if (act.tool === "create_goal" && typeof act.params?.spec === "string") {
 				const goal = await this.createGoal({ project, spec: act.params.spec });
 				actionResults.push({ tool: "create_goal", goal_id: goal.goal_id, milestones: goal.milestones });

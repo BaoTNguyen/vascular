@@ -153,6 +153,17 @@ export interface UnifiedAttentionItem {
   costUsd?: number;
 }
 
+export interface UnifiedRunningItem {
+  id: string;
+  source: 'run' | 'goal';
+  project: string;
+  title: string;
+  subtitle: string;
+  runId?: string;
+  goalId?: string;
+  costUsd?: number;
+}
+
 export interface SeatStatus {
   seat_id: string;
   vendor: string;
@@ -458,23 +469,6 @@ export interface LedgerEntry {
   status: string;
 }
 
-export interface EditorDescriptor {
-  id: string;
-  label: string;
-  command: string;
-  available: boolean;
-  kind: string;
-}
-
-export interface EditorLaunchReply {
-  ok: boolean;
-  editorId: string;
-  label: string;
-  worktreePath: string;
-  pid?: number | null;
-  error?: string | null;
-}
-
 export interface RexHandoffReply {
   run_id: string;
   session_id?: string | null;
@@ -553,7 +547,6 @@ export interface FleetSnapshot {
   chiefThreadId?: string;
   metrics: LiveOperationsMetrics;
   quotas: SeatQuotaRow[];
-  editors: EditorDescriptor[];
   projects: RegisteredProject[];
   leases: FileLeaseRow[];
   lab: LabOverview;

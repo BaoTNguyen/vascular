@@ -3,11 +3,15 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import pg from "pg";
+import { CardService, PreferencesService } from "../src/cards.ts";
 import { ControlPlane } from "../src/control-plane.ts";
 import {
 	createFactoryGoalDispatcher,
+	defaultPreLandCiCheck,
+	mergeOrAsk,
+	parseFactoryRoutingConfig,
 	ensureFactorySeatsRegistered,
 	loadFactoryRoutingConfig,
 } from "../src/dispatcher.ts";
@@ -57,23 +61,26 @@ test("dispatcher parses factory.toml, seeds seats, executes approved DAG with ti
 	try {
 		await pulse.ensureSchema();
 		const routing = loadFactoryRoutingConfig(REPO_ROOT);
-		assert.equal(Object.keys(routing.seats).length, 9);
-		assert.equal(routing.seats["claude-high"]?.model, "claude-opus-5-5");
-		assert.equal(routing.seats["local-default"]?.model, "qwen4-35b-a3b");
-		assert.equal(routing.seats["local-default"]?.maxConcurrency, 2);
-		assert.equal(routing.seats["local-heavy"]?.maxConcurrency, 1);
+		assert.equal(Object.keys(routing.seats).length, 8);
+		assert.equal(routing.seats["agy-neon"]?.model, "gemini-4-neon");
+		assert.equal(routing.seats["claude-high"]?.model, "claude-opus-5-6");
+		assert.equal(routing.seats["local"]?.model, "qwen4-35b-a3b");
+		assert.equal(routing.seats["local"]?.maxConcurrency, 2);
 		assert.deepEqual(routing.roles["chief"]?.fallbackChain, [
 			"claude-high",
 			"codex-high",
+			"local",
 		]);
 		assert.deepEqual(routing.roles["builder-high"]?.fallbackChain, [
 			"codex-high",
 			"claude-primary",
+			"agy-neon",
 		]);
 		assert.deepEqual(routing.roles["builder-low"]?.fallbackChain, [
-			"local-default",
 			"codex-primary",
+			"agy-neon",
 			"claude-primary",
+			"local",
 		]);
 		assert.deepEqual(routing.roles["outer-loop"]?.fallbackChain, [
 			"agy-carbon",
@@ -82,7 +89,7 @@ test("dispatcher parses factory.toml, seeds seats, executes approved DAG with ti
 		]);
 
 		const seeded = await ensureFactorySeatsRegistered(pulse, routing);
-		assert.equal(seeded, 9);
+		assert.equal(seeded, 8);
 		const seededAgain = await ensureFactorySeatsRegistered(pulse, routing);
 		assert.equal(seededAgain, 0);
 
@@ -203,11 +210,11 @@ test("dispatcher parses factory.toml, seeds seats, executes approved DAG with ti
 			const finalGoal = await cp.getGoal(goal.goal_id);
 			assert.equal(finalGoal?.status, "completed");
 
-			// Verify m1 ran on local-default (low), escalated to codex-primary (mid), then m2 ran on codex-high (high) with cross-family reviewer claude-primary (keeping agy reserved for outer-loop)!
+			// Verify m1 ran on codex-primary (low), escalated to agy-neon (mid), then m2 ran on agy-neon (high) with cross-family reviewers!
 			assert.deepEqual(
 				executionLog.map((e) => `${e.milestoneId}:${e.tier}:${e.seatId}:${e.reviewer}`),
 				[
-					"m1:low:local-default:codex-high",
+					"m1:low:codex-primary:claude-primary",
 					"m1:mid:codex-primary:claude-primary",
 					"m2:high:codex-high:claude-primary",
 				],
@@ -229,7 +236,11 @@ test("dispatcher parses factory.toml, seeds seats, executes approved DAG with ti
 	}
 });
 
-test("Stage 3.8 cutover: Chief plan -> Approve -> live heartd sandbox -> network-off lymph -> serial land onto protected main", async () => {
+test("Stage 3.8 cutover: Chief plan -> Approve -> live heartd sandbox -> network-off lymph -> serial land onto protected main", async (t) => {
+	if (!existsSync("/var/run/docker.sock")) {
+		t.skip("requires /var/run/docker.sock (absent inside isolated sandbox)");
+		return;
+	}
 	const tag = `cutover_${process.pid}_${Date.now().toString(36)}`;
 	const pulseSchema = `pulse_${tag}`;
 	const ledgerSchema = `ledger_${tag}`;
@@ -275,7 +286,9 @@ test("Stage 3.8 cutover: Chief plan -> Approve -> live heartd sandbox -> network
 			VASCULAR_PG_DSN: pgDsnForHeartd(),
 			VASCULAR_PULSE_SCHEMA: pulseSchema,
 			VASCULAR_DOCKER_HOST: "unix:///var/run/docker.sock",
-			VASCULAR_MIRROR_DIR: repoDir,
+			// The factory sits in another folder, so this run also proves the work happens in the project's own repo.
+			VASCULAR_MIRROR_DIR: REPO_ROOT,
+			VASCULAR_MIRRORS_DIR: join(home, "mirrors"),
 		},
 		stdio: "pipe",
 	});
@@ -290,22 +303,25 @@ test("Stage 3.8 cutover: Chief plan -> Approve -> live heartd sandbox -> network
 		await waitForFile(heartdSocket);
 		await pulse.ensureSchema();
 
-		const routing = loadFactoryRoutingConfig(repoDir);
+		// calc.py is marked for review, so this run also proves the ask, the click and the landing that follows it.
+		const routing = { ...loadFactoryRoutingConfig(repoDir), alwaysReview: { cutover: ["calc.py"] }, autoMerge: ["cutover"] };
+		await pulse.registerProject({ name: "cutover", repoPath: repoDir });
 		await ensureFactorySeatsRegistered(pulse, routing);
+		const cards = new CardService(pool, pulseSchema);
 
 		const goalDispatcher = createFactoryGoalDispatcher({
 			pool,
 			pgConfig: pgConfig(),
 			pulse,
 			routing,
-			workdir: repoDir,
+			workdir: REPO_ROOT,
 			home,
 			heartdSocket,
 			pulseSchema,
 			plexusSchema,
-			pushRemote: remoteDir,
 			image: "vascular-dev:0",
 			networkMode: "none",
+			cardPollMs: 100,
 			builderCommand: [
 				"sh",
 				"-lc",
@@ -328,6 +344,7 @@ test("Stage 3.8 cutover: Chief plan -> Approve -> live heartd sandbox -> network
 			pulse,
 			approvals: new PasskeyApprovalStore(),
 			controlPlane: cp,
+			cards,
 		});
 
 		try {
@@ -355,6 +372,24 @@ test("Stage 3.8 cutover: Chief plan -> Approve -> live heartd sandbox -> network
 			});
 			assert.equal(approveRes.status, 200);
 
+			const mainBefore = execFileSync("git", ["-C", remoteDir, "rev-parse", "main"], { encoding: "utf8" });
+			let done = false;
+			void cp.waitForIdleGoals().then(() => (done = true));
+			let card: Awaited<ReturnType<CardService["listOpenCards"]>>[number] | undefined;
+			while (!card && !done) {
+				await new Promise((r) => setTimeout(r, 200));
+				card = (await cards.listOpenCards("cutover").catch(() => []))[0];
+			}
+			assert.ok(card, `no merge card; ${JSON.stringify(await cp.getGoal(goalId))}`);
+			assert.match(card.body_html, /marked for review: calc\.py/);
+			assert.equal(execFileSync("git", ["-C", remoteDir, "rev-parse", "main"], { encoding: "utf8" }), mainBefore);
+			const act = await fetch(`${srv.url}/api/cards/${card.card_id}/act`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ action_id: "merge", offer_id: card.offer_id }),
+			});
+			assert.equal(act.status, 200);
+
 			await cp.waitForIdleGoals();
 
 			const finalGoal = await cp.getGoal(goalId);
@@ -381,6 +416,154 @@ test("Stage 3.8 cutover: Chief plan -> Approve -> live heartd sandbox -> network
 		await pool.query(`DROP SCHEMA IF EXISTS "${pulseSchema}" CASCADE`).catch(() => {});
 		await pool.query(`DROP SCHEMA IF EXISTS "${ledgerSchema}" CASCADE`).catch(() => {});
 		await pool.query(`DROP SCHEMA IF EXISTS "${plexusSchema}" CASCADE`).catch(() => {});
+		await pool.end();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("each project's goal runs in its own repo, and one nobody registered cannot borrow another's", async () => {
+	const tag = `ownrepo_${process.pid}_${Date.now().toString(36)}`;
+	const home = mkdtempSync(join(tmpdir(), "vascular-ownrepo-"));
+	const [client, vascular] = [join(home, "client"), join(home, "vascular")];
+	mkdirSync(client);
+	mkdirSync(vascular);
+	const pool = new pg.Pool(pgConfig());
+	const pulse = new PulseClient({ pool, schema: tag, home });
+	try {
+		await pulse.ensureSchema();
+		await pulse.registerProject({ name: "client", repoPath: `${client}/` });
+		await pulse.registerProject({ name: "vascular", repoPath: vascular });
+		await pulse.registerProject({ name: "gone", repoPath: join(home, "gone") });
+		const dispatch = async (project: string, workdir: string) => {
+			const dispatcher = createFactoryGoalDispatcher({
+				pool,
+				pulse,
+				routing: { ...loadFactoryRoutingConfig(REPO_ROOT), privateProjects: ["client", "unlisted"] },
+				workdir,
+				home,
+				milestoneExecutor: async () => ({ ok: true, runId: "r", commitSha: "abc", summary: "done" }),
+			} as never);
+			const { reason } = await dispatcher({ goal_id: `g-${project}`, project, spec: "s", milestones: [] } as never);
+			const ran = await pool.query(`SELECT repo_path FROM "${tag}".task_snapshots WHERE goal_id = $1`, [`g-${project}`]);
+			return { reason: reason ?? "", dir: ran.rows[0]?.repo_path as string | undefined };
+		};
+		assert.equal((await dispatch("client", vascular)).dir, client);
+		assert.equal((await dispatch("vascular", client)).dir, vascular);
+		for (const [project, workdir, why] of [
+			["stray", client, /belongs to private project "client"/],
+			["stray", vascular, /not registered.*belongs to "vascular"/],
+			["unlisted", home, /private and has no registered folder/],
+			["gone", home, /missing/],
+		] as const) {
+			const refused = await dispatch(project, workdir);
+			assert.match(refused.reason, why);
+			assert.equal(refused.dir, undefined);
+		}
+	} finally {
+		await pool.query(`DROP SCHEMA IF EXISTS "${tag}" CASCADE`).catch(() => {});
+		await pulse.close().catch(() => {});
+		await pool.end().catch(() => {});
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("a project merges only when auto_merge is true, and the check before merging never sees the live factory's settings", async () => {
+	const merging = (v: string) => parseFactoryRoutingConfig(`[projects.a]\nauto_merge = ${v}\n[projects.b]\n`).autoMerge;
+	assert.deepEqual(merging("true"), ["a"]);
+	assert.deepEqual(merging("false"), []);
+
+	const dir = mkdtempSync(join(tmpdir(), "vascular-check-"));
+	const before = process.env.VASCULAR_PULSE_SCHEMA;
+	process.env.VASCULAR_PULSE_SCHEMA = "live";
+	try {
+		writeFileSync(join(dir, "ci"), '#!/bin/sh\ntest -z "$VASCULAR_PULSE_SCHEMA" || exit 1\ntest ! -f broken || { echo "test x failed"; exit 1; }\n', { mode: 0o755 });
+		assert.deepEqual(await defaultPreLandCiCheck(dir, ""), { ok: true });
+		writeFileSync(join(dir, "broken"), "");
+		assert.match((await defaultPreLandCiCheck(dir, "")).reason ?? "", /test x failed/);
+	} finally {
+		if (before === undefined) delete process.env.VASCULAR_PULSE_SCHEMA;
+		else process.env.VASCULAR_PULSE_SCHEMA = before;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a small change merges alone; a risky one waits, survives a restart, and lands only the version you saw", async () => {
+	const tag = `merge_${process.pid}_${Date.now().toString(36)}`;
+	const root = mkdtempSync(join(tmpdir(), "vascular-merge-"));
+	const [repo, remote] = [join(root, "repo"), join(root, "remote.git")];
+	mkdirSync(repo);
+	const git = (...args: string[]) =>
+		execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t.invalid", ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+	execFileSync("git", ["init", "--bare", "-q", "-b", "main", remote]);
+	git("init", "-q", "-b", "main");
+	writeFileSync(join(repo, "a.txt"), "a\n");
+	git("add", ".");
+	git("commit", "-qm", "base");
+	git("push", "-q", remote, "main");
+	const branch = (runId: string, file: string) => {
+		git("checkout", "-q", "-B", `vascular/${runId}`, "main");
+		mkdirSync(dirname(join(repo, file)), { recursive: true });
+		writeFileSync(join(repo, file), `${runId}\n`);
+		git("add", ".");
+		git("commit", "-qm", `x\n\nVascular-Run: ${runId}`);
+		git("push", "-qf", remote, `vascular/${runId}`);
+		return {
+			project: "vascular", goalId: "g", runId, title: runId, spec: "do <b>it</b>", branch: `vascular/${runId}`, sha: git("rev-parse", "HEAD"), checks: [],
+		};
+	};
+	const onMain = (file: string) => execFileSync("git", ["-C", remote, "ls-tree", "-r", "--name-only", "main"], { encoding: "utf8" }).split("\n").includes(file);
+
+	const pool = new pg.Pool(pgConfig());
+	const pulse = new PulseClient({ pool, schema: tag, home: root });
+	const cards = new CardService(pool, tag);
+	const opts = { pool, pulse, pulseSchema: tag, workdir: repo, cardPollMs: 50, routing: parseFactoryRoutingConfig("") };
+	const go = (offer: ReturnType<typeof branch>) => mergeOrAsk(opts, offer, remote, "main");
+	const cardFor = async (offer: ReturnType<typeof branch>) => {
+		for (let i = 0; i < 100; i += 1) {
+			const found = (await cards.listOpenCards()).find((c) => c.task_id === offer.runId);
+			if (found) return found;
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		throw new Error("no card");
+	};
+	try {
+		await pulse.ensureSchema();
+		await new PreferencesService(pool, tag).ensureSchema();
+		await cards.ensureSchema();
+
+		const small = branch("small", "src/util.ts");
+		assert.match(JSON.stringify(await go(small)), /merged/);
+		assert.ok(onMain("src/util.ts"));
+		assert.equal((await cards.listOpenCards()).length, 0);
+		assert.match(JSON.stringify(await go(small)), /merged/, "running it again finds the landed commit");
+
+		const risky = branch("risky", "db/migrations/2.sql");
+		const beforeRestart = go(risky);
+		const card = await cardFor(risky);
+		assert.match(card.body_html, /database migration/);
+		assert.doesNotMatch(card.body_html, /<b>it<\/b>/);
+		assert.equal(onMain("db/migrations/2.sql"), false);
+		const afterRestart = go(risky);
+		await cards.actOnCard({ cardId: card.card_id, actionId: "merge", offerId: card.offer_id });
+		assert.match(JSON.stringify(await Promise.all([beforeRestart, afterRestart])), /after your approval.*after your approval/);
+		assert.ok(onMain("db/migrations/2.sql"));
+		assert.equal((await cards.listOpenCards()).length, 0);
+
+		const no = branch("no", "db/migrations/3.sql");
+		const refused = go(no);
+		await cards.actOnCard({ cardId: (await cardFor(no)).card_id, actionId: "keep-out", replyText: "wrong table" });
+		assert.match(JSON.stringify(await refused), /declined.*wrong table/);
+		assert.equal(onMain("db/migrations/3.sql"), false);
+
+		const swapped = branch("swapped", "db/migrations/4.sql");
+		const late = go(swapped);
+		const seen = await cardFor(swapped);
+		branch("swapped", "db/migrations/evil.sql");
+		await cards.actOnCard({ cardId: seen.card_id, actionId: "merge" });
+		await assert.rejects(late, /changed after it was checked/);
+		assert.equal(onMain("db/migrations/evil.sql"), false);
+	} finally {
+		await pool.query(`DROP SCHEMA IF EXISTS "${tag}" CASCADE`).catch(() => {});
 		await pool.end();
 		rmSync(root, { recursive: true, force: true });
 	}

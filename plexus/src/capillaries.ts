@@ -90,7 +90,10 @@ function grantsFor(role: string, runner: EquipRunner): RequestedGrants {
 		};
 	}
 	return {
-		network_allow: [{ host: "api.openai.com", port: 443 }],
+		network_allow: [
+			{ host: "api.openai.com", port: 443 },
+			{ host: "chatgpt.com", port: 443 },
+		],
 		secrets: ["codex-seat"],
 		writable_paths: ["/work", "/vascular/out"],
 	};

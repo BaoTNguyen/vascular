@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde_json::json;
-use vascular_pulse::{PulseStore, sha256_prefixed};
+use vascular_pulse::PulseStore;
+
+use crate::secrets::random_hex_256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanaryHit {
@@ -19,7 +21,7 @@ struct CanaryEntry {
     token_id: String,
 }
 
-/// Issues per-run canary tokens and detects any exfiltration or touch on outbound channels.
+/// Issues CSPRNG 256-bit per-run canary tokens and detects any exfiltration or touch on outbound channels.
 pub struct CanaryRegistry {
     by_token: Mutex<HashMap<String, CanaryEntry>>,
     counter: Mutex<u64>,
@@ -45,9 +47,7 @@ impl CanaryRegistry {
             *c += 1;
             *c
         };
-        let digest = sha256_prefixed(format!("vascular-canary:{run_id}:{seq}").as_bytes());
-        let hex = digest.strip_prefix("sha256:").unwrap_or(&digest);
-        let token = format!("vsc_canary_{}", &hex[..32]);
+        let token = format!("vsc_canary_{}", random_hex_256());
         let token_id = format!("cnr-{seq}");
         self.by_token.lock().expect("canary map lock").insert(
             token.clone(),

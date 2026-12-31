@@ -11,7 +11,6 @@ import type {
   ChiefModelState,
   DecisionCardItem,
   PutOffChoice,
-  EditorLaunchReply,
   FleetSnapshot,
   GoalRow,
   QueuedTurn,
@@ -100,7 +99,6 @@ export async function fetchSnapshot(project: string): Promise<FleetSnapshot> {
     chiefWrap,
     metrics,
     quotasWrap,
-    editorsWrap,
     projectsWrap,
     leasesWrap,
     lab,
@@ -159,7 +157,6 @@ export async function fetchSnapshot(project: string): Promise<FleetSnapshot> {
       codeQuality: { headline: '', goodCount: 0, warnCount: 0, badCount: 0, rows: [] },
     }, tracker),
     getTracked<{ quotas: FleetSnapshot['quotas'] }>('/api/quotas', { quotas: [] }, tracker),
-    getTracked<{ editors: FleetSnapshot['editors'] }>('/api/editors', { editors: [] }, tracker),
     getTracked<{ projects: FleetSnapshot['projects'] }>('/api/projects', { projects: [] }, tracker),
     getTracked<{ leases: FleetSnapshot['leases'] }>('/api/leases', { leases: [] }, tracker),
     getTracked<FleetSnapshot['lab']>(`/api/lab/overview?project=${encodeURIComponent(project)}`, {
@@ -208,7 +205,6 @@ export async function fetchSnapshot(project: string): Promise<FleetSnapshot> {
     chiefThreadId: chiefWrap.thread_id ?? 'default',
     metrics,
     quotas: quotasWrap.quotas ?? [],
-    editors: editorsWrap.editors ?? [],
     projects: projectsWrap.projects ?? [],
     leases: leasesWrap.leases ?? [],
     lab,
@@ -462,13 +458,6 @@ export const api = {
     postJson(`/api/runs/${encodeURIComponent(runId)}/reflect`, {}),
   stopRun: (runId: string) =>
     postJson(`/api/runs/${encodeURIComponent(runId)}/stop`, { reason: 'stopped from web cockpit' }),
-  openInEditor: (runId: string, editorId: string, targetFile?: string) => {
-    const body: Record<string, string> = { editor_id: editorId };
-    if (targetFile) body.target_file = targetFile;
-    return postJson<EditorLaunchReply>(`/api/runs/${encodeURIComponent(runId)}/editor/open`, body);
-  },
-  returnFromEditor: (runId: string) =>
-    postJson(`/api/runs/${encodeURIComponent(runId)}/editor/return`, {}),
   handoffToRex: (runId: string) =>
     postJson<RexHandoffReply>(`/api/runs/${encodeURIComponent(runId)}/handoff`, {}),
   returnFromRex: (runId: string) =>

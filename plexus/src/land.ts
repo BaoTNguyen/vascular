@@ -1,83 +1,18 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type pg from "pg";
 import { DEFAULT_LANDER_TOKEN } from "./forge.ts";
 import type { PulseClient } from "./pulse.ts";
+import {
+	ensureMergeWorktree,
+	listWorktrees,
+	removeWorktree,
+	resolveRef,
+} from "./worktree.ts";
 
-export type MergeGateTrigger =
-	| "taste_ux"
-	| "external_or_irreversible"
-	| "unresolved_tradeoff"
-	| "human_obligation";
-
-export interface MergeGateInput {
-	touchedFiles: string[];
-	ciPassed: boolean;
-	crossFamilyReviewPassed: boolean;
-	hasBreakingContractChange?: boolean;
-	hasDestructiveMigration?: boolean;
-	deviatedFromPlan?: boolean;
-	hasUnresolvedReviewFinding?: boolean;
-	humanObligations?: string[];
-}
-
-export type MergeGateDecision =
-	| { action: "auto_merge"; reason: string }
-	| { action: "ask_before_merge"; triggers: MergeGateTrigger[]; reason: string }
-	| { action: "hold_verification"; reason: string };
-
-const UI_TASTE_PATTERN = /(^|\/)(web\/|ui\/|theme\.|.*\.(svelte|tsx|jsx|css|scss|html)$)/i;
-const SENSITIVE_BOUNDARY_PATTERN =
-	/(^|\/)(contracts\/|migrations\/|auth|passkey|policy|security|sandbox)/i;
-
-/**
- * Enforces the factory's Auto-Merge vs. Ask-Before-Merge boundary:
- * - Auto-merges machine-verifiable internal changes once CI + cross-family review pass.
- * - Asks before merge only for: UX/taste surfaces, external/irreversible boundaries,
- *   unresolved trade-offs/review findings, or human-only obligations.
- */
-export function evaluateMergeGate(input: MergeGateInput): MergeGateDecision {
-	if (!input.ciPassed) {
-		return { action: "hold_verification", reason: "CI checks have not passed yet" };
-	}
-	if (!input.crossFamilyReviewPassed) {
-		return { action: "hold_verification", reason: "Cross-family review has not passed yet" };
-	}
-
-	const triggers: MergeGateTrigger[] = [];
-
-	if (input.touchedFiles.some((f) => UI_TASTE_PATTERN.test(f))) {
-		triggers.push("taste_ux");
-	}
-	if (
-		input.hasBreakingContractChange ||
-		input.hasDestructiveMigration ||
-		input.touchedFiles.some((f) => SENSITIVE_BOUNDARY_PATTERN.test(f))
-	) {
-		triggers.push("external_or_irreversible");
-	}
-	if (input.deviatedFromPlan || input.hasUnresolvedReviewFinding) {
-		triggers.push("unresolved_tradeoff");
-	}
-	if ((input.humanObligations?.length ?? 0) > 0) {
-		triggers.push("human_obligation");
-	}
-
-	if (triggers.length === 0) {
-		return {
-			action: "auto_merge",
-			reason: "Machine-verifiable change with green CI and cross-family review; safe to auto-land",
-		};
-	}
-
-	return {
-		action: "ask_before_merge",
-		triggers,
-		reason: `Requires manager sign-off (${triggers.join(", ")})`,
-	};
-}
+export type PublishMode = "local" | "push" | "pr";
 
 export interface CircuitBreakerInput {
 	/** Elapsed minutes since last progress event on a running task. */
@@ -123,19 +58,33 @@ export function evaluateCircuitBreaker(input: CircuitBreakerInput): CircuitBreak
 export interface LandRequest {
 	project: string;
 	runId: string;
-	remoteUrl: string;
+	/** Local host repository directory (preferred: zero remote clones, works 100% offline). */
+	repoDir?: string;
+	/** Optional remote URL/name (used when `publish` is `"push"` / `"pr"`, or in bare-remote fallback). */
+	remoteUrl?: string;
+	/** Target base branch (default `"main"`). */
+	baseBranch?: string;
+	/** Candidate task branch (e.g. `vascular/<task-id>`). */
 	branch: string;
+	/** Decoupled publish policy: `"local"` (default with `repoDir`), `"push"`, or `"pr"`. */
+	publish?: PublishMode;
+	/** The exact commit that was classified or approved. Landing refuses if the branch has moved since. */
+	expectedSha?: string;
 	landerToken?: string;
 	vascularCommit?: string;
-	/** Optional pre-land check hook (runs on the rebased candidate tree before pushing main). */
+	/** Optional PR metadata when `publish === "pr"`. */
+	prTitle?: string;
+	prBody?: string;
+	/** Optional pre-land check hook (runs on the rebased candidate tree before updating target branch). */
 	preLandCheck?: (workDir: string, candidateSha: string) => Promise<{ ok: boolean; reason?: string }>;
 }
 
 export type LandResult =
-	| { status: "landed"; commitSha: string; alreadyLanded: false }
+	| { status: "landed"; commitSha: string; alreadyLanded: false; publish: PublishMode; prUrl?: string }
 	| { status: "already_landed"; commitSha: string; alreadyLanded: true }
 	| { status: "conflict"; conflictingFiles: string[] }
 	| { status: "held_by_lease"; heldFiles: string[]; holderRunId: string; holderOwner: string }
+	| { status: "workdir_dirty"; dirtyFiles: string[]; reason: string }
 	| { status: "check_failed"; reason: string };
 
 function gitExec(cwd: string, args: string[], envExtra?: Record<string, string>): string {
@@ -146,24 +95,102 @@ function gitExec(cwd: string, args: string[], envExtra?: Record<string, string>)
 	}).trim();
 }
 
-function findAlreadyLandedCommit(workDir: string, runId: string): string | null {
-	const sha = gitExec(workDir, [
-		"log",
-		"origin/main",
-		`--grep=^Vascular-Run: ${runId}$`,
-		"--format=%H",
-		"-n",
-		"1",
-	]);
-	return sha.length === 40 ? sha : null;
+function findAlreadyLandedCommit(workDir: string, targetRef: string, runId: string): string | null {
+	try {
+		const sha = gitExec(workDir, [
+			"log",
+			targetRef,
+			`--grep=^Vascular-Run: ${runId}$`,
+			"--format=%H",
+			"-n",
+			"1",
+		]);
+		return sha.length === 40 ? sha : null;
+	} catch {
+		return null;
+	}
+}
+
+function fastForwardLocalBranch(
+	repoDir: string,
+	baseBranch: string,
+	candidateSha: string,
+): { ok: true } | { ok: false; dirtyFiles: string[]; reason: string } {
+	const absRepo = resolve(repoDir);
+	const checkedOut = listWorktrees(absRepo).find((w) => w.branch === baseBranch);
+
+	if (checkedOut) {
+		const statusOut = gitExec(checkedOut.path, ["status", "--porcelain"]);
+		const dirtyFiles = statusOut
+			.split(/\r?\n/)
+			.map((l) => l.trim())
+			.filter(Boolean)
+			.map((l) => l.slice(3).trim());
+		if (dirtyFiles.length > 0) {
+			return {
+				ok: false,
+				dirtyFiles,
+				reason: `cannot fast-forward checked-out ${baseBranch} in ${checkedOut.path}: working tree has uncommitted changes (${dirtyFiles.slice(0, 5).join(", ")})`,
+			};
+		}
+		gitExec(checkedOut.path, ["merge", "--ff-only", "-q", candidateSha]);
+		return { ok: true };
+	}
+
+	// Branch is not checked out in any worktree: safe to fast-forward ref directly.
+	gitExec(absRepo, ["update-ref", `refs/heads/${baseBranch}`, candidateSha]);
+	return { ok: true };
+}
+
+function publishViaPr(opts: {
+	repoDir: string;
+	remote: string;
+	candidateSha: string;
+	branch: string;
+	baseBranch: string;
+	title: string;
+	body: string;
+}): string {
+	gitExec(opts.repoDir, ["push", "-q", "--force-with-lease", opts.remote, `${opts.candidateSha}:refs/heads/${opts.branch}`]);
+	// Reuse existing PR if open; otherwise create one.
+	try {
+		const existing = execFileSync(
+			"gh",
+			["pr", "view", opts.branch, "--json", "url", "--jq", ".url"],
+			{ cwd: opts.repoDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+		).trim();
+		if (existing) return existing;
+	} catch {
+		// No open PR yet.
+	}
+	return execFileSync(
+		"gh",
+		[
+			"pr",
+			"create",
+			"--head",
+			opts.branch,
+			"--base",
+			opts.baseBranch,
+			"--title",
+			opts.title,
+			"--body",
+			opts.body,
+		],
+		{ cwd: opts.repoDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+	).trim();
 }
 
 /**
- * Serial per-repo `land()` onto protected `main`:
+ * Serial per-repo `landBranch()`:
  * - Serialized per repository via a Postgres session advisory lock (`pg_advisory_lock`).
  * - Crash-idempotent via ancestry check on the `Vascular-Run: <runId>` trailer.
- * - Linear history via rebase onto `origin/main` + fast-forward push with lander token.
- * - Cleanly reports rebase conflicts so `plexus` can spawn a fix run.
+ * - **Local worktree mode** (`repoDir` set): reuses a single `_merge` worktree (no `git clone origin`!),
+ *   rebases `branch` onto `baseBranch`, runs `preLandCheck`, fast-forwards local `baseBranch`
+ *   (refusing cleanly if checked-out working tree is dirty), removes the task worktree, and executes
+ *   the decoupled `publish` policy (`"local"` | `"push"` | `"pr"`).
+ * - **Bare-remote fallback** (`repoDir` omitted, `remoteUrl` set): preserves compatibility for
+ *   bare-remote test harnesses.
  */
 export async function landBranch(
 	pool: pg.Pool,
@@ -171,31 +198,60 @@ export async function landBranch(
 	req: LandRequest,
 ): Promise<LandResult> {
 	const client = await pool.connect();
-	const lockKey = `vascular:land:${req.remoteUrl}`;
+	const baseBranch = req.baseBranch ?? "main";
+	const publish: PublishMode = req.publish ?? (req.repoDir ? "local" : "push");
+	const lockTarget = req.repoDir ? resolve(req.repoDir) : (req.remoteUrl ?? req.project);
+	const lockKey = `vascular:land:${lockTarget}`;
 	const vascularCommit = req.vascularCommit ?? "0000000000000000000000000000000000000000";
-	const scratch = mkdtempSync(join(tmpdir(), "plexus-land-"));
+
+	let scratch: string | null = null;
 
 	try {
 		await client.query("SELECT pg_advisory_lock(hashtext($1))", [lockKey]);
 
-		const workDir = join(scratch, "repo");
-		execFileSync("git", ["clone", "-q", req.remoteUrl, workDir], { stdio: "pipe" });
-		gitExec(workDir, ["fetch", "-q", "origin", "main", req.branch]);
+		let workDir: string;
+		let targetRef: string;
+		let offeredRef: string;
 
-		// Crash-idempotency check: if a commit carrying `Vascular-Run: <runId>` is already on main, do nothing.
-		const existing = findAlreadyLandedCommit(workDir, req.runId);
+		if (req.repoDir) {
+			const absRepo = resolve(req.repoDir);
+			workDir = ensureMergeWorktree(absRepo, baseBranch);
+			targetRef = `refs/heads/${baseBranch}`;
+			offeredRef = `refs/heads/${req.branch}`;
+		} else {
+			if (!req.remoteUrl) {
+				return { status: "check_failed", reason: "landBranch requires either repoDir or remoteUrl" };
+			}
+			scratch = mkdtempSync(join(tmpdir(), "plexus-land-"));
+			workDir = join(scratch, "repo");
+			execFileSync("git", ["clone", "-q", req.remoteUrl, workDir], { stdio: "pipe" });
+			gitExec(workDir, ["fetch", "-q", "origin", baseBranch, req.branch]);
+			targetRef = `origin/${baseBranch}`;
+			offeredRef = `origin/${req.branch}`;
+		}
+
+		// Crash-idempotency check: if a commit carrying `Vascular-Run: <runId>` is already on targetRef, do nothing.
+		const existing = findAlreadyLandedCommit(workDir, targetRef, req.runId);
 		if (existing) {
 			return { status: "already_landed", commitSha: existing, alreadyLanded: true };
 		}
 
+		const offered = gitExec(workDir, ["rev-parse", offeredRef]);
+		if (req.expectedSha && offered !== req.expectedSha) {
+			return {
+				status: "check_failed",
+				reason: `${req.branch} changed after it was checked (${req.expectedSha.slice(0, 8)} is now ${offered.slice(0, 8)})`,
+			};
+		}
+
 		gitExec(workDir, ["config", "user.name", "vascular-lander"]);
 		gitExec(workDir, ["config", "user.email", "lander@vascular.invalid"]);
-		gitExec(workDir, ["checkout", "-q", "-B", "landing", `origin/${req.branch}`]);
+		gitExec(workDir, ["checkout", "--detach", "-f", "-q", offered]);
 
 		// Soft File-Scope Lease Hold: pause landing if an engineer actively holds an Editor/Rex lease on any touched file.
 		let touchedFiles: string[] = [];
 		try {
-			touchedFiles = gitExec(workDir, ["diff", "--name-only", "origin/main...HEAD"])
+			touchedFiles = gitExec(workDir, ["diff", "--name-only", `${targetRef}...HEAD`])
 				.split("\n")
 				.map((s) => s.trim())
 				.filter(Boolean);
@@ -229,7 +285,7 @@ export async function landBranch(
 
 		const rebaseStartNs = process.hrtime.bigint();
 		try {
-			gitExec(workDir, ["rebase", "-q", "origin/main"]);
+			gitExec(workDir, ["rebase", "-q", targetRef]);
 		} catch {
 			let conflicts: string[] = [];
 			try {
@@ -284,9 +340,54 @@ export async function landBranch(
 			}
 		}
 
-		gitExec(workDir, ["push", "-q", "origin", "HEAD:refs/heads/main"], {
-			VASCULAR_LANDER_TOKEN: req.landerToken ?? DEFAULT_LANDER_TOKEN,
-		});
+		let prUrl: string | undefined;
+
+		if (req.repoDir) {
+			const absRepo = resolve(req.repoDir);
+
+			if (publish === "pr") {
+				const remote = req.remoteUrl ?? "origin";
+				prUrl = publishViaPr({
+					repoDir: absRepo,
+					remote,
+					candidateSha,
+					branch: req.branch,
+					baseBranch,
+					title: req.prTitle ?? `vascular: ${req.runId}`,
+					body: req.prBody ?? `Automated change from Vascular run \`${req.runId}\` (\`${candidateSha.slice(0, 8)}\`).`,
+				});
+			} else {
+				const ff = fastForwardLocalBranch(absRepo, baseBranch, candidateSha);
+				if (!ff.ok) {
+					return { status: "workdir_dirty", dirtyFiles: ff.dirtyFiles, reason: ff.reason };
+				}
+				if (publish === "push") {
+					const remote = req.remoteUrl ?? "origin";
+					gitExec(
+						absRepo,
+						["push", "-q", remote, `refs/heads/${baseBranch}:refs/heads/${baseBranch}`],
+						{ VASCULAR_LANDER_TOKEN: req.landerToken ?? DEFAULT_LANDER_TOKEN },
+					);
+				}
+				// Clean up any materialized takeover worktree for this landed task branch.
+				const taskWt = listWorktrees(absRepo).find((w) => w.branch === req.branch);
+				if (taskWt && resolve(taskWt.path) !== absRepo) {
+					removeWorktree(absRepo, taskWt.path);
+				}
+				// Update task branch ref only if it is not checked out in any remaining worktree.
+				if (!listWorktrees(absRepo).some((w) => w.branch === req.branch)) {
+					gitExec(absRepo, ["update-ref", `refs/heads/${req.branch}`, candidateSha]);
+				}
+				// Keep _merge worktree cleanly detached at the new baseBranch tip.
+				const newTip = resolveRef(absRepo, `refs/heads/${baseBranch}`);
+				gitExec(workDir, ["checkout", "--detach", "-f", "-q", newTip]);
+			}
+		} else {
+			gitExec(workDir, ["push", "-q", "origin", `HEAD:refs/heads/${baseBranch}`], {
+				VASCULAR_LANDER_TOKEN: req.landerToken ?? DEFAULT_LANDER_TOKEN,
+			});
+		}
+
 		await pulse.emit({
 			ts: new Date().toISOString(),
 			source: "plexus",
@@ -294,20 +395,25 @@ export async function landBranch(
 			project: req.project,
 			run_id: req.runId,
 			vascular_commit: vascularCommit,
-			payload: { branch: req.branch, commit_sha: candidateSha },
+			payload: {
+				branch: req.branch,
+				commit_sha: candidateSha,
+				publish,
+				...(prUrl ? { pr_url: prUrl } : {}),
+			},
 		});
-		return { status: "landed", commitSha: candidateSha, alreadyLanded: false };
+		return { status: "landed", commitSha: candidateSha, alreadyLanded: false, publish, ...(prUrl ? { prUrl } : {}) };
 	} finally {
 		await client.query("SELECT pg_advisory_unlock(hashtext($1))", [lockKey]).catch(() => {});
 		client.release();
-		rmSync(scratch, { recursive: true, force: true });
+		if (scratch) rmSync(scratch, { recursive: true, force: true });
 	}
 }
 
 /**
- * Stage 4.6 autofix on `land()`:
- * Attempts serial `landBranch`; if a rebase conflict occurs, invokes `autofix` to
- * produce a resolved branch commit (retaining the `Vascular-Run` trailer) and retries once.
+ * Autofix wrapper on `landBranch`:
+ * If a rebase conflict occurs, invokes `autofix` to produce a resolved branch commit
+ * (retaining the `Vascular-Run` trailer) and retries once.
  */
 export async function landWithAutofix(
 	pool: pg.Pool,
