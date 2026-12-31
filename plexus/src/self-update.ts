@@ -330,7 +330,7 @@ export class SelfUpdateService {
 	 * - Rebuilds `web/dist` atomically (backing up existing `web/dist` and rolling back on build failure).
 	 * - If `plexus/` changed and supervisor mode is active, checks the new code loads, writes reload metadata and triggers exit code 42.
 	 */
-	async applyUpdate(opts?: { target?: "web" | "all"; force?: boolean }): Promise<SelfUpdateResult> {
+	async applyUpdate(opts?: { target?: "web" | "all"; force?: boolean; restart?: boolean }): Promise<SelfUpdateResult> {
 		if (this.#reloading) {
 			return {
 				status: "noop",
@@ -346,7 +346,10 @@ export class SelfUpdateService {
 		const status = this.getStatus();
 		const target = opts?.target ?? "all";
 		const shouldBuildWeb = Boolean(opts?.force || status.changedAreas.web || target === "web");
-		const shouldRestartPlexus = target === "all" && status.changedAreas.plexus && this.#supervisorActive;
+		const shouldRestartPlexus =
+			target === "all" &&
+			(Boolean(opts?.restart) || Boolean(opts?.force) || status.changedAreas.plexus) &&
+			this.#supervisorActive;
 
 		if (!shouldBuildWeb && !shouldRestartPlexus) {
 			const noop: SelfUpdateResult = {

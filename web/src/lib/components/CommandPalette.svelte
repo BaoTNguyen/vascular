@@ -7,6 +7,7 @@
     FolderOpen,
     LayoutDashboard,
     Moon,
+    RotateCw,
     Search,
     SlidersHorizontal,
     Sun,
@@ -23,7 +24,7 @@
     hint?: string;
     group: string;
     keywords?: string;
-    icon: 'project' | 'ledger' | 'prefs' | 'ops' | 'lab' | 'chief' | 'decline' | 'putoff' | 'connect' | 'theme';
+    icon: 'project' | 'ledger' | 'prefs' | 'ops' | 'lab' | 'chief' | 'decline' | 'putoff' | 'connect' | 'theme' | 'restart';
     run: () => void;
   }
 
@@ -177,6 +178,15 @@
         },
       },
       {
+        id: 'act:restart',
+        label: 'Restart app & control plane',
+        hint: 'Ctrl+Shift+R',
+        group: 'Workspace',
+        keywords: 'restart reload reboot factory plexus daemon refresh',
+        icon: 'restart',
+        run: () => void cockpit.restartApp(),
+      },
+      {
         id: 'act:theme',
         label: cockpit.theme === 'day' ? 'Switch to Night (Modern Charcoal)' : 'Switch to Day (Midnight Velvet)',
         group: 'Workspace',
@@ -300,6 +310,8 @@
                   <Clock class="w-3.5 h-3.5 text-[var(--warn)] shrink-0" />
                 {:else if item.icon === 'connect'}
                   <FolderGit2 class="w-3.5 h-3.5 text-[var(--ok)] shrink-0" />
+                {:else if item.icon === 'restart'}
+                  <RotateCw class="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
                 {:else if cockpit.theme === 'day'}
                   <Moon class="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
                 {:else}

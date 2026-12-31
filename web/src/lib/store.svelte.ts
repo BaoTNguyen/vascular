@@ -749,16 +749,24 @@ export class CockpitStore {
     }
   }
 
-  async applySelfUpdate(opts?: { skipReload?: boolean }) {
+  async applySelfUpdate(opts?: { skipReload?: boolean; restart?: boolean }) {
     if (this.applyingUpdate) return;
     this.applyingUpdate = true;
+    const prevBootId = this.knownBootId;
     try {
-      const res = await api.applySelfUpdate({ target: 'all' });
+      if (opts?.restart) {
+        this.showToast('Restarting app and control plane…');
+      }
+      const res = await api.applySelfUpdate({ target: 'all', restart: Boolean(opts?.restart) });
       if (res.status === 'rolled_back' || res.status === 'failed') {
         this.showToast(res.message);
         return;
       }
       if (res.status === 'noop') {
+        if (opts?.restart && !opts?.skipReload && typeof window !== 'undefined') {
+          window.location.reload();
+          return;
+        }
         this.showToast(res.message);
         if (this.selfUpdate) {
           this.selfUpdate = { ...this.selfUpdate, updateAvailable: false };
@@ -776,11 +784,13 @@ export class CockpitStore {
         for (let i = 0; i < 40; i++) {
           await new Promise((r) => setTimeout(r, 250));
           const st = await api.getSelfUpdateStatus();
-          if (st && (st.bootSha !== prevSha || !st.reloading)) {
+          if (st && ((prevBootId && st.bootId && st.bootId !== prevBootId) || st.bootSha !== prevSha || !st.reloading)) {
             window.location.reload();
             return;
           }
         }
+        window.location.reload();
+        return;
       }
       if (res.rebuiltWeb) {
         setTimeout(() => {
@@ -788,10 +798,25 @@ export class CockpitStore {
         }, 250);
       }
     } catch (err) {
+      if (opts?.restart && typeof window !== 'undefined') {
+        // If plexus exited mid-response, poll briefly for the restarted supervisor process then reload.
+        for (let i = 0; i < 40; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          const st = await api.getSelfUpdateStatus();
+          if (st) {
+            window.location.reload();
+            return;
+          }
+        }
+      }
       this.showToast(`Hot reload failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.applyingUpdate = false;
     }
+  }
+
+  async restartApp() {
+    return this.applySelfUpdate({ restart: true });
   }
 
   toggleTheme() {

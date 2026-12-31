@@ -426,7 +426,7 @@ export const api = {
     }>('/api/chief/model', body),
   getSelfUpdateStatus: () =>
     getOptional<SelfUpdateStatus | null>('/api/self-update/status', null),
-  applySelfUpdate: (body?: { target?: 'web' | 'all'; force?: boolean }) =>
+  applySelfUpdate: (body?: { target?: 'web' | 'all'; force?: boolean; restart?: boolean }) =>
     postJson<SelfUpdateResult>('/api/self-update/apply', body ?? { target: 'all' }),
   approveGoal: (goalId: string) =>
     postJson<GoalRow>(`/api/goals/${encodeURIComponent(goalId)}/approve`, {

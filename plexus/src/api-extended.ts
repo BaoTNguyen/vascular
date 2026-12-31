@@ -864,7 +864,8 @@ async function handleRunExtendedRoutes(
 		const body = await ctx.readJsonBody(req);
 		const target = body.target === "web" ? "web" : "all";
 		const force = Boolean(body.force);
-		const result = await getSelfUpdate().applyUpdate({ target, force });
+		const restart = Boolean(body.restart);
+		const result = await getSelfUpdate().applyUpdate({ target, force, restart });
 		await ctx.pulse.emit({
 			ts: new Date().toISOString(),
 			source: "plexus",

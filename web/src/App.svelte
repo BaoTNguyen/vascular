@@ -53,7 +53,7 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'r') {
       e.preventDefault();
       if (e.shiftKey) {
-        void cockpit.applySelfUpdate();
+        void cockpit.restartApp();
       } else {
         window.location.reload();
       }
