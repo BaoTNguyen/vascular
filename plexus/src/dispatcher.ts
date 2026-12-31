@@ -487,24 +487,27 @@ export async function mergeOrAsk(
 			facts: { ...facts, files_changed: files.length },
 		});
 	}
-	if (action === "ask") {
+	const waitForCard = async (id: string) => {
 		for (;;) {
 			let card: Awaited<ReturnType<CardService["getCardWithThread"]>>;
 			try {
-				card = await cards.getCardWithThread(cardId);
+				card = await cards.getCardWithThread(id);
 			} catch (err) {
 				// The wait can last days, so a database restart must not end it.
 				if ((opts.pool as { ended?: boolean }).ended) throw err;
 				await new Promise((r) => setTimeout(r, opts.cardPollMs ?? 2_000));
 				continue;
 			}
-			if (!card || card.card.status === "withdrawn") return { declined: "the merge card was withdrawn" };
-			if (card.card.status === "resolved") {
-				const answer = card.card.resolution_json;
-				if (answer?.actionId === "merge" && answer.actor === "manager") break;
-				return { declined: `you chose not to merge it${answer?.replyText ? `: ${answer.replyText}` : ""}` };
-			}
+			if (!card || card.card.status === "withdrawn") return null;
+			if (card.card.status === "resolved") return card.card.resolution_json;
 			await new Promise((r) => setTimeout(r, opts.cardPollMs ?? 2_000));
+		}
+	};
+	if (action === "ask") {
+		const answer = await waitForCard(cardId);
+		if (!answer) return { declined: "the merge card was withdrawn" };
+		if (answer.actionId !== "merge" || answer.actor !== "manager") {
+			return { declined: `you chose not to merge it${answer.replyText ? `: ${answer.replyText}` : ""}` };
 		}
 	}
 	const configuredPublish = publishOverride ?? loadPublishModeFromMain(opts.workdir, baseRef);
@@ -514,7 +517,7 @@ export async function mergeOrAsk(
 		(existsSync(join(opts.workdir, ".git")) && (!remote || remote === "local"));
 	const effectivePublish: PublishMode =
 		publishOverride ?? (!remote || remote === "local" ? "local" : configuredPublish === "local" ? "push" : configuredPublish);
-	const res = await landBranch(opts.pool, pulse, {
+	const land = () => landBranch(opts.pool, pulse, {
 		project: offer.project,
 		runId: offer.runId,
 		...(useLocalWorktree ? { repoDir: opts.workdir } : {}),
@@ -527,6 +530,30 @@ export async function mergeOrAsk(
 		prBody: offer.spec,
 		preLandCheck: defaultPreLandCiCheck,
 	});
+	// Resolved cards are immutable. Replay answered retries before attempting another landing.
+	const escape = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+	let res: Awaited<ReturnType<typeof land>>;
+	for (let attempt = 1; ; attempt++) {
+		const id = `blocked-${cardId}-${attempt}`;
+		if (!(await cards.getCardWithThread(id))) {
+			res = await land();
+			if (res.status !== "workdir_dirty") break;
+			const files = res.dirtyFiles.map((path) => `<li><code>${escape(path)}</code></li>`).join("");
+			await cards.emitCard({
+				cardId: id, project: offer.project, goalId: offer.goalId, taskId: offer.runId, author: "host",
+				title: "Local edits are blocking the merge",
+				bodyHtml: `<p>The finished work is on <code>${escape(offer.branch)}</code>. Commit or move these edits before retrying the merge.</p><ul>${files}</ul>`,
+				actions: [
+					{ id: "retry", label: "Try the merge again", default: true },
+					{ id: "leave", label: "Leave it on the branch", declines: true },
+				],
+			});
+		}
+		const answer = await waitForCard(id);
+		if (answer?.actionId !== "retry" || answer.actor !== "manager") {
+			return { declined: `finished work left on ${offer.branch}` };
+		}
+	}
 	if (res.status === "landed" || res.status === "already_landed") {
 		const prSuffix = res.status === "landed" && res.prUrl ? ` · PR ${res.prUrl}` : "";
 		return {
@@ -539,9 +566,7 @@ export async function mergeOrAsk(
 			? `merge conflict in ${res.conflictingFiles.join(", ")}`
 			: res.status === "held_by_lease"
 				? `landing held by human lease (${res.holderOwner} on ${res.heldFiles.join(", ")})`
-				: res.status === "workdir_dirty"
-					? res.reason
-					: res.reason,
+				: res.reason,
 	);
 }
 

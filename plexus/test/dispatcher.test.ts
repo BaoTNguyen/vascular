@@ -487,7 +487,7 @@ test("a project merges only when auto_merge is true, and the check before mergin
 	}
 });
 
-test("a small change merges alone; a risky one waits, survives a restart, and lands only the version you saw", async () => {
+test("a small change merges alone; a risky one waits, survives a restart, and lands only the version you saw", async (t) => {
 	const tag = `merge_${process.pid}_${Date.now().toString(36)}`;
 	const root = mkdtempSync(join(tmpdir(), "vascular-merge-"));
 	const [repo, remote] = [join(root, "repo"), join(root, "remote.git")];
@@ -562,6 +562,44 @@ test("a small change merges alone; a risky one waits, survives a restart, and la
 		await cards.actOnCard({ cardId: seen.card_id, actionId: "merge" });
 		await assert.rejects(late, /changed after it was checked/);
 		assert.equal(onMain("db/migrations/evil.sql"), false);
+
+		await t.test("a blocked merge retries the approved commit without another builder", async () => {
+			const offer = branch("blocked", "a.txt");
+			git("checkout", "-q", "main");
+			writeFileSync(join(repo, "a.txt"), "local edit");
+			const routing = loadFactoryRoutingConfig(REPO_ROOT);
+			await ensureFactorySeatsRegistered(pulse, routing);
+			let builds = 0;
+			const dispatch = createFactoryGoalDispatcher({
+				...opts, routing, home: root, pgConfig: pgConfig(), heartdSocket: join(root, "unused.sock"),
+				milestoneExecutor: async () => {
+					builds++;
+					const review = { ...opts.routing, alwaysReview: { vascular: ["a.txt"] } };
+					const result = await mergeOrAsk({ ...opts, routing: review }, offer, "local", "main", "local");
+					assert.ok("landed" in result);
+					return { ok: true, runId: offer.runId, commitSha: result.landed, summary: result.note };
+				},
+			});
+			const now = new Date().toISOString();
+			const pending = dispatch({
+				goal_id: offer.goalId, project: offer.project, spec: offer.spec, status: "approved",
+				plan_card: { planId: "plan", decisions: [] }, approved_by: "operator", created_at: now, updated_at: now,
+				milestones: [{ id: "m1", title: offer.title, spec: offer.spec, dependsOn: [] }],
+			});
+			const approval = await cardFor(offer);
+			await cards.actOnCard({ cardId: approval.card_id, actionId: "merge" });
+			const blocked = await cardFor(offer);
+			assert.match(blocked.body_html, /a\.txt/);
+			assert.ok(blocked.body_html.includes(offer.branch));
+			assert.equal(builds, 1);
+			await cards.actOnCard({ cardId: blocked.card_id, actionId: "retry" });
+			const again = await cardFor(offer);
+			writeFileSync(join(repo, "a.txt"), "a\n");
+			await cards.actOnCard({ cardId: again.card_id, actionId: "retry" });
+			assert.equal((await pending).ok, true);
+			assert.equal(git("rev-parse", "main"), offer.sha);
+			assert.equal(builds, 1);
+		});
 	} finally {
 		await pool.query(`DROP SCHEMA IF EXISTS "${tag}" CASCADE`).catch(() => {});
 		await pool.end();

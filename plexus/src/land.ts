@@ -88,11 +88,12 @@ export type LandResult =
 	| { status: "check_failed"; reason: string };
 
 function gitExec(cwd: string, args: string[], envExtra?: Record<string, string>): string {
-	return execFileSync("git", ["-C", cwd, ...args], {
+	const output = execFileSync("git", ["-C", cwd, ...args], {
 		encoding: "utf8",
 		env: envExtra ? { ...process.env, ...envExtra } : process.env,
 		stdio: ["ignore", "pipe", "pipe"],
-	}).trim();
+	});
+	return args.includes("-z") ? output : output.trim();
 }
 
 function findAlreadyLandedCommit(workDir: string, targetRef: string, runId: string): string | null {
@@ -120,21 +121,27 @@ function fastForwardLocalBranch(
 	const checkedOut = listWorktrees(absRepo).find((w) => w.branch === baseBranch);
 
 	if (checkedOut) {
-		const statusOut = gitExec(checkedOut.path, ["status", "--porcelain"]);
-		const dirtyFiles = statusOut
-			.split(/\r?\n/)
-			.map((l) => l.trim())
-			.filter(Boolean)
-			.map((l) => l.slice(3).trim());
-		if (dirtyFiles.length > 0) {
+		try {
+			gitExec(checkedOut.path, ["merge", "--ff-only", "-q", candidateSha], { LC_ALL: "C" });
+			return { ok: true };
+		} catch (err) {
+			const stderr = String((err as { stderr?: string }).stderr);
+			if (!/would be overwritten by merge|would be removed by merge|not uptodate\. Cannot merge/.test(stderr)) throw err;
+			const changed = new Set(gitExec(checkedOut.path, ["diff", "--name-only", "--no-renames", "-z", baseBranch, candidateSha, "--"]).split("\0"));
+			const entries = gitExec(checkedOut.path, ["status", "--porcelain", "-z", "--untracked-files=all"]).split("\0");
+			const paths: string[] = [];
+			for (let i = 0; i < entries.length - 1; i++) {
+				paths.push(entries[i].slice(3));
+				if (/[RC]/.test(entries[i].slice(0, 2))) paths.push(entries[++i]);
+			}
+			const dirtyFiles = paths.filter((path) => changed.has(path));
+			if (!dirtyFiles.length) throw err;
 			return {
 				ok: false,
 				dirtyFiles,
 				reason: `cannot fast-forward checked-out ${baseBranch} in ${checkedOut.path}: working tree has uncommitted changes (${dirtyFiles.slice(0, 5).join(", ")})`,
 			};
 		}
-		gitExec(checkedOut.path, ["merge", "--ff-only", "-q", candidateSha]);
-		return { ok: true };
 	}
 
 	// Branch is not checked out in any worktree: safe to fast-forward ref directly.
