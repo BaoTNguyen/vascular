@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import type { HeartdClient } from "./heartd-client.ts";
 import type { PublishMode } from "./land.ts";
 import type { PulseClient } from "./pulse.ts";
+import { TiaCheckCache, type ComputedCheckCacheKey } from "./tia-cache.ts";
 
 const VERIFIER_LOW_MEM_ENV: Record<string, string> = {
 	CARGO_BUILD_JOBS: "2",
@@ -96,6 +97,8 @@ export interface LymphCheckSpec {
 	blocking: boolean;
 	/** Optional repo-relative path prefixes (e.g. ["web/"]). If omitted, check always runs. */
 	paths?: string[];
+	/** Optional explicit repo-relative input paths hashed for content-addressed TIA caching. */
+	inputs?: string[];
 	/** Gate phase: "pre_land" (default, gates landing onto integration branch) or "post_land" (gates dev -> main promotion). */
 	phase?: "pre_land" | "post_land";
 }
@@ -150,6 +153,9 @@ export function parseChecksFromProjectToml(tomlText: string): LymphCheckSpec[] {
 			} else if (key === "paths") {
 				const paths = parseTomlStringArray(val);
 				if (paths) entry.paths = paths;
+			} else if (key === "inputs") {
+				const inputs = parseTomlStringArray(val);
+				if (inputs) entry.inputs = inputs;
 			} else if (key === "blocking") {
 				entry.blocking = val === "true";
 			} else if (key === "parser") {
@@ -175,6 +181,7 @@ export function parseChecksFromProjectToml(tomlText: string): LymphCheckSpec[] {
 				parser: entry.parser ?? "exit_code",
 				blocking: entry.blocking ?? true,
 				...(entry.paths ? { paths: entry.paths } : {}),
+				...(entry.inputs ? { inputs: entry.inputs } : {}),
 				...(entry.phase ? { phase: entry.phase } : {}),
 			});
 		}
@@ -255,6 +262,7 @@ export interface LymphCheckResult {
 	exit_code: number | null;
 	run_id: string;
 	infra_error?: boolean;
+	cached?: boolean;
 }
 
 export interface LymphVerdictSummary {
@@ -272,6 +280,10 @@ export interface LymphRunOptions {
 	checks: LymphCheckSpec[];
 	heartd: HeartdClient;
 	pulse: PulseClient;
+	/** Optional host repo directory for content-addressed TIA check caching. */
+	repoDir?: string;
+	/** Set false to force uncached execution (e.g. Gate 1 integrity sweeps). Default true when `repoDir` is set. */
+	useCache?: boolean;
 	timeoutMs?: number;
 	concurrency?: number;
 }
@@ -537,13 +549,85 @@ export function parseVerificationPipelineTranscript(transcript: string): Map<str
  */
 export async function runVerificationPipeline(opts: LymphRunOptions): Promise<LymphVerdictSummary> {
 	if (opts.checks.length === 0) return { passed: true, verdicts: [] };
-	if (opts.checks.length === 1) return runLymphChecks(opts);
 
-	const timeoutMs = opts.timeoutMs ?? 300_000;
+	// Layer 4 TIA Cache: short-circuit unchanged checks using content-addressed git tree hashes.
+	const cacheEnabled = opts.useCache !== false && Boolean(opts.repoDir);
+	const tiaCache = cacheEnabled ? new TiaCheckCache(opts.pulse) : null;
+	const cachedVerdicts: LymphCheckResult[] = [];
+	const uncachedChecks: LymphCheckSpec[] = [];
+	const missKeys = new Map<string, ComputedCheckCacheKey>();
+
+	if (tiaCache && opts.repoDir) {
+		for (const check of opts.checks) {
+			try {
+				const hit = await tiaCache.lookup({
+					project: opts.project,
+					repoDir: opts.repoDir,
+					commitSha: opts.baseCommit,
+					check,
+				});
+				if (hit.hit) {
+					const cacheRunId = `cache-${opts.parentRunId}-${check.name}`.replace(/[^a-z0-9_-]/g, "-").slice(0, 64);
+					await opts.pulse.recordVerdict({
+						run_id: opts.parentRunId,
+						project: opts.project,
+						check_name: check.name,
+						status: "pass",
+						blocking: check.blocking,
+						summary: {
+							cached: true,
+							cache_key: hit.key.cacheKey.slice(0, 16),
+							origin_commit: hit.row.commit_sha,
+						},
+					});
+					cachedVerdicts.push({
+						name: check.name,
+						status: "pass",
+						blocking: check.blocking,
+						exit_code: 0,
+						run_id: cacheRunId,
+						cached: true,
+					});
+				} else {
+					uncachedChecks.push(check);
+					missKeys.set(check.name, hit.key);
+				}
+			} catch {
+				uncachedChecks.push(check);
+			}
+		}
+		if (uncachedChecks.length === 0) {
+			return { passed: true, verdicts: cachedVerdicts };
+		}
+	} else {
+		uncachedChecks.push(...opts.checks);
+	}
+
+	const runOpts: LymphRunOptions = { ...opts, checks: uncachedChecks };
+	if (uncachedChecks.length === 1) {
+		const single = await runLymphChecks(runOpts);
+		if (tiaCache) {
+			for (const v of single.verdicts) {
+				const k = missKeys.get(v.name);
+				if (v.status === "pass" && k) {
+					await tiaCache.recordPass({
+						project: opts.project,
+						checkName: v.name,
+						commitSha: opts.baseCommit,
+						key: k,
+					}).catch(() => {});
+				}
+			}
+		}
+		const allVerdicts = [...cachedVerdicts, ...single.verdicts];
+		return { passed: allVerdicts.every((v) => !v.blocking || v.status === "pass"), verdicts: allVerdicts };
+	}
+
+	const timeoutMs = runOpts.timeoutMs ?? 300_000;
 	const waiters = new Map<string, (done: CheckDoneState) => void>();
 	const completedEarly = new Map<string, CheckDoneState>();
 
-	const unsubscribe = await opts.pulse.subscribeRunDone((payload) => {
+	const unsubscribe = await runOpts.pulse.subscribeRunDone((payload) => {
 		const key = typeof payload.idempotency_key === "string" ? payload.idempotency_key : "";
 		const status = typeof payload.status === "string" ? payload.status : "";
 		if (!key || !TERMINAL_CHECK_STATES.has(status)) return;
@@ -558,9 +642,9 @@ export async function runVerificationPipeline(opts: LymphRunOptions): Promise<Ly
 	});
 
 	try {
-		const runId = `chk-${opts.parentRunId}-verify`.replace(/[^a-z0-9_-]/g, "-").slice(0, 64);
-		const key = `lymph/${opts.parentRunId}/verify`;
-		const script = buildVerificationPipelineScript(opts.checks);
+		const runId = `chk-${runOpts.parentRunId}-verify`.replace(/[^a-z0-9_-]/g, "-").slice(0, 64);
+		const key = `lymph/${runOpts.parentRunId}/verify`;
+		const script = buildVerificationPipelineScript(runOpts.checks);
 		const profile = {
 			profile_version: 1,
 			runtime: "runc",
@@ -628,7 +712,7 @@ export async function runVerificationPipeline(opts: LymphRunOptions): Promise<Ly
 		const transcriptInfra = isTranscriptInfraFailure(transcript);
 
 		const verdicts: LymphCheckResult[] = [];
-		for (const check of opts.checks) {
+		for (const check of runOpts.checks) {
 			const hasRc = perCheckRc.has(check.name);
 			const rc = hasRc ? perCheckRc.get(check.name)! : (done.exit_code ?? null);
 			const passed = hasRc ? rc === 0 : done.status === "completed" && done.exit_code === 0;
@@ -660,8 +744,23 @@ export async function runVerificationPipeline(opts: LymphRunOptions): Promise<Ly
 			});
 		}
 
-		const passed = !containerInfra && verdicts.every((v) => !v.blocking || v.status === "pass");
-		return { passed, verdicts };
+		if (tiaCache && !containerInfra) {
+			for (const v of verdicts) {
+				const k = missKeys.get(v.name);
+				if (v.status === "pass" && k) {
+					await tiaCache.recordPass({
+						project: opts.project,
+						checkName: v.name,
+						commitSha: opts.baseCommit,
+						key: k,
+					}).catch(() => {});
+				}
+			}
+		}
+
+		const allVerdicts = [...cachedVerdicts, ...verdicts];
+		const passed = !containerInfra && allVerdicts.every((v) => !v.blocking || v.status === "pass");
+		return { passed, verdicts: allVerdicts };
 	} finally {
 		await unsubscribe();
 	}

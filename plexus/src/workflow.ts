@@ -695,6 +695,7 @@ function makeTracerTask(
 					checks,
 					heartd,
 					pulse,
+					repoDir: cfg.repoDir,
 					timeoutMs: cfg.checkTimeoutMs ?? 300_000,
 				});
 

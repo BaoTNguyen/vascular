@@ -113,6 +113,20 @@ export interface MergeQueueStateRow {
 	updated_at: string;
 }
 
+export interface CheckCacheRow {
+	cache_key: string;
+	project: string;
+	check_name: string;
+	passed: boolean;
+	command_hash: string;
+	inputs_hash: string;
+	toolchain_hash: string;
+	commit_sha: string;
+	log_summary: string | null;
+	created_at: string;
+	expires_at: string;
+}
+
 export interface KnowledgeSearchHit {
 	chunk_id: string;
 	project: string;
@@ -500,6 +514,20 @@ CREATE TABLE IF NOT EXISTS "${s}".merge_queue_state (
 	reason TEXT,
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS "${s}".check_cache (
+	cache_key TEXT PRIMARY KEY,
+	project TEXT NOT NULL,
+	check_name TEXT NOT NULL,
+	passed BOOLEAN NOT NULL,
+	command_hash TEXT NOT NULL,
+	inputs_hash TEXT NOT NULL,
+	toolchain_hash TEXT NOT NULL,
+	commit_sha TEXT NOT NULL,
+	log_summary TEXT,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '7 days')
+);
+CREATE INDEX IF NOT EXISTS check_cache_proj_check_idx ON "${s}".check_cache (project, check_name, commit_sha);
 `;
 }
 
@@ -1625,6 +1653,7 @@ export class PulseClient {
 		await this.#pool.query(`DELETE FROM "${this.#schema}".knowledge_chunks WHERE project = $1`, [name]);
 		await this.#pool.query(`DELETE FROM "${this.#schema}".merge_queue WHERE project = $1`, [name]);
 		await this.#pool.query(`DELETE FROM "${this.#schema}".merge_queue_state WHERE project = $1`, [name]);
+		await this.#pool.query(`DELETE FROM "${this.#schema}".check_cache WHERE project = $1`, [name]);
 		const res = await this.#pool.query(
 			`DELETE FROM "${this.#schema}".projects WHERE name = $1 RETURNING name`,
 			[name],
@@ -1802,6 +1831,83 @@ export class PulseClient {
 			values,
 		);
 		return res.rowCount ?? 0;
+	}
+
+	async getCheckCache(cacheKey: string): Promise<CheckCacheRow | null> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<CheckCacheRow>(
+			`SELECT cache_key, project, check_name, passed, command_hash, inputs_hash, toolchain_hash,
+			        commit_sha, log_summary, created_at::text, expires_at::text
+			 FROM "${this.#schema}".check_cache
+			 WHERE cache_key = $1 AND expires_at > NOW()`,
+			[cacheKey],
+		);
+		return res.rows[0] ?? null;
+	}
+
+	async putCheckCache(input: {
+		cacheKey: string;
+		project: string;
+		checkName: string;
+		passed: boolean;
+		commandHash: string;
+		inputsHash: string;
+		toolchainHash: string;
+		commitSha: string;
+		logSummary?: string | null;
+		ttlHours?: number;
+	}): Promise<void> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const ttlHours = Math.max(1, Math.min(24 * 30, input.ttlHours ?? 24 * 7));
+		await this.#pool.query(
+			`INSERT INTO "${this.#schema}".check_cache
+				(cache_key, project, check_name, passed, command_hash, inputs_hash, toolchain_hash, commit_sha, log_summary, created_at, expires_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW() + ($10::text || ' hours')::interval)
+			 ON CONFLICT (cache_key) DO UPDATE SET
+				passed = EXCLUDED.passed,
+				commit_sha = EXCLUDED.commit_sha,
+				log_summary = EXCLUDED.log_summary,
+				created_at = NOW(),
+				expires_at = EXCLUDED.expires_at`,
+			[
+				input.cacheKey,
+				input.project,
+				input.checkName,
+				input.passed,
+				input.commandHash,
+				input.inputsHash,
+				input.toolchainHash,
+				input.commitSha,
+				input.logSummary ?? null,
+				String(ttlHours),
+			],
+		);
+	}
+
+	async invalidateCheckCache(project: string, checkName?: string): Promise<number> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = checkName
+			? await this.#pool.query(
+					`DELETE FROM "${this.#schema}".check_cache WHERE project = $1 AND check_name = $2`,
+					[project, checkName],
+				)
+			: await this.#pool.query(
+					`DELETE FROM "${this.#schema}".check_cache WHERE project = $1`,
+					[project],
+				);
+		return res.rowCount ?? 0;
+	}
+
+	async findCachedPassForCommit(project: string, commitSha: string): Promise<CheckCacheRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<CheckCacheRow>(
+			`SELECT cache_key, project, check_name, passed, command_hash, inputs_hash, toolchain_hash,
+			        commit_sha, log_summary, created_at::text, expires_at::text
+			 FROM "${this.#schema}".check_cache
+			 WHERE project = $1 AND commit_sha = $2 AND passed = TRUE`,
+			[project, commitSha],
+		);
+		return res.rows;
 	}
 
 	async upsertKnowledgeChunks(

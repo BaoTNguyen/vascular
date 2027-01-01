@@ -5,6 +5,7 @@ import { DEFAULT_LANDER_TOKEN } from "./forge.ts";
 import { fastForwardLocalBranch } from "./land.ts";
 import { filterChecksByPhase, loadChecksFromMain, type LymphCheckSpec } from "./lymph.ts";
 import type { PulseClient } from "./pulse.ts";
+import { TiaCheckCache } from "./tia-cache.ts";
 import { ensureMergeWorktree, refExists, resolveRef } from "./worktree.ts";
 
 export interface PromotionOptions {
@@ -163,6 +164,8 @@ export async function promoteIntegrationBranch(
 			const chk = await opts.runGate1Check(workDir, lag.integrationSha, gate1Checks);
 			if (!chk.ok) {
 				const reason = chk.reason ?? "Gate 1 verification failed";
+				// PM-5 Cache Integrity Audit: flush project cache if Gate 0 had a cached pass for this commit.
+				await new TiaCheckCache(pulse).auditGate1Failure(opts.project, lag.integrationSha, reason).catch(() => {});
 				await pulse.emit({
 					ts: new Date().toISOString(),
 					source: "plexus",

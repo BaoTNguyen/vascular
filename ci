@@ -20,6 +20,17 @@ if [ "$OFFLINE" = "1" ]; then
   CARGO_FLAGS+=(--offline)
 fi
 
+# Auto-enable fast Linux linkers (mold > lld) when installed on host or baked into sandbox image.
+if command -v clang >/dev/null 2>&1; then
+  if command -v mold >/dev/null 2>&1; then
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-clang}"
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:--C link-arg=-fuse-ld=mold}"
+  elif command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-clang}"
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:--C link-arg=-fuse-ld=lld}"
+  fi
+fi
+
 # Inside an isolated offline sandbox (no host Postgres socket), spin up an ephemeral
 # local PostgreSQL instance in /tmp/pgdata + /tmp/pgsock (symlinked from /var/run/postgresql)
 # so 100% of real Postgres integration tests execute hermetically with zero host access.
@@ -72,7 +83,11 @@ step "rust: format";    cargo fmt --all --check
 if [ "$FAST" = "0" ]; then
   step "rust: lint";    cargo clippy --workspace --all-targets "${CARGO_FLAGS[@]}" -- -D warnings
 fi
-step "rust: test";      cargo test --workspace "${CARGO_FLAGS[@]}"
+if command -v cargo-nextest >/dev/null 2>&1; then
+  step "rust: test (nextest)"; cargo nextest run --workspace "${CARGO_FLAGS[@]}"
+else
+  step "rust: test";           cargo test --workspace "${CARGO_FLAGS[@]}"
+fi
 step "rust: build heartd"; cargo build --quiet "${CARGO_FLAGS[@]}" -p heartd --bin heartd
 step "structure: crate & module DAG"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- structure check
 step "pins: CLI & toolchain pins"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- pins check

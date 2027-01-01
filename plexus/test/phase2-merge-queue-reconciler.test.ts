@@ -108,7 +108,7 @@ test("Phase 2: classifyMergeLane separates disjoint scopes and pins migrations/c
 		assert.equal(classifyMergeLane(repo, "dev", lockSha, checks), "serial_critical");
 		assert.equal(classifyMergeLane(repo, "dev", mixedSha, checks), "default");
 	} finally {
-		rmSync(root, { recursive: true, force: true });
+		rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 	}
 });
 
@@ -166,7 +166,7 @@ test("Phase 2: reconciler resolves conflicts via Stage 2b agent and enforces PM-
 		assert.deepEqual(creepRes.outOfScopeFiles, ["sneaky-extra.ts"]);
 		assert.match(creepRes.reason, /out-of-scope/);
 	} finally {
-		rmSync(root, { recursive: true, force: true });
+		rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 	}
 });
 
@@ -356,6 +356,6 @@ test("Phase 2: MergeQueueService runs disjoint lanes in parallel, speculates up 
 		await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
 		await pulse.close().catch(() => {});
 		await pool.end().catch(() => {});
-		rmSync(root, { recursive: true, force: true });
+		rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 	}
 });
