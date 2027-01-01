@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
@@ -962,6 +962,7 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 								const defaultBranch = repo.defaultBranch || "main";
 								const mainBaseRef = pushRemote ? fetchRemoteMain(repo.dir, pushRemote, defaultBranch) : defaultBranch;
 								const baseRef = lastCandidateCommit ?? mainBaseRef;
+								const workflowSchema = `${plexusSchema.slice(0, 48)}_${createHash("sha256").update(workflowId).digest("hex").slice(0, 12)}`;
 								const outcome = await runTracerWorkflow({
 									workflowId,
 									baseRef,
@@ -982,7 +983,7 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 									verifyCmd: goal.plan_card?.verifyCmd,
 									networkMode: effectiveNetworkMode,
 									pgConfig: opts.pgConfig,
-									plexusSchema,
+									plexusSchema: workflowSchema,
 									pulseSchema: opts.pulseSchema,
 									home: opts.home,
 									heartdSocket: opts.heartdSocket,

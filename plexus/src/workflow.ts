@@ -793,82 +793,86 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 	});
 	const registry = createRegistry();
 	registry.install(defineExtension({ name: "vascular", tasks: [taskDef] }));
-	const harness = await Harness.open(storage, { models: createModels(), registry }, BACKGROUND_CONTEXT);
-	const root = await harness.root(BACKGROUND_CONTEXT);
-
-	const taskId = await root.commit(async (tx) => {
-		const doc = await tx.doc(WorkflowDoc, root.id);
-		if (!doc.tasksByWorkflowId) doc.tasksByWorkflowId = {};
-		const existing = doc.tasksByWorkflowId[cfg.workflowId];
-		if (existing !== undefined) return existing;
-		const created = await tx.createTask(
-			taskDef,
-			{ workflowId: cfg.workflowId },
-			{ ownership: { kind: "conversation" } },
-		);
-		doc.tasksByWorkflowId[cfg.workflowId] = created;
-		return created;
-	}, BACKGROUND_CONTEXT);
-
-	const builderKey = `builder/${cfg.workflowId}/1`;
-	const listener = new pg.Client(buildPoolConfig(cfg.pgConfig));
-	await listener.connect();
-
-	let delivered = false;
-	let reconciling = false;
-	async function reconcileBuilderDone() {
-		if (delivered || reconciling) return;
-		reconciling = true;
-		try {
-			const row = await pulse.getRunByKey(builderKey);
-			if (!row || !TERMINAL_RUN_STATES.has(row.status)) return;
-			const arts = row.artifact_hashes ?? {};
-			const res = await harness.signal(
-				taskId,
-				HeartdDone,
-				builderKey,
-				{
-					run_id: row.run_id,
-					idempotency_key: row.idempotency_key,
-					status: row.status,
-					exit_code: row.exit_code ?? -1,
-					diff_patch_hash: typeof arts.diff_patch === "string" ? arts.diff_patch : "",
-					report_md_hash: typeof arts.report_md === "string" ? arts.report_md : "",
-					tokens_in: row.tokens_in ?? 0,
-					tokens_out: row.tokens_out ?? 0,
-					cost_usd: row.cost_usd ?? 0,
-				},
-				BACKGROUND_CONTEXT,
-			);
-			const state = String(res);
-			if (state === "delivered" || state === "duplicate" || state === "closed") {
-				delivered = true;
-			}
-		} finally {
-			reconciling = false;
-		}
-	}
-
-	listener.on("notification", () => {
-		void reconcileBuilderDone();
-	});
-	await listener.query(`LISTEN heartd_run_done`);
-	await reconcileBuilderDone();
-	const timer = setInterval(() => {
-		void reconcileBuilderDone();
-	}, 200);
+	let harness: Awaited<ReturnType<typeof Harness.open>> | null = null;
+	let listener: pg.Client | null = null;
+	let timer: ReturnType<typeof setInterval> | null = null;
 
 	try {
+		harness = await Harness.open(storage, { models: createModels(), registry }, BACKGROUND_CONTEXT);
+		const root = await harness.root(BACKGROUND_CONTEXT);
+
+		const taskId = await root.commit(async (tx) => {
+			const doc = await tx.doc(WorkflowDoc, root.id);
+			if (!doc.tasksByWorkflowId) doc.tasksByWorkflowId = {};
+			const existing = doc.tasksByWorkflowId[cfg.workflowId];
+			if (existing !== undefined) return existing;
+			const created = await tx.createTask(
+				taskDef,
+				{ workflowId: cfg.workflowId },
+				{ ownership: { kind: "conversation" } },
+			);
+			doc.tasksByWorkflowId[cfg.workflowId] = created;
+			return created;
+		}, BACKGROUND_CONTEXT);
+
+		const builderKey = `builder/${cfg.workflowId}/1`;
+		listener = new pg.Client(buildPoolConfig(cfg.pgConfig));
+		await listener.connect();
+
+		let delivered = false;
+		let reconciling = false;
+		async function reconcileBuilderDone() {
+			if (delivered || reconciling || !harness) return;
+			reconciling = true;
+			try {
+				const row = await pulse.getRunByKey(builderKey);
+				if (!row || !TERMINAL_RUN_STATES.has(row.status)) return;
+				const arts = row.artifact_hashes ?? {};
+				const res = await harness.signal(
+					taskId,
+					HeartdDone,
+					builderKey,
+					{
+						run_id: row.run_id,
+						idempotency_key: row.idempotency_key,
+						status: row.status,
+						exit_code: row.exit_code ?? -1,
+						diff_patch_hash: typeof arts.diff_patch === "string" ? arts.diff_patch : "",
+						report_md_hash: typeof arts.report_md === "string" ? arts.report_md : "",
+						tokens_in: row.tokens_in ?? 0,
+						tokens_out: row.tokens_out ?? 0,
+						cost_usd: row.cost_usd ?? 0,
+					},
+					BACKGROUND_CONTEXT,
+				);
+				const state = String(res);
+				if (state === "delivered" || state === "duplicate" || state === "closed") {
+					delivered = true;
+				}
+			} finally {
+				reconciling = false;
+			}
+		}
+
+		listener.on("notification", () => {
+			void reconcileBuilderDone();
+		});
+		await listener.query(`LISTEN heartd_run_done`);
+		await reconcileBuilderDone();
+		timer = setInterval(() => {
+			void reconcileBuilderDone();
+		}, 200);
+
 		const done = await harness.waitForTask(taskId, BACKGROUND_CONTEXT);
 		if (done.state.outcome?.status === "completed") {
 			return done.state.outcome.result;
 		}
 		throw new Error(`workflow did not complete cleanly: ${JSON.stringify(done.state.outcome)}`);
 	} finally {
-		clearInterval(timer);
+		if (timer) clearInterval(timer);
 		await sandboxLog.close();
-		await listener.end().catch(() => {});
-		await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+		if (listener) await listener.end().catch(() => {});
+		if (harness) await harness.close(BACKGROUND_CONTEXT).catch(() => {});
 		await storage.close(BACKGROUND_CONTEXT).catch(() => {});
 		await pulse.close().catch(() => {});
 	}
