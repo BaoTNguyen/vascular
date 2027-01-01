@@ -429,7 +429,7 @@ function makeTracerTask(
 					},
 					secrets: profileSecrets,
 					env: cfg.builderEnv ?? {},
-					limits: { memory_mb: 1024, cpus: 1.0, pids: 256, disk_mb: 128, nofile: 1024, timeout_s: 180 },
+					limits: { memory_mb: 4096, cpus: 4.0, pids: 512, disk_mb: 2048, nofile: 2048, timeout_s: 1200 },
 					readonly_paths: PROTECTED_READONLY_PATHS,
 				};
 				const manifest = {
