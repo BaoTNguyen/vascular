@@ -57,15 +57,12 @@ export class GitTreeObjectBackend implements VcsBackend {
 		} catch (err) {
 			const e = err as { stdout?: string | Buffer };
 			const stdout = typeof e.stdout === "string" ? e.stdout : Buffer.isBuffer(e.stdout) ? e.stdout.toString("utf8") : "";
-			const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+			// Per git-merge-tree(1), the header block before the first blank line contains:
+			// line 0: tree OID, lines 1..N: exact conflicted file paths (followed by \n\n and human messages).
+			const headerBlock = stdout.split(/\r?\n\r?\n/)[0] ?? "";
+			const lines = headerBlock.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 			const treeSha = /^[0-9a-f]{40}$/.test(lines[0] ?? "") ? lines[0] : undefined;
-			// Lines between the tree SHA and the informational messages list the conflicted file paths.
-			const conflictingFiles: string[] = [];
-			for (let i = treeSha ? 1 : 0; i < lines.length; i += 1) {
-				const l = lines[i]!;
-				if (l.startsWith("CONFLICT (") || l.startsWith("Auto-merging ")) continue;
-				conflictingFiles.push(l);
-			}
+			const conflictingFiles = lines.slice(treeSha ? 1 : 0);
 			return { ok: false, conflictingFiles, ...(treeSha ? { treeSha } : {}) };
 		}
 	}

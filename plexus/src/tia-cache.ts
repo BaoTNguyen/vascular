@@ -285,6 +285,7 @@ export function prepareWarmTargetOverlay(opts: {
 }
 
 export function cleanupWarmTargetOverlay(handle: WarmTargetOverlayHandle): void {
+	let unmounted = true;
 	if (handle.mode === "fuse-overlayfs") {
 		try {
 			execFileSync("fusermount3", ["-u", handle.targetDir], { stdio: ["ignore", "ignore", "ignore"] });
@@ -292,11 +293,17 @@ export function cleanupWarmTargetOverlay(handle: WarmTargetOverlayHandle): void 
 			try {
 				execFileSync("fusermount", ["-u", handle.targetDir], { stdio: ["ignore", "ignore", "ignore"] });
 			} catch {
-				// Best-effort unmount.
+				unmounted = false;
 			}
 		}
 	}
-	rmSync(handle.scratchRoot, { recursive: true, force: true });
+	if (unmounted) {
+		try {
+			rmSync(handle.scratchRoot, { recursive: true, force: true, maxRetries: 3 });
+		} catch {
+			// Best-effort scratch cleanup.
+		}
+	}
 }
 
 export class TiaCheckCache {

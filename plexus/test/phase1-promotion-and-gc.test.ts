@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 import {
 	commitPatchToTaskBranch,
@@ -366,7 +367,7 @@ test("Phase 1: supervise-plexus.sh records last_good_sha on healthy boot and aut
 			{ mode: 0o755 },
 		);
 
-		const supScript = resolve("scripts/supervise-plexus.sh");
+		const supScript = fileURLToPath(new URL("../../scripts/supervise-plexus.sh", import.meta.url));
 		const code = await new Promise<number>((resolveExit, reject) => {
 			const child = spawn("bash", [supScript, fakeDaemon], {
 				env: {

@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 import {
 	cleanupWarmTargetOverlay,
@@ -38,7 +39,7 @@ function git(dir: string, args: string[]): string {
 }
 
 test("Phase 3: crate-graph dependency slicing parses real vascular.toml and computes transitive affected crates", () => {
-	const tomlText = readFileSync(resolve("vascular.toml"), "utf8");
+	const tomlText = readFileSync(fileURLToPath(new URL("../../vascular.toml", import.meta.url)), "utf8");
 	const deps = parseCrateDepsFromProjectToml(tomlText);
 	assert.ok(Array.isArray(deps["vascular-contracts"]));
 	assert.ok(deps["heartd"]?.includes("vascular-policy"));

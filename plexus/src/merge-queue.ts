@@ -347,7 +347,30 @@ export class MergeQueueService {
 					const liveTip = resolveRef(absRepo, `refs/heads/${baseBranch}`);
 					let landSha = p.speculativeSha;
 					if (liveTip !== p.speculativeBaseSha) {
-						// Another disjoint lane advanced baseBranch concurrently; re-reconcile onto liveTip cleanly.
+						// Another lane advanced baseBranch concurrently.
+						// Only fast-path re-reconcile if the intervening trunk changes are strictly disjoint
+						// from our candidate's files and touched no serial_critical paths; otherwise re-verify.
+						const readDiff = (a: string, b: string) =>
+							execFileSync("git", ["-C", absRepo, "diff", "--name-only", "-z", `${a}..${b}`], {
+								encoding: "utf8",
+								stdio: ["ignore", "pipe", "pipe"],
+							})
+								.split("\0")
+								.filter(Boolean);
+						const trunkChanged = readDiff(p.speculativeBaseSha, liveTip);
+						const candChanged = new Set(readDiff(p.speculativeBaseSha, p.speculativeSha));
+						const unsafeOverlap =
+							trunkChanged.some((f) => candChanged.has(f) || SERIAL_CRITICAL_RE.test(f));
+						if (unsafeOverlap) {
+							await this.#pulse.updateMergeQueueEntry(p.entry.entry_id, {
+								status: "queued",
+								speculativeBaseSha: null,
+								attempt: p.entry.attempt + 1,
+							});
+							firstFailedIdx = i;
+							break;
+						}
+
 						let mb = liveTip;
 						try {
 							mb = execFileSync("git", ["-C", absRepo, "merge-base", liveTip, p.speculativeSha], {

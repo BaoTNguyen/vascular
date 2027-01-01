@@ -189,6 +189,10 @@ test("Phase 2: MergeQueueService runs disjoint lanes in parallel, speculates up 
 
 		let inFlight = 0;
 		let peakInFlight = 0;
+		let releaseBarrier: (() => void) | undefined;
+		const bothEntered = new Promise<void>((resolveBarrier) => {
+			releaseBarrier = resolveBarrier;
+		});
 		const parallelReports = await mq.processProject("demo", {
 			repoDir: repo,
 			baseBranch: "dev",
@@ -196,7 +200,8 @@ test("Phase 2: MergeQueueService runs disjoint lanes in parallel, speculates up 
 			verifyCandidate: async () => {
 				inFlight += 1;
 				peakInFlight = Math.max(peakInFlight, inFlight);
-				await new Promise((r) => setTimeout(r, 60));
+				if (inFlight >= 2) releaseBarrier?.();
+				await Promise.race([bothEntered, new Promise((r) => setTimeout(r, 1_500))]);
 				inFlight -= 1;
 				return { ok: true };
 			},

@@ -226,7 +226,19 @@ export async function reconcileCandidate(opts: ReconcileOptions): Promise<Reconc
 		}
 
 		// Create a clean single-parent commit on top of oursSha carrying the Vascular-Run trailer.
+		// If the merged tree is identical to oursSha (already merged / empty no-op), reuse oursSha cleanly.
 		const treeSha = git(wtDir, ["write-tree"]);
+		const oursTreeSha = git(absRepo, ["rev-parse", `${opts.oursSha}^{tree}`]);
+		if (treeSha === oursTreeSha) {
+			const radius = await classifyChange({
+				facts: countChange(absRepo, opts.oursSha, opts.oursSha),
+				task: `noop ${opts.runId}`,
+				alwaysReview: opts.alwaysReview,
+				directions: opts.directions ?? [],
+				model: opts.decisionModel,
+			});
+			return { status: "reconciled", method: "git", reconciledSha: opts.oursSha, radius };
+		}
 		const commitMsg = `vascular: reconcile ${opts.runId} (${method})\n\nVascular-Run: ${opts.runId}`;
 		const reconciledSha = execFileSync(
 			"git",
@@ -292,6 +304,6 @@ export async function reconcileCandidate(opts: ReconcileOptions): Promise<Reconc
 		} catch {
 			// Best-effort cleanup.
 		}
-		rmSync(tmpRoot, { recursive: true, force: true });
+		rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 3 });
 	}
 }

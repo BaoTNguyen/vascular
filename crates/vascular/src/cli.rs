@@ -797,11 +797,7 @@ fn exec_repo_list(plexus_url: &str) -> Result<String> {
 }
 
 fn exec_repo_disconnect(name: &str, plexus_url: &str) -> Result<String> {
-    let url = format!(
-        "{}/api/projects/{}",
-        plexus_url.trim_end_matches('/'),
-        name
-    );
+    let url = format!("{}/api/projects/{}", plexus_url.trim_end_matches('/'), name);
     let out = Command::new("curl")
         .args(["-sS", "--fail-with-body", "-X", "DELETE", &url])
         .output()?;

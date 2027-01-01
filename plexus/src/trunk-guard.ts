@@ -246,7 +246,13 @@ export async function revertCulpritOnIntegrationBranch(
 		git(absRepo, ["worktree", "add", "--detach", "-q", wtDir, tipSha]);
 
 		try {
-			git(wtDir, ["revert", "--no-edit", opts.culpritSha]);
+			const parentLine = git(absRepo, ["rev-list", "--parents", "-n", "1", opts.culpritSha]);
+			const parentCount = Math.max(0, parentLine.split(/\s+/).filter(Boolean).length - 1);
+			const revertArgs =
+				parentCount > 1
+					? ["revert", "--no-edit", "-m", "1", opts.culpritSha]
+					: ["revert", "--no-edit", opts.culpritSha];
+			git(wtDir, revertArgs);
 		} catch (err) {
 			try {
 				git(wtDir, ["revert", "--abort"]);
