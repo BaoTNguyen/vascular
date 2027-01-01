@@ -17,6 +17,7 @@ import {
 	type TaskId,
 } from "@earendil-works/pi-durable";
 import { openNodePostgresStorage } from "@gscode1/pi-durable-postgres";
+import { computeElasticSandboxLimits } from "./autoscaler.ts";
 import {
 	DEFAULT_CAPILLARIES_SKILLS_DIR,
 	equip,
@@ -77,6 +78,8 @@ export interface TracerWorkflowConfig {
 	vascularCommit?: string;
 	markerFile?: string;
 	checkTimeoutMs?: number;
+	/** Inactivity/stall watchdog threshold in ms (default 15 minutes). Kills hung sandboxes without relying on short wall-clock limits. */
+	stallTimeoutMs?: number;
 	/** What the builder may search in Pulse. Unset means nothing. */
 	logAccess?: LogAccess;
 	/** The factory.toml role `logAccess` came from; a steered follow-up run looks its access up again by it. */
@@ -429,7 +432,9 @@ function makeTracerTask(
 					},
 					secrets: profileSecrets,
 					env: cfg.builderEnv ?? {},
-					limits: { memory_mb: 4096, cpus: 4.0, pids: 512, disk_mb: 2048, nofile: 2048, timeout_s: 1200 },
+					limits: computeElasticSandboxLimits({
+						ceiling: { memory_mb: 8192, cpus: 8.0, pids: 2048, disk_mb: 4096, nofile: 8192, timeout_s: 3600 },
+					}),
 					readonly_paths: PROTECTED_READONLY_PATHS,
 				};
 				const manifest = {
@@ -821,12 +826,40 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 
 		let delivered = false;
 		let reconciling = false;
+		let stallCancelSent = false;
+		let lastStallCheckMs = 0;
+		const stallTimeoutMs = cfg.stallTimeoutMs ?? 15 * 60 * 1000;
 		async function reconcileBuilderDone() {
 			if (delivered || reconciling || !harness) return;
 			reconciling = true;
 			try {
 				const row = await pulse.getRunByKey(builderKey);
-				if (!row || !TERMINAL_RUN_STATES.has(row.status)) return;
+				if (!row) return;
+				if (!TERMINAL_RUN_STATES.has(row.status)) {
+					// Activity/stall watchdog: check every 30s and cancel hung sandbox only when idle beyond stallTimeoutMs.
+					const now = Date.now();
+					if (!stallCancelSent && row.status === "running" && stallTimeoutMs > 0 && now - lastStallCheckMs >= 30_000) {
+						lastStallCheckMs = now;
+						const evs = await pulse.queryEventsByRun(row.run_id).catch(() => []);
+						const lastTs = evs.length > 0 ? evs[evs.length - 1]!.ts : null;
+						const lastActivityMs = lastTs ? Date.parse(lastTs) : NaN;
+						const idleMs = Number.isFinite(lastActivityMs) ? now - lastActivityMs : 0;
+						if (idleMs >= stallTimeoutMs) {
+							stallCancelSent = true;
+							const idleMin = Math.round(idleMs / 60_000);
+							await pulse.emit({
+								ts: new Date().toISOString(),
+								source: "plexus",
+								kind: "builder.stall_killed",
+								project: cfg.project,
+								run_id: row.run_id,
+								payload: { workflow_id: cfg.workflowId, idle_ms: idleMs, reason: `no activity for ${idleMin}m` },
+							}).catch(() => {});
+							await heartd.call({ v: 1, op: "cancel_run", run_id: row.run_id }).catch(() => {});
+						}
+					}
+					return;
+				}
 				const arts = row.artifact_hashes ?? {};
 				const res = await harness.signal(
 					taskId,

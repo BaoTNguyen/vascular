@@ -38,6 +38,7 @@ export * from "./merge-queue.ts";
 export * from "./tia-cache.ts";
 export * from "./trunk-guard.ts";
 export * from "./vcs-backend.ts";
+export * from "./autoscaler.ts";
 export * from "./blast-radius.ts";
 export * from "./ledger.ts";
 export * from "./planner.ts";

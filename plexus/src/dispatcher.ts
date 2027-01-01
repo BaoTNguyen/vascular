@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import type pg from "pg";
 import type { EquipRunner } from "./capillaries.ts";
 import type { GoalDispatchOutcome, GoalDispatcher, GoalRow } from "./control-plane.ts";
+import { HostAutoscaler } from "./autoscaler.ts";
 import { classifyChange, countChange, type DecisionModel } from "./blast-radius.ts";
 import { CardService, PreferencesService } from "./cards.ts";
 import {
@@ -684,6 +685,8 @@ export async function mergeOrAsk(
 export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions): GoalDispatcher {
 	const maxParallel = opts.maxParallel ?? 10;
 	const plexusSchema = opts.plexusSchema ?? "plexus_goals";
+	const autoscaler = new HostAutoscaler({ maxConcurrency: maxParallel });
+	let activeSandboxes = 0;
 	let cardTables: Promise<void> | undefined;
 	const ensureCardTables = () =>
 		(cardTables ??= (async () => {
@@ -963,31 +966,57 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 								const mainBaseRef = pushRemote ? fetchRemoteMain(repo.dir, pushRemote, defaultBranch) : defaultBranch;
 								const baseRef = lastCandidateCommit ?? mainBaseRef;
 								const workflowSchema = `${plexusSchema.slice(0, 48)}_${createHash("sha256").update(workflowId).digest("hex").slice(0, 12)}`;
-								const outcome = await runTracerWorkflow({
-									workflowId,
-									baseRef,
-									project: goal.project,
-									spec: fullSpec,
-									repoDir: repo.dir,
-									pushRemote,
-									image: resolvePinnedImage(opts.image ?? opts.routing.defaultImage),
-									runner: mapVendorToEquipRunner(seatCfg.vendor),
-									fallbackChain: [seatId],
-									maxConcurrencyBySeat: opts.routing.maxConcurrencyBySeat,
-									builderCommand:
-										opts.builderCommand ?? defaultBuilderCommandForSeat(seatCfg, prompt),
-									logRole: role,
-									logAccess,
-									privateProjects: opts.routing.privateProjects,
-									readOnly: Boolean(goal.plan_card?.readOnly),
-									verifyCmd: goal.plan_card?.verifyCmd,
-									networkMode: effectiveNetworkMode,
-									pgConfig: opts.pgConfig,
-									plexusSchema: workflowSchema,
-									pulseSchema: opts.pulseSchema,
-									home: opts.home,
-									heartdSocket: opts.heartdSocket,
+								await autoscaler.waitForCapacity(() => activeSandboxes, {
+									pollMs: opts.cardPollMs ?? 2_000,
+									onBackpressure: async (decision) => {
+										await opts.pulse.emit({
+											ts: new Date().toISOString(),
+											source: "plexus",
+											kind: "autoscaler.backpressure",
+											project: goal.project,
+											run_id: goal.goal_id,
+											payload: {
+												milestone_id: node.id,
+												in_flight: decision.inFlight,
+												target_concurrency: decision.targetConcurrency,
+												reason: decision.reason,
+												available_mem_mb: decision.host.availableMemMb,
+												load_1m: decision.host.load1m,
+											},
+										}).catch(() => {});
+									},
 								});
+								activeSandboxes += 1;
+								let outcome: Awaited<ReturnType<typeof runTracerWorkflow>>;
+								try {
+									outcome = await runTracerWorkflow({
+										workflowId,
+										baseRef,
+										project: goal.project,
+										spec: fullSpec,
+										repoDir: repo.dir,
+										pushRemote,
+										image: resolvePinnedImage(opts.image ?? opts.routing.defaultImage),
+										runner: mapVendorToEquipRunner(seatCfg.vendor),
+										fallbackChain: [seatId],
+										maxConcurrencyBySeat: opts.routing.maxConcurrencyBySeat,
+										builderCommand:
+											opts.builderCommand ?? defaultBuilderCommandForSeat(seatCfg, prompt),
+										logRole: role,
+										logAccess,
+										privateProjects: opts.routing.privateProjects,
+										readOnly: Boolean(goal.plan_card?.readOnly),
+										verifyCmd: goal.plan_card?.verifyCmd,
+										networkMode: effectiveNetworkMode,
+										pgConfig: opts.pgConfig,
+										plexusSchema: workflowSchema,
+										pulseSchema: opts.pulseSchema,
+										home: opts.home,
+										heartdSocket: opts.heartdSocket,
+									});
+								} finally {
+									activeSandboxes = Math.max(0, activeSandboxes - 1);
+								}
 
 								let landedSha = outcome.candidateCommit ?? "";
 								let landNote = "";

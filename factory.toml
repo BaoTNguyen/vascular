@@ -117,12 +117,12 @@ codex-seat = "file"
 claude-seat = "file"
 
 [roles.builder-high.max_limits]
-memory_mb = 4096
-cpus = 4.0
-pids = 512
-disk_mb = 2048
-nofile = 2048
-timeout_s = 1800
+memory_mb = 8192
+cpus = 8.0
+pids = 2048
+disk_mb = 4096
+nofile = 8192
+timeout_s = 3600
 
 # Tier 2: Low-to-medium inner-loop execution (NEON + Codex + Claude Code + Local)
 [roles.builder-mid]
@@ -144,12 +144,12 @@ codex-seat = "file"
 claude-seat = "file"
 
 [roles.builder-mid.max_limits]
-memory_mb = 4096
-cpus = 4.0
-pids = 512
-disk_mb = 2048
-nofile = 2048
-timeout_s = 1800
+memory_mb = 8192
+cpus = 8.0
+pids = 2048
+disk_mb = 4096
+nofile = 8192
+timeout_s = 3600
 
 # Tier 3: Low-end & background inner-loop tasks (Codex/NEON/Claude -> Local fallback; private projects pin to local)
 [roles.builder-low]
@@ -171,12 +171,12 @@ codex-seat = "file"
 claude-seat = "file"
 
 [roles.builder-low.max_limits]
-memory_mb = 4096
-cpus = 4.0
-pids = 512
-disk_mb = 2048
-nofile = 2048
-timeout_s = 1200
+memory_mb = 8192
+cpus = 8.0
+pids = 2048
+disk_mb = 4096
+nofile = 8192
+timeout_s = 3600
 
 # Backwards-compatible default builder alias (inner loop: Codex + Claude + Local)
 [roles.builder]
@@ -196,12 +196,12 @@ codex-seat = "file"
 claude-seat = "file"
 
 [roles.builder.max_limits]
-memory_mb = 4096
-cpus = 4.0
-pids = 512
-disk_mb = 2048
-nofile = 2048
-timeout_s = 1800
+memory_mb = 8192
+cpus = 8.0
+pids = 2048
+disk_mb = 4096
+nofile = 8192
+timeout_s = 3600
 
 # Cross-family independent inner-loop code reviewer (Codex <-> Claude)
 [roles.reviewer]
