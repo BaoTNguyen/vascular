@@ -46,12 +46,23 @@ export class GitTreeObjectBackend implements VcsBackend {
 
 	mergeTree(repoDir: string, baseSha: string, oursSha: string, theirsSha: string): TreeMergeResult {
 		const absRepo = resolve(repoDir);
+		// Git 2.38–2.39 (including the sandbox's Git 2.39.5) supports `merge-tree --write-tree --name-only <ours> <theirs>`
+		// without `--merge-base` (which was added in Git 2.40). Only pass `--merge-base` when overriding the natural merge-base.
+		let naturalBase = "";
 		try {
-			const out = execFileSync(
-				"git",
-				["-C", absRepo, "merge-tree", "--write-tree", "--name-only", `--merge-base=${baseSha}`, oursSha, theirsSha],
-				{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-			).trim();
+			naturalBase = execFileSync("git", ["-C", absRepo, "merge-base", oursSha, theirsSha], {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+			}).trim();
+		} catch {
+			naturalBase = "";
+		}
+		const args =
+			naturalBase && naturalBase === baseSha
+				? ["-C", absRepo, "merge-tree", "--write-tree", "--name-only", oursSha, theirsSha]
+				: ["-C", absRepo, "merge-tree", "--write-tree", "--name-only", `--merge-base=${baseSha}`, oursSha, theirsSha];
+		try {
+			const out = execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 			const treeSha = out.split(/\r?\n/)[0]?.trim() ?? "";
 			return { ok: true, treeSha };
 		} catch (err) {
