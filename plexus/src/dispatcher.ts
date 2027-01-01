@@ -17,7 +17,7 @@ import {
 	type ConvergenceAttemptRecord,
 } from "./convergence.ts";
 import { landBranch, type PublishMode } from "./land.ts";
-import { loadPublishModeFromMain } from "./lymph.ts";
+import { loadPublishModeFromMain, loadPublishPolicyFromMain } from "./lymph.ts";
 import { mergeCard, type MergeOffer } from "./merge-card.ts";
 import {
 	escalateTier,
@@ -411,7 +411,21 @@ async function projectRepo(
 	if (own && !existsSync(dir)) return { reason: `the folder registered for "${project}" is missing: ${dir}` };
 	if (!own && privateProjects.includes(project)) return { reason: `project "${project}" is private and has no registered folder; register its repo first` };
 	if (!own && sharing.length > 0) return { reason: `project "${project}" is not registered, and ${dir} belongs to "${sharing[0]}"; register its repo first` };
-	const defaultBranch = own?.default_branch?.trim() || "main";
+	const releaseBranch = own?.default_branch?.trim() || "main";
+	let defaultBranch = releaseBranch;
+	if (existsSync(dir)) {
+		const policy = loadPublishPolicyFromMain(dir, releaseBranch);
+		if (policy.integrationBranch) {
+			try {
+				execFileSync("git", ["-C", dir, "rev-parse", "--verify", "--quiet", `refs/heads/${policy.integrationBranch}`], {
+					stdio: ["ignore", "ignore", "ignore"],
+				});
+				defaultBranch = policy.integrationBranch;
+			} catch {
+				// Integration branch not created yet; stay on releaseBranch.
+			}
+		}
+	}
 	return { dir, registered: Boolean(own), defaultBranch };
 }
 
@@ -515,35 +529,127 @@ export async function mergeOrAsk(
 		(existsSync(join(opts.workdir, ".git")) && (!remote || remote === "local"));
 	const effectivePublish: PublishMode =
 		publishOverride ?? (!remote || remote === "local" ? "local" : configuredPublish === "local" ? "push" : configuredPublish);
-	const res = await landBranch(opts.pool, pulse, {
-		project: offer.project,
-		runId: offer.runId,
-		...(useLocalWorktree ? { repoDir: opts.workdir } : {}),
-		...(remote && remote !== "local" ? { remoteUrl: remote } : {}),
-		baseBranch: baseRef.startsWith("refs/vascular/") ? baseRef.slice("refs/vascular/".length) : baseRef,
-		branch: offer.branch,
-		publish: effectivePublish,
-		expectedSha: offer.sha,
-		prTitle: offer.title,
-		prBody: offer.spec,
-		preLandCheck: defaultPreLandCiCheck,
-	});
-	if (res.status === "landed" || res.status === "already_landed") {
-		const prSuffix = res.status === "landed" && res.prUrl ? ` · PR ${res.prUrl}` : "";
-		return {
-			landed: res.commitSha,
-			note: ` · merged ${res.commitSha.slice(0, 8)}${prSuffix}${action === "ask" ? " after your approval" : ""}`,
-		};
+	const baseBranch = baseRef.startsWith("refs/vascular/") ? baseRef.slice("refs/vascular/".length) : baseRef;
+	const blockedBaseId = `merge-blocked-${offer.runId}-${offer.sha.slice(0, 8)}`;
+	const blockedCardIdFor = (attempt: number) => (attempt === 1 ? blockedBaseId : `${blockedBaseId}-${attempt}`);
+	const escHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+	const waitForBlockedCard = async (
+		id: string,
+	): Promise<"retry" | { declined: string }> => {
+		for (;;) {
+			let card: Awaited<ReturnType<CardService["getCardWithThread"]>>;
+			try {
+				card = await cards.getCardWithThread(id);
+			} catch (err) {
+				if ((opts.pool as { ended?: boolean }).ended) throw err;
+				await new Promise((r) => setTimeout(r, opts.cardPollMs ?? 2_000));
+				continue;
+			}
+			if (!card || card.card.status === "withdrawn") {
+				return { declined: `merge blocked card was withdrawn; finished work remains on ${offer.branch}` };
+			}
+			if (card.card.status === "resolved") {
+				const answer = card.card.resolution_json;
+				if (answer?.actionId === "retry_merge" && answer.actor === "manager") return "retry";
+				const note = answer?.replyText ? `: ${answer.replyText}` : "";
+				return { declined: `left finished work on ${offer.branch}${note}` };
+			}
+			await new Promise((r) => setTimeout(r, opts.cardPollMs ?? 2_000));
+		}
+	};
+
+	// Survive restarts: check if a blocked-merge card already exists for this run + commit.
+	let blockedAttempt = 1;
+	for (;;) {
+		const existing = await cards.getCardWithThread(blockedCardIdFor(blockedAttempt));
+		if (!existing) break;
+		if (existing.card.status === "withdrawn") {
+			return { declined: `merge blocked card was withdrawn; finished work remains on ${offer.branch}` };
+		}
+		if (existing.card.status === "resolved") {
+			const answer = existing.card.resolution_json;
+			if (answer?.actionId === "retry_merge" && answer.actor === "manager") {
+				blockedAttempt += 1;
+				continue;
+			}
+			const note = answer?.replyText ? `: ${answer.replyText}` : "";
+			return { declined: `left finished work on ${offer.branch}${note}` };
+		}
+		const decision = await waitForBlockedCard(blockedCardIdFor(blockedAttempt));
+		if (decision !== "retry") return decision;
+		blockedAttempt += 1;
+		break;
 	}
-	throw new Error(
-		res.status === "conflict"
-			? `merge conflict in ${res.conflictingFiles.join(", ")}`
-			: res.status === "held_by_lease"
-				? `landing held by human lease (${res.holderOwner} on ${res.heldFiles.join(", ")})`
-				: res.status === "workdir_dirty"
-					? res.reason
+
+	for (;;) {
+		const res = await landBranch(opts.pool, pulse, {
+			project: offer.project,
+			runId: offer.runId,
+			...(useLocalWorktree ? { repoDir: opts.workdir } : {}),
+			...(remote && remote !== "local" ? { remoteUrl: remote } : {}),
+			baseBranch,
+			branch: offer.branch,
+			publish: effectivePublish,
+			expectedSha: offer.sha,
+			prTitle: offer.title,
+			prBody: offer.spec,
+			preLandCheck: defaultPreLandCiCheck,
+		});
+		if (res.status === "landed" || res.status === "already_landed") {
+			const prSuffix = res.status === "landed" && res.prUrl ? ` · PR ${res.prUrl}` : "";
+			return {
+				landed: res.commitSha,
+				note: ` · merged ${res.commitSha.slice(0, 8)}${prSuffix}${action === "ask" ? " after your approval" : ""}`,
+			};
+		}
+		if (res.status === "workdir_dirty") {
+			const currentCardId = blockedCardIdFor(blockedAttempt);
+			const filesHtml = res.dirtyFiles
+				.slice(0, 20)
+				.map((f) => `<li><code>${escHtml(f)}</code></li>`)
+				.join("");
+			const moreHtml =
+				res.dirtyFiles.length > 20 ? `<li>and ${res.dirtyFiles.length - 20} more</li>` : "";
+			const bodyHtml = [
+				`<p>Finished work is ready on <code>${escHtml(offer.branch)}</code> (<code>${escHtml(offer.sha.slice(0, 8))}</code>), but merging into <code>${escHtml(baseBranch)}</code> is blocked by uncommitted edits in overlapping files:</p>`,
+				`<ul>${filesHtml}${moreHtml}</ul>`,
+				`<p>Commit or move those edits, then try the merge again — or leave the finished work on <code>${escHtml(offer.branch)}</code>.</p>`,
+			].join("\n");
+			await cards.emitCard({
+				cardId: currentCardId,
+				project: offer.project,
+				author: "host",
+				goalId: offer.goalId,
+				taskId: offer.runId,
+				title: `Merge blocked by uncommitted edits: "${offer.title.slice(0, 72)}"`,
+				bodyHtml,
+				actions: [
+					{ id: "retry_merge", label: "Try the merge again", default: true },
+					{ id: "leave_on_branch", label: "Leave it on the branch", declines: true },
+				],
+				...(blockedAttempt > 1
+					? {
+							asksAgain: {
+								cardId: blockedCardIdFor(blockedAttempt - 1),
+								why: `Merge was retried, but uncommitted edits still overlap (${res.dirtyFiles.slice(0, 3).join(", ")}).`,
+							},
+						}
+					: {}),
+			});
+			const decision = await waitForBlockedCard(currentCardId);
+			if (decision !== "retry") return decision;
+			blockedAttempt += 1;
+			continue;
+		}
+		throw new Error(
+			res.status === "conflict"
+				? `merge conflict in ${res.conflictingFiles.join(", ")}`
+				: res.status === "held_by_lease"
+					? `landing held by human lease (${res.holderOwner} on ${res.heldFiles.join(", ")})`
 					: res.reason,
-	);
+		);
+	}
 }
 
 /**

@@ -32,6 +32,7 @@ export * from "./valve.ts";
 export * from "./forge.ts";
 export * from "./worktree.ts";
 export * from "./land.ts";
+export * from "./promoter.ts";
 export * from "./blast-radius.ts";
 export * from "./ledger.ts";
 export * from "./planner.ts";

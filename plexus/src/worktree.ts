@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -377,4 +377,82 @@ export function loadWorktreeGitDiff(worktreePath: string, baseRef = "HEAD"): Run
 		});
 	}
 	return files;
+}
+
+export interface PruneWorktreesResult {
+	prunedWorktrees: string[];
+	prunedBranches: string[];
+}
+
+/**
+ * Periodic GC for host repositories:
+ * - Removes orphaned worktrees under `<repo>.worktrees/` older than `maxAgeMs` (default 24h)
+ *   that are NOT `_merge`, NOT in `activeBranches`, and have NO uncommitted edits.
+ * - Deletes merged `vascular/*` branches already reachable from `baseBranch` and not checked out.
+ */
+export function pruneOrphanedWorktrees(
+	repoDir: string,
+	opts?: {
+		maxAgeMs?: number;
+		nowMs?: number;
+		baseBranch?: string;
+		activeBranches?: Set<string>;
+	},
+): PruneWorktreesResult {
+	const absRepo = resolve(repoDir);
+	const root = worktreeRootFor(absRepo);
+	const maxAgeMs = opts?.maxAgeMs ?? 24 * 60 * 60 * 1000;
+	const nowMs = opts?.nowMs ?? Date.now();
+	const baseBranch = opts?.baseBranch ?? "main";
+	const active = opts?.activeBranches ?? new Set<string>();
+	const prunedWorktrees: string[] = [];
+	const prunedBranches: string[] = [];
+
+	const worktrees = listWorktrees(absRepo);
+	for (const wt of worktrees) {
+		const wtAbs = resolve(wt.path);
+		if (wtAbs === absRepo) continue;
+		if (!wtAbs.startsWith(`${root}/`)) continue;
+		if (basename(wtAbs) === "_merge") continue;
+		if (wt.branch && active.has(wt.branch)) continue;
+		if (!existsSync(wtAbs)) continue;
+
+		try {
+			const st = statSync(wtAbs);
+			if (nowMs - st.mtimeMs < maxAgeMs) continue;
+			const dirty = git(wtAbs, ["status", "--porcelain"]);
+			if (dirty.length > 0) continue; // Never delete a worktree with uncommitted edits.
+			removeWorktree(absRepo, wtAbs);
+			prunedWorktrees.push(wtAbs);
+		} catch {
+			// Skip worktrees that cannot be inspected or removed safely.
+		}
+	}
+
+	// Prune merged ephemeral vascular/* branches not checked out in any remaining worktree.
+	const remainingCheckedOut = new Set(listWorktrees(absRepo).map((w) => w.branch).filter(Boolean));
+	if (refExists(absRepo, `refs/heads/${baseBranch}`)) {
+		try {
+			const mergedOut = git(absRepo, [
+				"branch",
+				"--merged",
+				`refs/heads/${baseBranch}`,
+				"--format=%(refname:short)",
+			]);
+			for (const br of mergedOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+				if (!br.startsWith("vascular/")) continue;
+				if (active.has(br) || remainingCheckedOut.has(br)) continue;
+				try {
+					git(absRepo, ["branch", "-d", br]);
+					prunedBranches.push(br);
+				} catch {
+					// Keep branch if git refuses safe delete.
+				}
+			}
+		} catch {
+			// Best-effort branch cleanup.
+		}
+	}
+
+	return { prunedWorktrees, prunedBranches };
 }

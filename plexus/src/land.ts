@@ -112,7 +112,54 @@ function findAlreadyLandedCommit(workDir: string, targetRef: string, runId: stri
 	}
 }
 
-function fastForwardLocalBranch(
+function listWorkingTreeDirtyPaths(worktreeDir: string): Set<string> {
+	const raw = execFileSync(
+		"git",
+		["-C", worktreeDir, "status", "--porcelain", "-z", "--untracked-files=all"],
+		{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+	);
+	const tokens = raw.split("\0");
+	const paths = new Set<string>();
+	for (let i = 0; i < tokens.length; i += 1) {
+		const entry = tokens[i];
+		if (!entry || entry.length < 4) continue;
+		const x = entry[0]!;
+		const y = entry[1]!;
+		const path = entry.slice(3);
+		if (path) paths.add(path);
+		if (x === "R" || x === "C" || y === "R" || y === "C") {
+			const orig = tokens[i + 1];
+			if (orig) paths.add(orig);
+			i += 1;
+		}
+	}
+	return paths;
+}
+
+function listChangedPathsBetween(repoDir: string, baseBranch: string, candidateSha: string): string[] {
+	const raw = execFileSync(
+		"git",
+		["-C", repoDir, "diff", "--name-only", "-z", `${baseBranch}..${candidateSha}`],
+		{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+	);
+	return raw.split("\0").filter(Boolean);
+}
+
+function isGitOverwriteRefusal(err: unknown): boolean {
+	const parts: string[] = [];
+	if (err instanceof Error) parts.push(err.message);
+	const e = err as { stderr?: unknown; stdout?: unknown };
+	if (typeof e?.stderr === "string") parts.push(e.stderr);
+	else if (Buffer.isBuffer(e?.stderr)) parts.push(e.stderr.toString("utf8"));
+	if (typeof e?.stdout === "string") parts.push(e.stdout);
+	else if (Buffer.isBuffer(e?.stdout)) parts.push(e.stdout.toString("utf8"));
+	const text = parts.join("\n");
+	return /would be overwritten by merge|untracked working tree files would be overwritten|local changes to the following files would be overwritten/i.test(
+		text,
+	);
+}
+
+export function fastForwardLocalBranch(
 	repoDir: string,
 	baseBranch: string,
 	candidateSha: string,
@@ -121,21 +168,24 @@ function fastForwardLocalBranch(
 	const checkedOut = listWorktrees(absRepo).find((w) => w.branch === baseBranch);
 
 	if (checkedOut) {
-		const statusOut = gitExec(checkedOut.path, ["status", "--porcelain"]);
-		const dirtyFiles = statusOut
-			.split(/\r?\n/)
-			.map((l) => l.trim())
-			.filter(Boolean)
-			.map((l) => l.slice(3).trim());
-		if (dirtyFiles.length > 0) {
-			return {
-				ok: false,
-				dirtyFiles,
-				reason: `cannot fast-forward checked-out ${baseBranch} in ${checkedOut.path}: working tree has uncommitted changes (${dirtyFiles.slice(0, 5).join(", ")})`,
-			};
+		try {
+			gitExec(checkedOut.path, ["merge", "--ff-only", "-q", candidateSha]);
+			return { ok: true };
+		} catch (err) {
+			if (isGitOverwriteRefusal(err)) {
+				const dirtySet = listWorkingTreeDirtyPaths(checkedOut.path);
+				const changed = listChangedPathsBetween(absRepo, baseBranch, candidateSha);
+				const overlapping = changed.filter((p) => dirtySet.has(p));
+				if (overlapping.length > 0) {
+					return {
+						ok: false,
+						dirtyFiles: overlapping,
+						reason: `cannot fast-forward checked-out ${baseBranch} in ${checkedOut.path}: uncommitted changes overlap with candidate (${overlapping.slice(0, 5).join(", ")})`,
+					};
+				}
+			}
+			throw err;
 		}
-		gitExec(checkedOut.path, ["merge", "--ff-only", "-q", candidateSha]);
-		return { ok: true };
 	}
 
 	// Branch is not checked out in any worktree: safe to fast-forward ref directly.
@@ -376,9 +426,17 @@ export async function landBranch(
 					removeWorktree(absRepo, taskWt.path);
 				}
 				await closeTaskSession(req.runId).catch(() => {});
-				// Update task branch ref only if it is not checked out in any remaining worktree.
+				// Prune merged ephemeral vascular/* task branch refs so refs never accumulate over time.
 				if (!listWorktrees(absRepo).some((w) => w.branch === req.branch)) {
-					gitExec(absRepo, ["update-ref", `refs/heads/${req.branch}`, candidateSha]);
+					if (req.branch.startsWith("vascular/")) {
+						try {
+							gitExec(absRepo, ["update-ref", "-d", `refs/heads/${req.branch}`]);
+						} catch {
+							gitExec(absRepo, ["update-ref", `refs/heads/${req.branch}`, candidateSha]);
+						}
+					} else {
+						gitExec(absRepo, ["update-ref", `refs/heads/${req.branch}`, candidateSha]);
+					}
 				}
 				// Keep _merge worktree cleanly detached at the new baseBranch tip.
 				const newTip = resolveRef(absRepo, `refs/heads/${baseBranch}`);

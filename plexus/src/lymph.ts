@@ -29,8 +29,19 @@ export function isTranscriptInfraFailure(transcript: string): boolean {
 	return TRANSCRIPT_INFRA_PATTERNS.some((re) => re.test(transcript));
 }
 
-export function parsePublishModeFromProjectToml(tomlText: string): PublishMode {
+export interface PublishPolicy {
+	mode: PublishMode;
+	/** Fast factory integration branch where agents land after Gate 0 (e.g. "dev"). */
+	integrationBranch?: string;
+	/** Protected Last Known Good branch promoted from integrationBranch after Gate 1 (e.g. "main"). */
+	releaseBranch?: string;
+}
+
+export function parsePublishPolicyFromProjectToml(tomlText: string): PublishPolicy {
 	let section = "";
+	let mode: PublishMode = "local";
+	let integrationBranch: string | undefined;
+	let releaseBranch: string | undefined;
 	for (const rawLine of tomlText.split(/\r?\n/)) {
 		const line = rawLine.replace(/#.*$/, "").trim();
 		if (!line) continue;
@@ -44,22 +55,38 @@ export function parsePublishModeFromProjectToml(tomlText: string): PublishMode {
 		const key = kvMatch[1]!;
 		const val = kvMatch[2]!.trim().replace(/^["']|["']$/g, "");
 		if ((section === "publish" && key === "mode") || (section === "" && key === "publish")) {
-			if (val === "local" || val === "push" || val === "pr") return val;
+			if (val === "local" || val === "push" || val === "pr") mode = val;
+		} else if (section === "publish" && key === "integration_branch" && val) {
+			integrationBranch = val;
+		} else if (section === "publish" && key === "release_branch" && val) {
+			releaseBranch = val;
 		}
 	}
-	return "local";
+	return {
+		mode,
+		...(integrationBranch ? { integrationBranch } : {}),
+		...(releaseBranch ? { releaseBranch } : {}),
+	};
 }
 
-export function loadPublishModeFromMain(repoDir: string, ref = "main"): PublishMode {
+export function parsePublishModeFromProjectToml(tomlText: string): PublishMode {
+	return parsePublishPolicyFromProjectToml(tomlText).mode;
+}
+
+export function loadPublishPolicyFromMain(repoDir: string, ref = "main"): PublishPolicy {
 	try {
 		const tomlText = execFileSync("git", ["-C", repoDir, "show", `${ref}:vascular.toml`], {
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
 		});
-		return parsePublishModeFromProjectToml(tomlText);
+		return parsePublishPolicyFromProjectToml(tomlText);
 	} catch {
-		return "local";
+		return { mode: "local" };
 	}
+}
+
+export function loadPublishModeFromMain(repoDir: string, ref = "main"): PublishMode {
+	return loadPublishPolicyFromMain(repoDir, ref).mode;
 }
 
 export interface LymphCheckSpec {
@@ -69,6 +96,8 @@ export interface LymphCheckSpec {
 	blocking: boolean;
 	/** Optional repo-relative path prefixes (e.g. ["web/"]). If omitted, check always runs. */
 	paths?: string[];
+	/** Gate phase: "pre_land" (default, gates landing onto integration branch) or "post_land" (gates dev -> main promotion). */
+	phase?: "pre_land" | "post_land";
 }
 
 function parseTomlStringArray(raw: string): [string, ...string[]] | null {
@@ -128,6 +157,11 @@ export function parseChecksFromProjectToml(tomlText: string): LymphCheckSpec[] {
 				if (p === "exit_code" || p === "quality_json" || p === "cargo_test") {
 					entry.parser = p;
 				}
+			} else if (key === "phase") {
+				const ph = val.replace(/^["']|["']$/g, "");
+				if (ph === "pre_land" || ph === "post_land") {
+					entry.phase = ph;
+				}
 			}
 			customChecks.set(name, entry);
 		}
@@ -141,10 +175,22 @@ export function parseChecksFromProjectToml(tomlText: string): LymphCheckSpec[] {
 				parser: entry.parser ?? "exit_code",
 				blocking: entry.blocking ?? true,
 				...(entry.paths ? { paths: entry.paths } : {}),
+				...(entry.phase ? { phase: entry.phase } : {}),
 			});
 		}
 	}
 	return checks;
+}
+
+export function filterChecksByPhase(
+	checks: LymphCheckSpec[],
+	phase: "pre_land" | "post_land",
+): LymphCheckSpec[] {
+	if (phase === "pre_land") {
+		return checks.filter((c) => c.phase !== "post_land");
+	}
+	const explicitPost = checks.filter((c) => c.phase === "post_land");
+	return explicitPost.length > 0 ? explicitPost : checks;
 }
 
 export function hasCommittedProjectToml(repoDir: string, ref = "main"): boolean {

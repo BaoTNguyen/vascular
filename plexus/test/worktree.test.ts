@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -132,6 +132,9 @@ test("landBranch local worktree mode: offline fast-forward, workdir_dirty guard,
 
 	try {
 		const repoDir = initHostRepo(root);
+		writeFileSync(join(repoDir, "notes.txt"), "initial note\n");
+		git(repoDir, ["add", "notes.txt"]);
+		git(repoDir, ["commit", "-qm", "add notes"]);
 		const baseCommit = git(repoDir, ["rev-parse", "HEAD"]);
 		const branch = taskBranchName("offline-task-1");
 
@@ -143,6 +146,12 @@ test("landBranch local worktree mode: offline fast-forward, workdir_dirty guard,
 				"@@ -1 +1,2 @@",
 				" hello",
 				"+offline land",
+				"diff --git a/crates/vascular/src/cli.rs b/crates/vascular/src/cli.rs",
+				"new file mode 100644",
+				"--- /dev/null",
+				"+++ b/crates/vascular/src/cli.rs",
+				"@@ -0,0 +1 @@",
+				"+fn main() {}",
 				"",
 			].join("\n"),
 			"utf8",
@@ -157,9 +166,9 @@ test("landBranch local worktree mode: offline fast-forward, workdir_dirty guard,
 		const wt = materializeTaskWorktree(repoDir, branch);
 		assert.ok(existsSync(wt.worktreePath));
 
-		// Premortem P4: dirty host working tree must refuse cleanly without clobbering user edits.
-		writeFileSync(join(repoDir, "uncommitted.txt"), "do not clobber\n");
-		const dirtyRes = await landBranch(pool, pulse, {
+		// Overlapping modified file blocks with exact full path, leaving main and the user's file untouched.
+		writeFileSync(join(repoDir, "README.md"), "local edit\n");
+		const modDirty = await landBranch(pool, pulse, {
 			project: "vascular",
 			runId: "offline-task-1",
 			repoDir,
@@ -167,11 +176,32 @@ test("landBranch local worktree mode: offline fast-forward, workdir_dirty guard,
 			publish: "local",
 			expectedSha: candSha,
 		});
-		assert.equal(dirtyRes.status, "workdir_dirty");
-		assert.ok(dirtyRes.dirtyFiles.includes("uncommitted.txt"));
-		rmSync(join(repoDir, "uncommitted.txt"));
+		assert.equal(modDirty.status, "workdir_dirty");
+		assert.deepEqual(modDirty.dirtyFiles, ["README.md"]);
+		assert.equal(git(repoDir, ["rev-parse", "main"]), baseCommit);
+		assert.equal(readFileSync(join(repoDir, "README.md"), "utf8"), "local edit\n");
+		git(repoDir, ["checkout", "--", "README.md"]);
 
-		// Clean host working tree: lands locally, updates local main, and removes takeover worktree.
+		// Overlapping untracked file (including nested path) blocks with exact full path, leaving main and the file untouched.
+		mkdirSync(join(repoDir, "crates/vascular/src"), { recursive: true });
+		writeFileSync(join(repoDir, "crates/vascular/src/cli.rs"), "// user untracked\n");
+		const untrackedDirty = await landBranch(pool, pulse, {
+			project: "vascular",
+			runId: "offline-task-1",
+			repoDir,
+			branch,
+			publish: "local",
+			expectedSha: candSha,
+		});
+		assert.equal(untrackedDirty.status, "workdir_dirty");
+		assert.deepEqual(untrackedDirty.dirtyFiles, ["crates/vascular/src/cli.rs"]);
+		assert.equal(git(repoDir, ["rev-parse", "main"]), baseCommit);
+		assert.equal(readFileSync(join(repoDir, "crates/vascular/src/cli.rs"), "utf8"), "// user untracked\n");
+		rmSync(join(repoDir, "crates/vascular/src/cli.rs"));
+
+		// Unrelated modified file AND unrelated untracked file both allow landing and keep their exact contents.
+		writeFileSync(join(repoDir, "notes.txt"), "user modified note\n");
+		writeFileSync(join(repoDir, "uncommitted.txt"), "do not clobber\n");
 		const landed = await landBranch(pool, pulse, {
 			project: "vascular",
 			runId: "offline-task-1",
@@ -184,6 +214,9 @@ test("landBranch local worktree mode: offline fast-forward, workdir_dirty guard,
 		assert.equal(landed.publish, "local");
 		assert.equal(git(repoDir, ["rev-parse", "main"]), landed.commitSha);
 		assert.equal(readFileSync(join(repoDir, "README.md"), "utf8"), "hello\noffline land\n");
+		assert.equal(readFileSync(join(repoDir, "crates/vascular/src/cli.rs"), "utf8"), "fn main() {}\n");
+		assert.equal(readFileSync(join(repoDir, "notes.txt"), "utf8"), "user modified note\n");
+		assert.equal(readFileSync(join(repoDir, "uncommitted.txt"), "utf8"), "do not clobber\n");
 		assert.equal(existsSync(wt.worktreePath), false);
 
 		// Crash-idempotent repeat returns already_landed.

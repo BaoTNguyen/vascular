@@ -26,6 +26,7 @@ import {
 import { HeartdClient } from "./heartd-client.ts";
 import {
 	filterChecksByPaths,
+	filterChecksByPhase,
 	hasCommittedProjectToml,
 	loadChecksFromMain,
 	runVerificationPipeline,
@@ -672,7 +673,10 @@ function makeTracerTask(
 						},
 					});
 				}
-				const checks = filterChecksByPaths(loadChecksFromMain(cfg.repoDir, baseRef), changedFiles);
+				const checks = filterChecksByPaths(
+					filterChecksByPhase(loadChecksFromMain(cfg.repoDir, baseRef), "pre_land"),
+					changedFiles,
+				);
 				if (cfg.verifyCmd?.trim()) {
 					checks.push({
 						name: "oracle",

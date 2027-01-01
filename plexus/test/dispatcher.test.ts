@@ -564,6 +564,101 @@ test("a small change merges alone; a risky one waits, survives a restart, and la
 		assert.equal(onMain("db/migrations/evil.sql"), false);
 	} finally {
 		await pool.query(`DROP SCHEMA IF EXISTS "${tag}" CASCADE`).catch(() => {});
+		await pulse.close().catch(() => {});
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("blocked local landing raises a card without rebuilding and lands the same commit on retry", async () => {
+	const tag = `blocked_${process.pid}_${Date.now().toString(36)}`;
+	const root = mkdtempSync(join(tmpdir(), "vascular-blocked-"));
+	const repo = join(root, "repo");
+	mkdirSync(repo);
+	const git = (...args: string[]) =>
+		execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t.invalid", ...args], {
+			encoding: "utf8",
+			stdio: "pipe",
+		}).trim();
+	git("init", "-q", "-b", "main");
+	writeFileSync(join(repo, "a.txt"), "base\n");
+	git("add", ".");
+	git("commit", "-qm", "base");
+	const baseSha = git("rev-parse", "HEAD");
+
+	const makeCandidate = (runId: string, content: string) => {
+		const br = `vascular/${runId}`;
+		git("checkout", "-q", "-B", br, "main");
+		writeFileSync(join(repo, "a.txt"), content);
+		git("add", "a.txt");
+		git("commit", "-qm", `${runId}\n\nVascular-Run: ${runId}`);
+		const sha = git("rev-parse", "HEAD");
+		git("checkout", "-q", "main");
+		return {
+			project: "vascular",
+			goalId: "g-blocked",
+			runId,
+			title: runId,
+			spec: "update a.txt",
+			branch: br,
+			sha,
+			checks: [],
+		};
+	};
+
+	const pool = new pg.Pool(pgConfig());
+	const pulse = new PulseClient({ pool, schema: tag, home: root });
+	const cards = new CardService(pool, tag);
+	const opts = { pool, pulse, pulseSchema: tag, workdir: repo, cardPollMs: 40, routing: parseFactoryRoutingConfig("") };
+	const waitOpenCard = async (runId: string, excludeId?: string) => {
+		for (let i = 0; i < 100; i += 1) {
+			const found = (await cards.listOpenCards()).find(
+				(c) => c.task_id === runId && c.card_id !== excludeId,
+			);
+			if (found) return found;
+			await new Promise((r) => setTimeout(r, 40));
+		}
+		throw new Error(`no open card for ${runId}`);
+	};
+
+	try {
+		await pulse.ensureSchema();
+		await new PreferencesService(pool, tag).ensureSchema();
+		await cards.ensureSchema();
+
+		// 1. Overlapping uncommitted edit blocks landing -> raises card -> "Try the merge again" lands the exact same commit.
+		const offer = makeCandidate("blocked-retry", "candidate\n");
+		writeFileSync(join(repo, "a.txt"), "user dirty edit\n");
+		const pending = mergeOrAsk(opts, offer, "local", "main", "local");
+		const card1 = await waitOpenCard(offer.runId);
+		assert.match(card1.body_html, /a\.txt/);
+		assert.match(card1.body_html, /vascular\/blocked-retry/);
+		assert.equal(git("rev-parse", "main"), baseSha);
+
+		// Retrying while still dirty raises the card again without throwing or clobbering.
+		await cards.actOnCard({ cardId: card1.card_id, actionId: "retry_merge", offerId: card1.offer_id });
+		const card2 = await waitOpenCard(offer.runId, card1.card_id);
+		assert.match(card2.body_html, /a\.txt/);
+
+		// Clearing the overlapping edit and clicking "Try the merge again" lands the exact same commit.
+		git("checkout", "--", "a.txt");
+		await cards.actOnCard({ cardId: card2.card_id, actionId: "retry_merge", offerId: card2.offer_id });
+		const res = await pending;
+		assert.ok("landed" in res, `expected landed, got ${JSON.stringify(res)}`);
+		assert.equal(res.landed, offer.sha);
+		assert.equal(git("rev-parse", "main"), offer.sha);
+
+		// 2. "Leave it on the branch" declines cleanly naming the branch, so no second builder runs.
+		const offer2 = makeCandidate("blocked-leave", "candidate-2\n");
+		writeFileSync(join(repo, "a.txt"), "another dirty edit\n");
+		const pendingLeave = mergeOrAsk(opts, offer2, "local", "main", "local");
+		const leaveCard = await waitOpenCard(offer2.runId);
+		await cards.actOnCard({ cardId: leaveCard.card_id, actionId: "leave_on_branch", offerId: leaveCard.offer_id });
+		const leaveRes = await pendingLeave;
+		assert.ok("declined" in leaveRes);
+		assert.match(leaveRes.declined, /vascular\/blocked-leave/);
+		assert.equal(git("rev-parse", "main"), offer.sha);
+	} finally {
+		await pool.query(`DROP SCHEMA IF EXISTS "${tag}" CASCADE`).catch(() => {});
 		await pool.end();
 		rmSync(root, { recursive: true, force: true });
 	}
