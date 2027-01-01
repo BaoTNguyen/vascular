@@ -79,6 +79,40 @@ export interface RegisteredProjectRow {
 	symbol_count: number;
 }
 
+export type MergeQueueStatus =
+	| "queued"
+	| "reconciling"
+	| "verifying_gate0"
+	| "waiting_approval"
+	| "landed"
+	| "evicted"
+	| "paused";
+
+export interface MergeQueueRow {
+	entry_id: string;
+	project: string;
+	goal_id: string;
+	run_id: string;
+	branch: string;
+	candidate_sha: string;
+	base_branch: string;
+	lane: string;
+	status: MergeQueueStatus;
+	speculative_base_sha: string | null;
+	reconciled_sha: string | null;
+	attempt: number;
+	reason: string | null;
+	created_at: string;
+	updated_at: string;
+}
+
+export interface MergeQueueStateRow {
+	project: string;
+	paused: boolean;
+	reason: string | null;
+	updated_at: string;
+}
+
 export interface KnowledgeSearchHit {
 	chunk_id: string;
 	project: string;
@@ -439,6 +473,32 @@ CREATE TABLE IF NOT EXISTS "${s}".eval_experiments (
 	verdict TEXT NOT NULL DEFAULT 'running',
 	status TEXT NOT NULL DEFAULT 'running',
 	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS "${s}".merge_queue (
+	entry_id TEXT PRIMARY KEY,
+	project TEXT NOT NULL,
+	goal_id TEXT NOT NULL,
+	run_id TEXT NOT NULL,
+	branch TEXT NOT NULL,
+	candidate_sha TEXT NOT NULL,
+	base_branch TEXT NOT NULL DEFAULT 'main',
+	lane TEXT NOT NULL DEFAULT 'default',
+	status TEXT NOT NULL DEFAULT 'queued',
+	speculative_base_sha TEXT,
+	reconciled_sha TEXT,
+	attempt INTEGER NOT NULL DEFAULT 1,
+	reason TEXT,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	UNIQUE (project, run_id, candidate_sha)
+);
+CREATE INDEX IF NOT EXISTS merge_queue_project_status_idx ON "${s}".merge_queue (project, status, created_at ASC);
+CREATE INDEX IF NOT EXISTS merge_queue_lane_status_idx ON "${s}".merge_queue (project, lane, status, created_at ASC);
+CREATE TABLE IF NOT EXISTS "${s}".merge_queue_state (
+	project TEXT PRIMARY KEY,
+	paused BOOLEAN NOT NULL DEFAULT FALSE,
+	reason TEXT,
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 `;
 }
@@ -1568,6 +1628,151 @@ export class PulseClient {
 			[name],
 		);
 		return (res.rowCount ?? 0) > 0;
+	}
+
+	async enqueueMergeEntry(input: {
+		entryId: string;
+		project: string;
+		goalId: string;
+		runId: string;
+		branch: string;
+		candidateSha: string;
+		baseBranch?: string;
+		lane?: string;
+	}): Promise<MergeQueueRow> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<MergeQueueRow>(
+			`INSERT INTO "${this.#schema}".merge_queue
+				(entry_id, project, goal_id, run_id, branch, candidate_sha, base_branch, lane, status)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued')
+			 ON CONFLICT (project, run_id, candidate_sha) DO UPDATE SET
+				updated_at = NOW()
+			 RETURNING entry_id, project, goal_id, run_id, branch, candidate_sha, base_branch, lane,
+			           status, speculative_base_sha, reconciled_sha, attempt, reason,
+			           created_at::text, updated_at::text`,
+			[
+				input.entryId,
+				input.project,
+				input.goalId,
+				input.runId,
+				input.branch,
+				input.candidateSha,
+				input.baseBranch ?? "main",
+				input.lane ?? "default",
+			],
+		);
+		return res.rows[0]!;
+	}
+
+	async listMergeQueue(
+		project?: string,
+		opts?: { statuses?: MergeQueueStatus[]; limit?: number },
+	): Promise<MergeQueueRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const values: unknown[] = [];
+		const conds: string[] = [];
+		if (project && project !== "all") {
+			conds.push(`project = $${values.push(project)}`);
+		}
+		if (opts?.statuses && opts.statuses.length > 0) {
+			conds.push(`status = ANY($${values.push(opts.statuses)}::text[])`);
+		}
+		const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+		const limit = Math.min(200, Math.max(1, opts?.limit ?? 100));
+		const res = await this.#pool.query<MergeQueueRow>(
+			`SELECT entry_id, project, goal_id, run_id, branch, candidate_sha, base_branch, lane,
+			        status, speculative_base_sha, reconciled_sha, attempt, reason,
+			        created_at::text, updated_at::text
+			 FROM "${this.#schema}".merge_queue
+			 ${where}
+			 ORDER BY created_at ASC
+			 LIMIT $${values.push(limit)}`,
+			values,
+		);
+		return res.rows;
+	}
+
+	async getMergeQueueEntry(entryId: string): Promise<MergeQueueRow | null> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<MergeQueueRow>(
+			`SELECT entry_id, project, goal_id, run_id, branch, candidate_sha, base_branch, lane,
+			        status, speculative_base_sha, reconciled_sha, attempt, reason,
+			        created_at::text, updated_at::text
+			 FROM "${this.#schema}".merge_queue
+			 WHERE entry_id = $1`,
+			[entryId],
+		);
+		return res.rows[0] ?? null;
+	}
+
+	async updateMergeQueueEntry(
+		entryId: string,
+		patch: {
+			lane?: string;
+			status?: MergeQueueStatus;
+			speculativeBaseSha?: string | null;
+			reconciledSha?: string | null;
+			attempt?: number;
+			reason?: string | null;
+		},
+	): Promise<MergeQueueRow | null> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const sets: string[] = ["updated_at = NOW()"];
+		const values: unknown[] = [];
+		if (patch.lane !== undefined) sets.push(`lane = $${values.push(patch.lane)}`);
+		if (patch.status !== undefined) sets.push(`status = $${values.push(patch.status)}`);
+		if (patch.speculativeBaseSha !== undefined) {
+			sets.push(`speculative_base_sha = $${values.push(patch.speculativeBaseSha)}`);
+		}
+		if (patch.reconciledSha !== undefined) {
+			sets.push(`reconciled_sha = $${values.push(patch.reconciledSha)}`);
+		}
+		if (patch.attempt !== undefined) sets.push(`attempt = $${values.push(patch.attempt)}`);
+		if (patch.reason !== undefined) sets.push(`reason = $${values.push(patch.reason)}`);
+		const idIdx = values.push(entryId);
+		const res = await this.#pool.query<MergeQueueRow>(
+			`UPDATE "${this.#schema}".merge_queue
+			 SET ${sets.join(", ")}
+			 WHERE entry_id = $${idIdx}
+			 RETURNING entry_id, project, goal_id, run_id, branch, candidate_sha, base_branch, lane,
+			           status, speculative_base_sha, reconciled_sha, attempt, reason,
+			           created_at::text, updated_at::text`,
+			values,
+		);
+		return res.rows[0] ?? null;
+	}
+
+	async setMergeQueuePaused(project: string, paused: boolean, reason?: string | null): Promise<MergeQueueStateRow> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<MergeQueueStateRow>(
+			`INSERT INTO "${this.#schema}".merge_queue_state (project, paused, reason, updated_at)
+			 VALUES ($1, $2, $3, NOW())
+			 ON CONFLICT (project) DO UPDATE SET
+				paused = EXCLUDED.paused,
+				reason = EXCLUDED.reason,
+				updated_at = NOW()
+			 RETURNING project, paused, reason, updated_at::text`,
+			[project, paused, reason ?? null],
+		);
+		return res.rows[0]!;
+	}
+
+	async getMergeQueueState(project: string): Promise<MergeQueueStateRow> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<MergeQueueStateRow>(
+			`SELECT project, paused, reason, updated_at::text
+			 FROM "${this.#schema}".merge_queue_state
+			 WHERE project = $1`,
+			[project],
+		);
+		return (
+			res.rows[0] ?? {
+				project,
+				paused: false,
+				reason: null,
+				updated_at: new Date().toISOString(),
+			}
+		);
 	}
 
 	async upsertKnowledgeChunks(

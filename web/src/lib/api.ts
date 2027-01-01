@@ -106,6 +106,7 @@ export async function fetchSnapshot(project: string): Promise<FleetSnapshot> {
     adrWrap,
     prefsWrap,
     taskGraph,
+    mergeQueue,
   ] = await Promise.all([
     getTracked<FleetSnapshot['briefing']>(`/api/briefing?project=${encodeURIComponent(effectiveProject)}`, {
       generatedAt: '',
@@ -183,6 +184,11 @@ export async function fetchSnapshot(project: string): Promise<FleetSnapshot> {
       links: [],
       readyIds: [],
     }, tracker),
+    getTracked<NonNullable<FleetSnapshot['mergeQueue']>>(
+      `/api/merge-queue?project=${encodeURIComponent(effectiveProject)}`,
+      { entries: [], paused: false, reason: null },
+      tracker
+    ),
   ]);
 
   // If the backend is completely unreachable outside demo mode, throw so the store
@@ -213,6 +219,7 @@ export async function fetchSnapshot(project: string): Promise<FleetSnapshot> {
     standingDirections: mergedDirections,
     routingOverrides: prefsWrap.overrides ?? [],
     taskGraph,
+    mergeQueue,
   });
 }
 
@@ -444,6 +451,21 @@ export const api = {
   },
   disconnectProject: (name: string) =>
     deleteJson<{ ok: boolean; name: string }>(`/api/projects/${encodeURIComponent(name)}`),
+  pauseMergeQueue: (project: string, paused: boolean, reason?: string) =>
+    postJson<{ ok: boolean; project: string; paused: boolean }>('/api/merge-queue/pause', {
+      project,
+      paused,
+      reason,
+    }),
+  evictMergeQueueEntry: (entryId: string, reason?: string) =>
+    postJson<{ ok: boolean }>(`/api/merge-queue/${encodeURIComponent(entryId)}/evict`, { reason }),
+  forceSerialMergeQueueEntry: (entryId: string) =>
+    postJson<{ ok: boolean }>(`/api/merge-queue/${encodeURIComponent(entryId)}/force-serial`, {}),
+  promoteProject: (project: string) =>
+    postJson<{ ok: boolean; result: { status: string; reason?: string } }>(
+      `/api/projects/${encodeURIComponent(project)}/promote`,
+      {}
+    ),
   steerRun: (runId: string, message: string) =>
     postJson(`/api/runs/${encodeURIComponent(runId)}/steer`, { message }),
   enqueueTurn: (runId: string, message: string) =>

@@ -536,6 +536,30 @@ export interface SelfUpdateStatus {
   lastResult: SelfUpdateResult | null;
 }
 
+export interface MergeQueueEntry {
+  entry_id: string;
+  project: string;
+  goal_id: string;
+  run_id: string;
+  branch: string;
+  candidate_sha: string;
+  base_branch: string;
+  lane: string;
+  status: 'queued' | 'reconciling' | 'verifying_gate0' | 'waiting_approval' | 'landed' | 'evicted' | 'paused';
+  speculative_base_sha: string | null;
+  reconciled_sha: string | null;
+  attempt: number;
+  reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MergeQueueSnapshot {
+  entries: MergeQueueEntry[];
+  paused: boolean;
+  reason: string | null;
+}
+
 export interface FleetSnapshot {
   briefing: MorningBriefing;
   goals: GoalRow[];
@@ -555,4 +579,5 @@ export interface FleetSnapshot {
   standingDirections: StandingDirectionItem[];
   routingOverrides: RoutingOverrideItem[];
   taskGraph: TaskGraphReply;
+  mergeQueue?: MergeQueueSnapshot;
 }

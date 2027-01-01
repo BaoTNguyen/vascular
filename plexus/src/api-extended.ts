@@ -17,6 +17,9 @@ import {
 } from "./cards.ts";
 import type { ControlPlane } from "./control-plane.ts";
 import { loadFactoryRoutingConfig } from "./dispatcher.ts";
+import { loadPublishPolicyFromMain } from "./lymph.ts";
+import { MergeQueueService } from "./merge-queue.ts";
+import { promoteIntegrationBranch } from "./promoter.ts";
 import { loadWorktreeGitDiff } from "./worktree.ts";
 import { buildLabOverview, exportTaskSnapshotsJsonl } from "./evals.ts";
 import { computeLiveOperationsMetrics, pollCodexBarQuotas } from "./metrics.ts";
@@ -391,6 +394,80 @@ export async function handleExtendedApiRoute(
 			payload: { name },
 		});
 		ctx.sendJson(res, 200, { ok: true, name });
+		return true;
+	}
+
+	const promoteMatch = /^\/api\/projects\/([^/]+)\/promote$/.exec(path);
+	if (method === "POST" && promoteMatch) {
+		const name = decodeURIComponent(promoteMatch[1]!);
+		const projects = await ctx.pulse.listProjects();
+		const proj = projects.find((p) => p.name === name);
+		if (!proj) {
+			ctx.sendJson(res, 404, { error: `Project not found: ${name}` });
+			return true;
+		}
+		const routing = loadFactoryRoutingConfig(ctx.defaultWorkdir);
+		const isPrivate = (routing.privateProjects ?? []).includes(name);
+		const policy = loadPublishPolicyFromMain(proj.repo_path, proj.default_branch || "main");
+		const integrationBranch = policy.integrationBranch ?? "dev";
+		const releaseBranch = policy.releaseBranch ?? (proj.default_branch || "main");
+		const result = await promoteIntegrationBranch(ctx.pool, ctx.pulse, {
+			project: name,
+			repoDir: proj.repo_path,
+			integrationBranch,
+			releaseBranch,
+			push: !isPrivate && (routing.autoMerge ?? []).includes(name),
+			isPrivate,
+		});
+		ctx.sendJson(res, 200, { ok: result.status === "promoted" || result.status === "up_to_date", result });
+		return true;
+	}
+
+	if (method === "GET" && path === "/api/merge-queue") {
+		const project = url.searchParams.get("project") ?? "all";
+		const entries = await ctx.pulse.listMergeQueue(project, { limit: 100 });
+		const stateProject = project === "all" ? "vascular" : project;
+		const state = await ctx.pulse.getMergeQueueState(stateProject);
+		ctx.sendJson(res, 200, { entries, paused: state.paused, reason: state.reason });
+		return true;
+	}
+
+	if (method === "POST" && path === "/api/merge-queue/pause") {
+		const body = await ctx.readJsonBody(req);
+		const project = String(body.project ?? "vascular").trim() || "vascular";
+		const paused = Boolean(body.paused);
+		const reason = typeof body.reason === "string" ? body.reason : undefined;
+		const mq = new MergeQueueService(ctx.pool, ctx.pulse);
+		await mq.setPaused(project, paused, reason);
+		ctx.sendJson(res, 200, { ok: true, project, paused, reason: reason ?? null });
+		return true;
+	}
+
+	const evictMatch = /^\/api\/merge-queue\/([^/]+)\/evict$/.exec(path);
+	if (method === "POST" && evictMatch) {
+		const entryId = decodeURIComponent(evictMatch[1]!);
+		const body = await ctx.readJsonBody(req);
+		const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "Evicted by operator";
+		const mq = new MergeQueueService(ctx.pool, ctx.pulse);
+		const entry = await mq.evict(entryId, reason);
+		if (!entry) {
+			ctx.sendJson(res, 404, { error: `Merge queue entry not found: ${entryId}` });
+			return true;
+		}
+		ctx.sendJson(res, 200, { ok: true, entry });
+		return true;
+	}
+
+	const forceSerialMatch = /^\/api\/merge-queue\/([^/]+)\/force-serial$/.exec(path);
+	if (method === "POST" && forceSerialMatch) {
+		const entryId = decodeURIComponent(forceSerialMatch[1]!);
+		const mq = new MergeQueueService(ctx.pool, ctx.pulse);
+		const entry = await mq.forceSerial(entryId);
+		if (!entry) {
+			ctx.sendJson(res, 404, { error: `Merge queue entry not found: ${entryId}` });
+			return true;
+		}
+		ctx.sendJson(res, 200, { ok: true, entry });
 		return true;
 	}
 

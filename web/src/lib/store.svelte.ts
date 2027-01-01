@@ -1460,6 +1460,48 @@ export class CockpitStore {
     }
   }
 
+  async toggleMergeQueuePause(paused: boolean) {
+    const target = this.project === 'all' ? 'vascular' : this.project;
+    try {
+      await api.pauseMergeQueue(target, paused, paused ? 'Paused from Operations view' : undefined);
+      this.showToast(paused ? `Merge queue paused for ${target}` : `Merge queue resumed for ${target}`);
+      await this.refresh(true);
+    } catch (err) {
+      this.showToast(`Queue update failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async evictMergeEntry(entryId: string) {
+    try {
+      await api.evictMergeQueueEntry(entryId, 'Evicted from Operations view');
+      this.showToast('Entry evicted from merge queue');
+      await this.refresh(true);
+    } catch (err) {
+      this.showToast(`Evict failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async forceSerialMergeEntry(entryId: string) {
+    try {
+      await api.forceSerialMergeQueueEntry(entryId);
+      this.showToast('Moved entry to serial_critical lane');
+      await this.refresh(true);
+    } catch (err) {
+      this.showToast(`Force serial failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async promoteActiveProject() {
+    const target = this.project === 'all' ? 'vascular' : this.project;
+    try {
+      const res = await api.promoteProject(target);
+      this.showToast(`Promotion (${target}): ${res.result.status}`);
+      await this.refresh(true);
+    } catch (err) {
+      this.showToast(`Promotion failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   async decideLedger(id: number, accept: boolean) {
     try {
       await api.decideLedger(id, accept);

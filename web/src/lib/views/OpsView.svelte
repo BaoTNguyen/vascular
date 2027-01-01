@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { AlertCircle, AlertTriangle, CheckCircle2, ChevronRight } from '@lucide/svelte';
+  import { AlertCircle, AlertTriangle, ArrowUpRight, CheckCircle2, ChevronRight, GitMerge, Pause, Play, ShieldAlert, XCircle } from '@lucide/svelte';
   import { cockpit } from '../store.svelte';
 
   let metrics = $derived(cockpit.snapshot?.metrics);
   let health = $derived(cockpit.snapshot?.codeHealth);
+  let mergeQueue = $derived(cockpit.snapshot?.mergeQueue ?? { entries: [], paused: false, reason: null });
   let blockingRuns = $derived(
     cockpit.attentionItems.filter((i) => i.source === 'run' && i.priority === 'blocking')
   );
@@ -234,6 +235,115 @@
             {/each}
           </div>
         </details>
+      {/if}
+    </section>
+
+    <!-- Merge Queue & Trunk Promotion -->
+    <section aria-label="Merge Queue" class="rounded-xl bg-[var(--bg-elev)] border border-[var(--border)] p-5 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <GitMerge class="w-4 h-4 text-[var(--accent)]" />
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Merge Queue &amp; Promotion
+          </h2>
+          <span
+            class="text-[10px] font-medium px-2 py-0.5 rounded-full border {mergeQueue.paused
+              ? 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+              : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'}"
+          >
+            {mergeQueue.paused ? 'Paused' : 'Active'}
+          </span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            onclick={() => cockpit.promoteActiveProject()}
+            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[var(--bg-deep)] hover:bg-[var(--bg-hover)] text-[var(--text-strong)] border border-[var(--border)] cursor-pointer"
+            title="Run Gate 1 and promote dev to main"
+          >
+            <ArrowUpRight class="w-3 h-3" />
+            Promote dev → main
+          </button>
+          <button
+            type="button"
+            onclick={() => cockpit.toggleMergeQueuePause(!mergeQueue.paused)}
+            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[var(--bg-deep)] hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-strong)] border border-[var(--border)] cursor-pointer"
+          >
+            {#if mergeQueue.paused}
+              <Play class="w-3 h-3" />
+              Resume Queue
+            {:else}
+              <Pause class="w-3 h-3" />
+              Pause Queue
+            {/if}
+          </button>
+        </div>
+      </div>
+
+      {#if mergeQueue.entries.length === 0}
+        <p class="text-xs text-[var(--text-dim)] py-2">
+          Merge queue is clear. Finished commits land into parallel lanes and promote to main after Gate 1.
+        </p>
+      {:else}
+        <div class="space-y-2">
+          {#each mergeQueue.entries as entry (entry.entry_id)}
+            <div class="rounded-lg bg-[var(--bg-deep)] border border-[var(--border)] px-3 py-2.5 space-y-1.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="text-xs font-mono font-medium text-[var(--text-strong)] truncate" title={entry.branch}>
+                    {entry.branch}
+                  </span>
+                  <span
+                    class="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono border {entry.lane === 'serial_critical'
+                      ? 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                      : 'bg-[var(--bg-elev)] text-[var(--text-muted)] border-[var(--border)]'}"
+                  >
+                    {entry.lane}
+                  </span>
+                </div>
+                <span class="text-[11px] font-medium text-[var(--text-strong)] shrink-0">
+                  {entry.status}
+                </span>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-[10px] font-mono text-[var(--text-dim)]">
+                    {entry.project} · {entry.candidate_sha.slice(0, 8)} → {entry.base_branch}
+                  </div>
+                  {#if entry.reason}
+                    <div class="text-[10px] text-amber-400/90 truncate max-w-[340px]" title={entry.reason}>
+                      {entry.reason}
+                    </div>
+                  {/if}
+                </div>
+                {#if ['queued', 'reconciling', 'verifying_gate0', 'waiting_approval', 'paused'].includes(entry.status)}
+                  <div class="inline-flex items-center gap-1 shrink-0">
+                    {#if entry.lane !== 'serial_critical'}
+                      <button
+                        type="button"
+                        onclick={() => cockpit.forceSerialMergeEntry(entry.entry_id)}
+                        class="inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-[10px] text-[var(--text-muted)] hover:text-amber-400 hover:bg-[var(--bg-hover)] border border-[var(--border)] cursor-pointer"
+                        title="Force into serial_critical lane"
+                      >
+                        <ShieldAlert class="w-3 h-3" />
+                        Serial
+                      </button>
+                    {/if}
+                    <button
+                      type="button"
+                      onclick={() => cockpit.evictMergeEntry(entry.entry_id)}
+                      class="inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-[10px] text-[var(--text-muted)] hover:text-red-400 hover:bg-[var(--bg-hover)] border border-[var(--border)] cursor-pointer"
+                      title="Evict from merge queue"
+                    >
+                      <XCircle class="w-3 h-3" />
+                      Evict
+                    </button>
+                  </div>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
       {/if}
     </section>
 
