@@ -5,7 +5,7 @@ import { DEFAULT_LANDER_TOKEN } from "./forge.ts";
 import { fastForwardLocalBranch } from "./land.ts";
 import { filterChecksByPhase, loadChecksFromMain, type LymphCheckSpec } from "./lymph.ts";
 import type { PulseClient } from "./pulse.ts";
-import { ensureMergeWorktree, resolveRef } from "./worktree.ts";
+import { ensureMergeWorktree, refExists, resolveRef } from "./worktree.ts";
 
 export interface PromotionOptions {
 	project: string;
@@ -52,6 +52,7 @@ export type PromotionResult =
 			reason: string;
 	  }
 	| { status: "workdir_dirty"; dirtyFiles: string[]; reason: string }
+	| { status: "missing_branch"; branch: string; reason: string }
 	| { status: "diverged"; reason: string };
 
 function gitExec(cwd: string, args: string[], envExtra?: Record<string, string>): string {
@@ -116,6 +117,21 @@ export async function promoteIntegrationBranch(
 	const client = await pool.connect();
 	try {
 		await client.query("SELECT pg_advisory_lock(hashtext($1))", [lockKey]);
+
+		if (!refExists(absRepo, `refs/heads/${releaseBranch}`)) {
+			return {
+				status: "missing_branch",
+				branch: releaseBranch,
+				reason: `release branch "${releaseBranch}" does not exist in ${absRepo}`,
+			};
+		}
+		if (!refExists(absRepo, `refs/heads/${integrationBranch}`)) {
+			return {
+				status: "missing_branch",
+				branch: integrationBranch,
+				reason: `integration branch "${integrationBranch}" does not exist in ${absRepo}; create it first to enable ${integrationBranch} -> ${releaseBranch} promotion`,
+			};
+		}
 
 		const lag = evaluatePromotionLag(absRepo, integrationBranch, releaseBranch, maxLagCommits);
 		if (lag.lagCommits === 0 && lag.integrationSha === lag.releaseSha) {

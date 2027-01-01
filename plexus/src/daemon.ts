@@ -25,6 +25,7 @@ import { PulseClient } from "./pulse.ts";
 import { startPeriodicWormCheckpointer } from "./pulse-worm.ts";
 import { SelfUpdateService } from "./self-update.ts";
 import { TaskGraphStore } from "./task-graph.ts";
+import { pruneOrphanedWorktrees } from "./worktree.ts";
 
 type ChiefVendor = "claude-code" | "codex" | "agy" | "local";
 
@@ -497,6 +498,32 @@ async function main() {
 			console.error(JSON.stringify({ service: "plexus", event: "card_tidy_failed", error: err.message }));
 		});
 	}, 30_000);
+	const gcTimer = setInterval(() => {
+		void (async () => {
+			const [projects, runs] = await Promise.all([pulse.listProjects(), pulse.listRuns(100)]);
+			const activeBranches = new Set(
+				runs
+					.filter((r) => r.status === "running" || r.status === "queued")
+					.map((r) => `vascular/${r.run_id}`),
+			);
+			for (const proj of projects) {
+				if (!proj.repo_path || !existsSync(proj.repo_path)) continue;
+				pruneOrphanedWorktrees(proj.repo_path, {
+					baseBranch: proj.default_branch || "main",
+					activeBranches,
+				});
+			}
+		})().catch((err: Error) => {
+			console.error(JSON.stringify({ service: "plexus", event: "worktree_gc_failed", error: err.message }));
+		});
+	}, 60 * 60 * 1000);
+	gcTimer.unref?.();
+
+	// Recover any merge_queue rows left in-flight across a crash or hot-reload.
+	const recoveredMq = await pulse.recoverStaleMergeQueueEntries();
+	if (recoveredMq > 0) {
+		console.log(JSON.stringify({ service: "plexus", event: "merge_queue_recovered", count: recoveredMq }));
+	}
 	await controlPlane.resumeRunningGoals();
 	console.log(JSON.stringify({ ok: true, service: "plexus", url: srv.url }));
 
@@ -505,6 +532,7 @@ async function main() {
 		modelDiscovery.stop();
 		stopQuotaPoller();
 		clearInterval(cardTimer);
+		clearInterval(gcTimer);
 		wormCheckpointer.stop();
 		await chiefRunner.stop();
 		await srv.close();

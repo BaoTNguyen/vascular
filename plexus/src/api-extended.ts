@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { basename, join, relative, resolve as resolvePath } from "node:path";
@@ -381,17 +381,52 @@ export async function handleExtendedApiRoute(
 	const deleteProjectMatch = /^\/api\/projects\/([^/]+)$/.exec(path);
 	if (method === "DELETE" && deleteProjectMatch) {
 		const name = decodeURIComponent(deleteProjectMatch[1]!);
+		const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
+
+		// Guard: refuse disconnecting a project while runs are actively executing (unless ?force=1).
+		if (!force) {
+			const runs = await ctx.pulse.listRuns(100);
+			const activeRuns = runs.filter(
+				(r) => r.project === name && (r.status === "running" || r.status === "queued"),
+			);
+			if (activeRuns.length > 0) {
+				ctx.sendJson(res, 409, {
+					error: `Cannot disconnect "${name}" while ${activeRuns.length} run(s) are active (${activeRuns.map((r) => r.run_id).slice(0, 3).join(", ")}). Stop them first or pass ?force=1.`,
+				});
+				return true;
+			}
+		}
+
 		const deleted = await ctx.pulse.deleteProject(name);
 		if (!deleted) {
 			ctx.sendJson(res, 404, { error: `Project not found: ${name}` });
 			return true;
 		}
+
+		// Best-effort cleanup of Arteries long-term memory source for this repo.
+		try {
+			await ctx.pool.query(`DELETE FROM "arteries".sources WHERE source_id = $1`, [`repo:${name}`]);
+		} catch {
+			// Arteries schema may not be initialized in minimal test DBs.
+		}
+
+		// Best-effort cleanup of the host mirror symlink (<VASCULAR_HOME>/mirrors/<name>).
+		try {
+			const home = process.env.VASCULAR_HOME ?? join(homedir(), ".vascular");
+			const mirrorLink = join(home, "mirrors", name);
+			if (existsSync(mirrorLink) && lstatSync(mirrorLink).isSymbolicLink()) {
+				unlinkSync(mirrorLink);
+			}
+		} catch {
+			// Ignore mirror symlink cleanup errors.
+		}
+
 		await ctx.pulse.emit({
 			ts: new Date().toISOString(),
 			source: "plexus",
 			kind: "project.disconnected",
 			project: name,
-			payload: { name },
+			payload: { name, force },
 		});
 		ctx.sendJson(res, 200, { ok: true, name });
 		return true;
@@ -426,9 +461,24 @@ export async function handleExtendedApiRoute(
 	if (method === "GET" && path === "/api/merge-queue") {
 		const project = url.searchParams.get("project") ?? "all";
 		const entries = await ctx.pulse.listMergeQueue(project, { limit: 100 });
-		const stateProject = project === "all" ? "vascular" : project;
-		const state = await ctx.pulse.getMergeQueueState(stateProject);
-		ctx.sendJson(res, 200, { entries, paused: state.paused, reason: state.reason });
+		if (project === "all") {
+			const pausedRows = await ctx.pulse.listPausedMergeQueues();
+			const pausedProjects = pausedRows.map((r) => r.project);
+			ctx.sendJson(res, 200, {
+				entries,
+				paused: pausedProjects.length > 0,
+				pausedProjects,
+				reason: pausedRows[0]?.reason ?? null,
+			});
+			return true;
+		}
+		const state = await ctx.pulse.getMergeQueueState(project);
+		ctx.sendJson(res, 200, {
+			entries,
+			paused: state.paused,
+			pausedProjects: state.paused ? [project] : [],
+			reason: state.reason,
+		});
 		return true;
 	}
 

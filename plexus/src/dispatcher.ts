@@ -583,6 +583,29 @@ export async function mergeOrAsk(
 	}
 
 	for (;;) {
+		// Respect operator merge-queue pause: hold landing cleanly without failing or rebuilding.
+		let notifiedPaused = false;
+		for (;;) {
+			let qState: Awaited<ReturnType<PulseClient["getMergeQueueState"]>>;
+			try {
+				qState = await pulse.getMergeQueueState(offer.project);
+			} catch (err) {
+				if ((opts.pool as { ended?: boolean }).ended) throw err;
+				break;
+			}
+			if (!qState.paused) break;
+			if (!notifiedPaused) {
+				notifiedPaused = true;
+				await event("merge.waiting_queue_resumed", {
+					goal_id: offer.goalId,
+					branch: offer.branch,
+					commit_sha: offer.sha,
+					reason: qState.reason ?? "merge queue is paused",
+				});
+			}
+			await new Promise((r) => setTimeout(r, opts.cardPollMs ?? 2_000));
+		}
+
 		const res = await landBranch(opts.pool, pulse, {
 			project: offer.project,
 			runId: offer.runId,

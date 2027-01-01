@@ -1623,6 +1623,8 @@ export class PulseClient {
 	async deleteProject(name: string): Promise<boolean> {
 		if (!this.#pool) throw new Error("postgres unavailable");
 		await this.#pool.query(`DELETE FROM "${this.#schema}".knowledge_chunks WHERE project = $1`, [name]);
+		await this.#pool.query(`DELETE FROM "${this.#schema}".merge_queue WHERE project = $1`, [name]);
+		await this.#pool.query(`DELETE FROM "${this.#schema}".merge_queue_state WHERE project = $1`, [name]);
 		const res = await this.#pool.query(
 			`DELETE FROM "${this.#schema}".projects WHERE name = $1 RETURNING name`,
 			[name],
@@ -1773,6 +1775,33 @@ export class PulseClient {
 				updated_at: new Date().toISOString(),
 			}
 		);
+	}
+
+	async listPausedMergeQueues(): Promise<MergeQueueStateRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<MergeQueueStateRow>(
+			`SELECT project, paused, reason, updated_at::text
+			 FROM "${this.#schema}".merge_queue_state
+			 WHERE paused = TRUE
+			 ORDER BY project ASC`,
+		);
+		return res.rows;
+	}
+
+	async recoverStaleMergeQueueEntries(project?: string): Promise<number> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const values: unknown[] = [];
+		const projClause = project && project !== "all" ? `AND project = $${values.push(project)}` : "";
+		const res = await this.#pool.query(
+			`UPDATE "${this.#schema}".merge_queue
+			 SET status = 'queued',
+			     speculative_base_sha = NULL,
+			     updated_at = NOW(),
+			     reason = COALESCE(reason, 'Recovered after control-plane restart')
+			 WHERE status IN ('reconciling', 'verifying_gate0') ${projClause}`,
+			values,
+		);
+		return res.rowCount ?? 0;
 	}
 
 	async upsertKnowledgeChunks(

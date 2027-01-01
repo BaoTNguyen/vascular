@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,12 +9,15 @@ import {
 	binaryTreeBatch,
 	classifyMergeLane,
 	MergeQueueService,
+	mergeOrAsk,
+	parseFactoryRoutingConfig,
 	PasskeyApprovalStore,
 	PulseClient,
 	reconcileCandidate,
 	startManagerServer,
 	type LymphCheckSpec,
 } from "../src/index.ts";
+import { CardService, PreferencesService } from "../src/cards.ts";
 
 function pgConfig() {
 	return {
@@ -270,6 +273,82 @@ test("Phase 2: MergeQueueService runs disjoint lanes in parallel, speculates up 
 			assert.equal(evictRes.status, 200);
 			const evictBody = (await evictRes.json()) as { entry: { status: string } };
 			assert.equal(evictBody.entry.status, "evicted");
+
+			// 4. GET /api/merge-queue?project=all surfaces paused projects accurately.
+			const allRes = await fetch(`${srv.url}/api/merge-queue?project=all`);
+			assert.equal(allRes.status, 200);
+			const allBody = (await allRes.json()) as { paused: boolean; pausedProjects: string[] };
+			assert.equal(allBody.paused, true);
+			assert.deepEqual(allBody.pausedProjects, ["demo"]);
+
+			// 5. Crash recovery resets in-flight reconciling/verifying_gate0 rows back to queued.
+			const e5 = await mq.enqueue({ project: "demo", goalId: "g5", runId: "s5", branch: "vascular/s5", candidateSha: s3, repoDir: repo, baseBranch: "dev", lane: "default" });
+			await pulse.updateMergeQueueEntry(e5.entry_id, { status: "verifying_gate0", speculativeBaseSha: s1 });
+			const recovered = await mq.recoverStaleInFlight("demo");
+			assert.equal(recovered, 1);
+			const afterRec = await pulse.getMergeQueueEntry(e5.entry_id);
+			assert.equal(afterRec?.status, "queued");
+			assert.equal(afterRec?.speculative_base_sha, null);
+
+			// 6. POST /api/projects/:name/promote handles missing release/integration branch cleanly (no 500).
+			const singleBranchRepo = join(root, "single-branch");
+			mkdirSync(singleBranchRepo, { recursive: true });
+			git(singleBranchRepo, ["init", "-q", "-b", "main"]);
+			writeFileSync(join(singleBranchRepo, "README.md"), "only main\n");
+			git(singleBranchRepo, ["add", "."]);
+			git(singleBranchRepo, ["commit", "-qm", "init"]);
+			await pulse.registerProject({ name: "solo", repoPath: singleBranchRepo, defaultBranch: "main" });
+
+			const promoMissingRes = await fetch(`${srv.url}/api/projects/solo/promote`, { method: "POST", body: "{}" });
+			assert.equal(promoMissingRes.status, 200);
+			const promoMissingBody = (await promoMissingRes.json()) as { ok: boolean; result: { status: string } };
+			assert.equal(promoMissingBody.ok, false);
+			assert.equal(promoMissingBody.result.status, "missing_branch");
+
+			// 7. DELETE /api/projects/:name refuses with 409 while runs are active, succeeds with ?force=1,
+			// and cleans up merge_queue rows and mirror symlink.
+			await pulse.registerProject({ name: "demo", repoPath: repo, defaultBranch: "dev" });
+			await pool.query(
+				`INSERT INTO "${schema}".runs (run_id, idempotency_key, project, seat_id, status, manifest_hash, manifest)
+				 VALUES ('active-run-1', 'idem-active-1', 'demo', 'codex-primary', 'running', 'h', '{}'::jsonb)`,
+			);
+			const prevHome = process.env.VASCULAR_HOME;
+			process.env.VASCULAR_HOME = join(root, "home");
+			mkdirSync(join(root, "home", "mirrors"), { recursive: true });
+			const mirrorPath = join(root, "home", "mirrors", "demo");
+			symlinkSync(repo, mirrorPath);
+			try {
+				const blockedDel = await fetch(`${srv.url}/api/projects/demo`, { method: "DELETE" });
+				assert.equal(blockedDel.status, 409);
+
+				const forcedDel = await fetch(`${srv.url}/api/projects/demo?force=1`, { method: "DELETE" });
+				assert.equal(forcedDel.status, 200);
+				assert.equal(existsSync(mirrorPath), false);
+				assert.equal((await pulse.listMergeQueue("demo")).length, 0);
+			} finally {
+				if (prevHome === undefined) delete process.env.VASCULAR_HOME;
+				else process.env.VASCULAR_HOME = prevHome;
+			}
+
+			// 8. mergeOrAsk respects merge_queue pause and lands cleanly once resumed.
+			await new PreferencesService(pool, schema).ensureSchema();
+			await new CardService(pool, schema).ensureSchema();
+			await mq.setPaused("pause-proj", true, "hold landings");
+			const pauseSha = makeBranchCommit(repo, "dev", "vascular/pause-1", { "paused.txt": "ok\n" }, "pause-1\n\nVascular-Run: pause-1");
+			const pendingLand = mergeOrAsk(
+				{ pool, pulse, pulseSchema: schema, workdir: repo, cardPollMs: 30, routing: parseFactoryRoutingConfig("") },
+				{ project: "pause-proj", goalId: "gp", runId: "pause-1", title: "pause-1", spec: "test pause", branch: "vascular/pause-1", sha: pauseSha, checks: [] },
+				"local",
+				"dev",
+				"local",
+			);
+			await new Promise((r) => setTimeout(r, 120));
+			// Still held while paused!
+			assert.throws(() => git(repo, ["show", "dev:paused.txt"]));
+			await mq.setPaused("pause-proj", false);
+			const landedAfterResume = await pendingLand;
+			assert.ok("landed" in landedAfterResume);
+			assert.equal(git(repo, ["show", "dev:paused.txt"]), "ok");
 		} finally {
 			await srv.close();
 		}

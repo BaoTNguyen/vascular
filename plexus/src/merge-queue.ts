@@ -208,6 +208,10 @@ export class MergeQueueService {
 		});
 	}
 
+	async recoverStaleInFlight(project?: string): Promise<number> {
+		return this.#pulse.recoverStaleMergeQueueEntries(project);
+	}
+
 	async processLane(project: string, lane: string, opts: ProcessLaneOptions): Promise<LaneProcessReport> {
 		const report: LaneProcessReport = {
 			lane,
