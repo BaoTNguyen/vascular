@@ -312,9 +312,9 @@ test("Phase 1: supervise-plexus.sh records last_good_sha on healthy boot and aut
 	mkdirSync(repo, { recursive: true });
 	mkdirSync(stateDir, { recursive: true });
 
-	let healthOk = true;
+	const unhealthyFile = join(stateDir, "unhealthy");
 	const srv = createServer((_req, res) => {
-		if (healthOk) {
+		if (!existsSync(unhealthyFile)) {
 			res.writeHead(200, { "content-type": "application/json" });
 			res.end('{"ok":true}');
 		} else {
@@ -353,6 +353,7 @@ test("Phase 1: supervise-plexus.sh records last_good_sha on healthy boot and aut
 				'if [[ "$COUNT" == "1" ]]; then',
 				"  # Healthy boot 1 on goodSha: wait for supervisor healthcheck to record last_good_sha, then move to badSha and exit 42.",
 				`  for _ in $(seq 1 40); do [[ -f "${stateDir}/last_good_sha" ]] && break; sleep 0.1; done`,
+				`  touch "${unhealthyFile}"`,
 				`  git -C "${repo}" checkout -q "${badSha}"`,
 				"  exit 42",
 				'elif [[ "$COUNT" == "2" ]]; then',
