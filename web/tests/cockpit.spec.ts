@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 const SCREENSHOT_DIR = 'test-results/screenshots';
 
@@ -10,10 +10,151 @@ test.describe('Vascular Cockpit UI', () => {
     });
   });
 
+  test('working bar hides model, tools and partial responses', async ({ page }) => {
+    await page.goto('/?demo=1&view=chief');
+    await page.getByRole('button', { name: 'Close review' }).click();
+    await page.evaluate(async () => {
+      const path = '/src/lib/store.svelte.ts';
+      const { cockpit } = await import(path);
+      cockpit.handleChiefStreamEvent('chief.turn_started', { model: 'hidden-model' });
+      cockpit.handleChiefStreamEvent('chief.tool_call', { name: 'hidden-tool' });
+      cockpit.handleChiefStreamEvent('chief.text_delta', { text: 'partial answer' });
+    });
+    await expect(page.getByText('Chief working', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
+    await expect(page.getByText(/hidden-model|hidden-tool|partial answer|Reply ready/)).toHaveCount(0);
+  });
+
+  async function refresh(page: Page) {
+    await page.evaluate(async () => {
+      const path = '/src/lib/store.svelte.ts';
+      const { cockpit } = await import(path);
+      await cockpit.refresh(true);
+    });
+  }
+
+  const first = {
+    card_id: 'one', title: 'First decision', presentation: 'decision', project: 'vascular',
+    status: 'open', displayActions: [], created_at: '2026-12-20', updated_at: '2026-12-20',
+  };
+
+  for (const view of ['chief', 'ops']) {
+    test(`review stays centered and stable on ${view}`, async ({ page }) => {
+      const cards = [{ ...first }];
+      const answers: string[] = [];
+      page.on('request', request => {
+        if (request.url().endsWith('/api/cards/one/act')) answers.push(request.method());
+      });
+      await page.route('**/api/cards', route => route.fulfill({ json: { cards } }));
+      await page.goto('/?view=' + view);
+      const dialog = page.getByRole('dialog', { name: 'Review item' });
+      await expect(dialog).toBeFocused();
+      const box = (await dialog.boundingBox())!;
+      const viewport = page.viewportSize()!;
+      expect(Math.abs(box.x + box.width / 2 - viewport.width / 2)).toBeLessThan(3);
+      expect(Math.abs(box.y + box.height / 2 - viewport.height / 2)).toBeLessThan(3);
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeHidden();
+      await page.reload();
+      const row = page.locator(view === 'chief' ? 'main' : 'aside').getByRole('button', { name: /First decision/ });
+      await expect(row).toBeVisible();
+      await expect(dialog).toBeHidden();
+      expect(answers).toEqual([]);
+      await row.click();
+      await expect(dialog.getByRole('heading', { name: first.title })).toBeVisible();
+      cards.unshift({ ...first, card_id: 'two', title: 'Second decision' });
+      await refresh(page);
+      await expect(dialog.getByText('1 of 2')).toBeVisible();
+      await expect(dialog.getByRole('heading', { name: first.title })).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(row).toBeFocused();
+      cards[1].updated_at = '2026-12-21';
+      await refresh(page);
+      await expect(dialog.getByRole('heading', { name: first.title })).toBeVisible();
+    });
+  }
+
+  test('when the viewed card disappears, advance past seen items and skip failed goals', async ({ page }) => {
+    const cards = [first, { ...first, card_id: 'two', title: 'Second decision' },
+      { ...first, card_id: 'three', title: 'Third decision' }];
+    const goals = [{ project: 'vascular', goal_id: 'failed', status: 'failed', spec: 'Failed goal' }];
+    await page.route('**/api/cards', route => route.fulfill({ json: { cards } }));
+    await page.route('**/api/goals', route => route.fulfill({ json: { goals } }));
+    await page.goto('/?view=chief');
+    const dialog = page.getByRole('dialog', { name: 'Review item' });
+    await expect(dialog.getByText('1 of 4')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Next' }).click();
+    await expect(dialog.getByRole('heading', { name: 'Second decision' })).toBeVisible();
+    cards.splice(1, 1);
+    await refresh(page);
+    await expect(dialog.getByRole('heading', { name: 'Third decision' })).toBeVisible();
+    cards.pop();
+    await refresh(page);
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('main').getByText(first.title)).toBeVisible();
+  });
+
+  test('failed goals wait for a click and Chief rows keep group, age and ID order', async ({ page }) => {
+    const failed = { project: 'vascular', goal_id: 'failed', status: 'failed', spec: 'Failed goal' };
+    const goals = [failed];
+    const cards: typeof first[] = [];
+    const runs = [
+      { project: 'vascular', run_id: 'review', title: 'Review run', status: 'needs_review' },
+      { project: 'vascular', run_id: 'blocked', title: 'Blocking run', status: 'blocked' },
+    ];
+    await page.route('**/api/goals', route => route.fulfill({ json: { goals } }));
+    await page.route('**/api/cards', route => route.fulfill({ json: { cards } }));
+    await page.route('**/api/runs', route => route.fulfill({ json: { runs } }));
+    await page.goto('/?view=chief');
+    const row = page.locator('main').getByRole('button', { name: /Failed goal/ });
+    const dialog = page.getByRole('dialog', { name: 'Review item' });
+    await expect(row).toBeVisible();
+    await expect(dialog).toBeHidden();
+    await row.click();
+    await expect(dialog.getByRole('heading', { name: 'Failed goal' })).toBeVisible();
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Tab');
+    await expect(dialog.getByRole('button', { name: 'Close review' })).toBeFocused();
+    await page.mouse.click(5, 5);
+    await expect(row).toBeFocused();
+
+    goals.push({ ...failed, goal_id: 'waiting', status: 'awaiting_approval', spec: 'Approval goal' });
+    cards.push({ ...first, card_id: 'b', title: 'Card B' }, { ...first, card_id: 'a', title: 'Card A' },
+      { ...first, card_id: 'z', title: 'Old card', created_at: '2026-12-01' });
+    await refresh(page);
+    await dialog.getByRole('button', { name: 'Close review' }).click();
+    const rows = page.locator('main button').filter({ hasText: /run|goal|card/i });
+    const titles = ['Blocking run', 'Failed goal', 'Old card', 'Card A', 'Card B', 'Approval goal', 'Review run'];
+    await expect(rows).toContainText(titles);
+    cards.reverse();
+    await refresh(page);
+    await expect(rows).toContainText(titles);
+    await expect(dialog).toBeHidden();
+  });
+
+  test('draft and focused composer defer automatic review', async ({ page }) => {
+    const cards: typeof first[] = [];
+    await page.route('**/api/cards', route => route.fulfill({ json: { cards } }));
+    await page.goto('/?view=chief');
+    const composer = page.getByPlaceholder('Tell Chief of Staff what to build or investigate...');
+    await composer.fill('unfinished');
+    await composer.blur();
+    cards.push(first);
+    await refresh(page);
+    await expect(page.locator('main').getByText(first.title)).toBeVisible();
+    const dialog = page.getByRole('dialog', { name: 'Review item' });
+    await expect(dialog).toBeHidden();
+    await composer.fill('');
+    await expect(dialog).toBeHidden();
+    await composer.blur();
+    await expect(dialog).toBeFocused();
+  });
+
   test('topbar icons stay anchored when Flip appears to their left, and Chief chat is clean', async ({
     page,
   }) => {
     await page.goto('/?demo=1&view=chief&theme=day');
+    await page.getByRole('button', { name: 'Close review' }).click();
 
     // No "cockpit" badge in brand header
     await expect(page.locator('aside').getByText('cockpit')).toHaveCount(0);
@@ -84,6 +225,7 @@ test.describe('Vascular Cockpit UI', () => {
 
   test('all panes are resizable via drag dividers', async ({ page }) => {
     await page.goto('/?demo=1&view=chief&split=1&theme=day');
+    await page.getByRole('button', { name: 'Close review' }).click();
 
     const rail = page.locator('aside');
     const railBoxBefore = await rail.boundingBox();
@@ -110,10 +252,21 @@ test.describe('Vascular Cockpit UI', () => {
     expect(splitSepAfter!.x).toBeLessThan(splitSepBefore!.x - 70);
   });
 
+  async function revealBlockedRun(page: Page) {
+    // The attention card covers the failed run until it is put aside.
+    const dialog = page.getByRole('dialog', { name: 'Review item' });
+    await dialog.getByRole('button', { name: 'Next', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Next', exact: true }).click();
+    await dialog.locator('[data-card-id="card_heartd_cgroup"]').getByRole('button', { name: 'Put off' }).click();
+    await dialog.getByRole('menuitem', { name: 'Later today' }).click();
+    await dialog.getByRole('button', { name: 'Close review' }).click();
+  }
+
   test('Rail categories, project dropdown order, Seat Quotas, and executive Run Inspector', async ({
     page,
   }) => {
     await page.goto('/?demo=1&view=ops&theme=day');
+    await revealBlockedRun(page);
 
     const rail = page.locator('aside');
     const main = page.locator('main');
@@ -174,6 +327,7 @@ test.describe('Vascular Cockpit UI', () => {
     page,
   }) => {
     await page.goto('/?demo=1&view=chief&theme=day');
+    await page.getByRole('button', { name: 'Close review' }).click();
 
     const evalLabBtn = page.getByRole('button', { name: 'Eval Lab', exact: true });
     await evalLabBtn.click();
@@ -207,10 +361,11 @@ test.describe('Vascular Cockpit UI', () => {
     await expect(page.getByRole('complementary').getByText('Needs Review')).toBeVisible();
   });
 
-  test('calm shell: centered Search (Ctrl+F), 0px rail collapse, LastTurn & 60s Undo', async ({
+  test('calm shell: centered Search (Ctrl+F), 0px rail collapse, reply drawer & 60s Undo', async ({
     page,
   }) => {
     await page.goto('/?demo=1&view=chief&theme=day');
+    await page.getByRole('button', { name: 'Close review' }).click();
 
     // Centered magnifying glass Search button (no duplicate top-bar project pill)
     const searchBtn = page.getByRole('button', { name: 'Search' });
@@ -231,9 +386,11 @@ test.describe('Vascular Cockpit UI', () => {
     await page.getByRole('button', { name: 'Toggle left pane' }).click();
     await expect(page.locator('aside')).toHaveCount(1);
 
-    // 2-round LastTurn strip + Full conversation drawer
-    await expect(page.getByText('Last turn')).toBeVisible();
-    await page.getByRole('button', { name: /Full conversation/ }).click();
+    await expect(page.getByText('Reply ready')).toBeVisible();
+    await expect(page.getByText(/Factory is steady/)).toHaveCount(0);
+    await page.getByRole('button', { name: 'Read', exact: true }).click();
+    await expect(page.getByRole('dialog').getByText(/Factory is steady/)).toBeInViewport();
+    await expect(page.getByText('Reply ready')).toHaveCount(0);
     await expect(page.getByRole('dialog', { name: 'Full conversation' })).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByRole('dialog', { name: 'Full conversation' })).toHaveCount(0);
@@ -241,6 +398,7 @@ test.describe('Vascular Cockpit UI', () => {
     // Adaptive single-line composer + 60-second Undo
     const composer = page.getByPlaceholder('Tell Chief of Staff what to build or investigate...');
     await expect(composer).toHaveAttribute('rows', '1');
+    await page.route('**/api/chief/message', route => route.fulfill({ json: { accepted: true } }));
     await composer.fill('Draft a short summary of active leases');
     await composer.press('Enter');
 
@@ -256,10 +414,11 @@ test.describe('Vascular Cockpit UI', () => {
     page,
   }) => {
     await page.goto('/?demo=1&view=chief&theme=day');
-
-    const archCard = page.locator('[data-card-id="card_arch_rate_limit"]');
+    const dialog = page.getByRole('dialog', { name: 'Review item' });
+    const archCard = dialog.locator('[data-card-id="card_arch_rate_limit"]');
     await expect(archCard).toBeVisible();
     await expect(archCard.getByText('Auth boundary spec')).toBeVisible();
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/v6-card-modal.png` });
 
     // Sandboxed iframe renders SVG architecture diagram, tradeoff table, and write-in form
     const frame = archCard.frameLocator('iframe');
@@ -286,13 +445,15 @@ test.describe('Vascular Cockpit UI', () => {
     await expect(archCard).toBeVisible();
 
     // Put off menu works on the second card
-    const mergeCard = page.locator('[data-card-id="card_merge_eval_lab"]');
+    await page.getByRole('button', { name: 'Next', exact: true }).click();
+    const mergeCard = dialog.locator('[data-card-id="card_merge_eval_lab"]');
     await expect(mergeCard).toBeVisible();
     await mergeCard.getByRole('button', { name: 'Put off' }).click();
     await mergeCard.getByRole('menuitem', { name: 'Later today' }).click();
     await expect(mergeCard).toHaveCount(0);
 
     // Decline removes the architecture card and records it in ADR History
+    await page.getByRole('button', { name: 'Previous' }).click();
     await archCard.getByRole('button', { name: 'Decline' }).click();
     await expect(archCard).toHaveCount(0);
   });
@@ -324,7 +485,7 @@ test.describe('Vascular Cockpit UI', () => {
       return route.fulfill({ json: { card: stored } });
     });
     await page.goto('/?view=chief');
-    const card = page.locator('[data-card-id="merge-1"]');
+    const card = page.getByRole('dialog', { name: 'Review item' }).locator('[data-card-id="merge-1"]');
     await expect(card.getByRole('heading', { name: 'Merge "Add invoices"?' })).toBeVisible();
     await expect(card.getByText('Updated: Rebuilt after your note')).toBeVisible();
     await expect(card.frameLocator('iframe').getByText('Touches database migration')).toBeVisible();
@@ -350,6 +511,7 @@ test.describe('Vascular Cockpit UI', () => {
     page,
   }) => {
     await page.goto('/?demo=1&view=chief&theme=day');
+    await page.getByRole('button', { name: 'Close review' }).click();
 
     // Open ADR History from top bar
     await page.getByRole('button', { name: 'ADR History' }).click();
@@ -397,7 +559,16 @@ test.describe('Vascular Cockpit UI', () => {
   test('Chief of Staff chat model switcher switches between seats, scopes, and custom models', async ({
     page,
   }) => {
+    await page.route('**/api/chief/models', route => route.fulfill({ json: {
+      activeSeatId: 'agy-neon', activeModel: 'gemini-4-neon', models: [
+        { seatId: 'agy-neon', model: 'gemini-4-neon', vendor: 'agy', pinned: true },
+        { seatId: 'local', model: 'qwen4-35b-a3b', vendor: 'local', pinned: true },
+        { seatId: 'codex-high', model: 'gpt-6.2-astra', vendor: 'codex', pinned: true },
+        { seatId: 'agy-carbon', model: 'gemini-4-carbon', vendor: 'agy' },
+      ],
+    } }));
     await page.goto('/?demo=1&view=chief&theme=day');
+    await page.getByRole('button', { name: 'Close review' }).click();
 
     const switcherBtn = page.getByRole('button', { name: 'Switch driver model' });
     await expect(switcherBtn).toBeVisible();
@@ -461,6 +632,7 @@ test.describe('Vascular Cockpit UI', () => {
     });
 
     await page.goto('/?demo=1&view=chief&theme=day');
+    await page.getByRole('button', { name: 'Close review' }).click();
     // No manual reload button cluttering the top bar
     await expect(page.getByRole('button', { name: 'Apply hot reload update' })).toHaveCount(0);
     // Background build failure still surfaces a calm rollback toast
@@ -516,7 +688,8 @@ test.describe('Vascular Cockpit UI', () => {
 
     await page.goto('/?view=chief');
 
-    const goalCard = page.locator('[data-goal-id="goal-cfc3db4c"]');
+    const dialog = page.getByRole('dialog', { name: 'Review item' });
+    const goalCard = dialog.locator('[data-goal-id="goal-cfc3db4c"]');
     await expect(goalCard).toBeVisible();
     await expect(goalCard.getByRole('heading', { name: "Unify the operator's local model endpoints." })).toBeVisible();
     await expect(page.getByText(/All clear for vascular/)).toHaveCount(0);
@@ -529,6 +702,7 @@ test.describe('Vascular Cockpit UI', () => {
     // Approve & Start triggers POST /api/goals/:id/approve and clears awaiting state
     await goalCard.getByRole('button', { name: 'Approve & Start' }).click();
     await expect(goalCard).toHaveCount(0);
+    await expect(dialog).toBeHidden();
     expect(approveCalls).toBe(1);
   });
 
@@ -638,10 +812,11 @@ test.describe('Vascular Cockpit UI', () => {
     backendOnline = false;
     await page.route('**/api/projects', (route) => route.abort());
     await page.route('**/api/cards/card-dedup-1/act', (route) => route.abort());
-    await page.locator('[data-card-id="card-dedup-1"]').getByRole('button', { name: 'Use rlimit fallback' }).click();
+    await page.getByRole('dialog', { name: 'Review item' }).locator('[data-card-id="card-dedup-1"]').getByRole('button', { name: 'Use rlimit fallback' }).click();
 
     // Banner appears with "Connection lost" and "Reconnect", AND the card + blocked run are NOT wiped to 0!
     await expect(page.getByText('Connection lost')).toBeVisible();
+    await page.keyboard.press('Escape');
     await expect(page.getByRole('button', { name: 'Reconnect' })).toBeVisible();
     await expect(rail.getByText('Search indexing blocked on missing categories')).toBeVisible();
     await page.screenshot({ path: `${SCREENSHOT_DIR}/p0-disconnected-last-known.png` });
@@ -656,6 +831,7 @@ test.describe('Vascular Cockpit UI', () => {
     page,
   }) => {
     await page.goto('/?demo=1&view=lab&theme=day');
+    await revealBlockedRun(page);
 
     // Lab: findings-first rows + Observation/Evidence Strength in detail modal
     await expect(page.getByRole('heading', { name: 'Experiments' })).toBeVisible();

@@ -47,6 +47,8 @@ export class CockpitStore {
   connectRepoOpen = $state<boolean>(false);
   commandPaletteOpen = $state<boolean>(false);
   preferencesOpen = $state<boolean>(false);
+  chiefDraft = $state('');
+  cardModalId = $state<string | null>(null);
   fullChatDrawerOpen = $state<boolean>(false);
   projectMenuOpen = $state<boolean>(false);
 
@@ -60,11 +62,7 @@ export class CockpitStore {
   localDirectionAdditions = $state<StandingDirectionItem[]>([]);
   localChiefMessages = $state<ChiefMessage[]>([]);
   undoneMessageIds = $state<Record<number, boolean>>({});
-  dismissedChiefMsgId = $state<number>(
-    typeof window !== 'undefined'
-      ? Number(window.localStorage.getItem('vascular.dismissedChiefMsgId') || '0') || 0
-      : 0
-  );
+  dismissedChiefMsgId = $state(0);
 
   lastSentMessage = $state<{ id: number; content: string; expiresAt: number } | null>(null);
   undoRemainingSec = $state<number>(0);
@@ -387,6 +385,7 @@ export class CockpitStore {
       items.push({
         id: `card:${card.card_id}`,
         source: 'card',
+        createdAt: card.created_at,
         project: card.project,
         title: card.title,
         subtitle: card.gate_label || card.summary || (isAttn ? 'Needs your call' : 'Decision waiting'),
@@ -407,6 +406,7 @@ export class CockpitStore {
       items.push({
         id: `goal:${goal.goal_id}`,
         source: 'goal',
+        createdAt: goal.created_at,
         project: goal.project,
         title: this.goalFirstLine(goal),
         subtitle: failed
@@ -441,6 +441,7 @@ export class CockpitStore {
       items.push({
         id: `run:${run.run_id}`,
         source: 'run',
+        createdAt: run.created_at ?? run.started_at,
         project: run.project,
         title: this.runDisplayTitle(run),
         subtitle: `${modelLabel} · ${rex ? 'In Rex session' : run.reviewReason || humanStatus(run.status)}`,
@@ -488,6 +489,11 @@ export class CockpitStore {
 
   constructor() {
     if (typeof window !== 'undefined') {
+      try {
+        this.dismissedChiefMsgId = Number(window.localStorage.getItem('vascular.dismissedChiefMsgId')) || 0;
+      } catch {
+        // Storage may be unavailable.
+      }
       const params = new URLSearchParams(window.location.search);
       const v = params.get('view');
       if (v === 'chief') {
@@ -1319,22 +1325,10 @@ export class CockpitStore {
     }
   }
 
-  focusCard(cardId: string) {
-    this.view = 'chief';
-    this.showChief = true;
-    this.mobileRailOpen = false;
-    if (typeof document !== 'undefined') {
-      requestAnimationFrame(() => {
-        document.querySelector(`[data-card-id="${cardId}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      });
-    }
-  }
-
   openAttentionItem(item: UnifiedAttentionItem) {
-    if (item.source === 'card' && item.cardId) {
-      this.focusCard(item.cardId);
-    } else if (item.source === 'goal' && item.goalId) {
-      this.focusGoal(item.goalId);
+    if (item.source === 'card' || item.source === 'goal') {
+      this.mobileRailOpen = false;
+      this.cardModalId = item.id;
     } else if (item.source === 'run' && item.runId) {
       void this.openRun(item.runId);
     }
@@ -1349,6 +1343,8 @@ export class CockpitStore {
   }
 
   focusGoal(goalId: string) {
+    const item = this.globalAttentionItems.find((item) => item.goalId === goalId);
+    if (item) return this.openAttentionItem(item);
     this.view = 'chief';
     this.showChief = true;
     this.mobileRailOpen = false;

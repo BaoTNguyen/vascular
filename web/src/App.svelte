@@ -18,6 +18,7 @@
   } from '@lucide/svelte';
   import CommandPalette from './lib/components/CommandPalette.svelte';
   import ConnectRepoModal from './lib/components/ConnectRepoModal.svelte';
+  import CardModal from './lib/components/CardModal.svelte';
   import PreferencesDrawer from './lib/components/PreferencesDrawer.svelte';
   import Rail from './lib/components/Rail.svelte';
   import { isDemoMode } from './lib/demo';
@@ -65,6 +66,8 @@
       window.location.reload();
       return;
     }
+
+    if (cockpit.cardModalId) return;
 
     if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'k')) {
       e.preventDefault();
@@ -417,6 +420,7 @@
     </main>
   </div>
 
+  <CardModal />
   <ConnectRepoModal />
   <PreferencesDrawer />
   <CommandPalette />

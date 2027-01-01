@@ -139,6 +139,7 @@ export interface AttentionItem {
 }
 
 export interface UnifiedAttentionItem {
+  createdAt?: string;
   id: string;
   source: 'card' | 'goal' | 'run';
   project: string;
@@ -222,6 +223,8 @@ export interface HtmlPreviewEvidence {
 export type VisualEvidenceItem = ScreenshotEvidence | PlaywrightEvidence | HtmlPreviewEvidence;
 
 export interface GoalRow {
+  created_at?: string;
+  updated_at?: string;
   goal_id: string;
   project: string;
   spec: string;
@@ -246,6 +249,8 @@ export interface GoalRow {
 }
 
 export interface RunRow {
+  created_at?: string;
+  started_at?: string;
   run_id: string;
   idempotency_key: string;
   project: string;

@@ -11,33 +11,28 @@
     History,
     RotateCcw,
     Square,
-    Wrench,
     X,
   } from '@lucide/svelte';
   import { marked } from 'marked';
   import { tick } from 'svelte';
-  import DecisionCard from '../components/DecisionCard.svelte';
-  import GoalApprovalCard from '../components/GoalApprovalCard.svelte';
   import { cockpit } from '../store.svelte';
 
-  let input = $state('');
   let sending = $state(false);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let switchScope = $state<'permanent' | 'until_reset'>('permanent');
   let customModelInput = $state('');
   let showMoreModels = $state(false);
 
-  // Chief of Staff is global across the factory, ordered strictly by importance:
-  // blocking runs & failed goals -> urgent attention cards -> decisions/approvals -> notes.
-  let blockingRunItems = $derived(
-    cockpit.globalAttentionItems.filter((i) => i.source === 'run' && i.priority === 'blocking')
-  );
-  let reviewRunItems = $derived(
-    cockpit.globalAttentionItems.filter((i) => i.source === 'run' && i.priority !== 'blocking')
-  );
-  let sortedCards = $derived.by(() => {
-    const rank = { attention: 0, decision: 1, note: 2 } as const;
-    return [...cockpit.globalOpenCards].sort((a, b) => rank[a.kind] - rank[b.kind]);
+  let rows = $derived.by(() => {
+    const group = (item: typeof cockpit.globalAttentionItems[number]) => {
+      if (item.source === 'run') return item.priority === 'blocking' ? 0 : 4;
+      if (item.source === 'card') return 2;
+      return item.priority === 'blocking' ? 1 : 3;
+    };
+    const time = (date?: string) => Date.parse(date ?? '') || 0;
+    return [...cockpit.globalAttentionItems].sort((a, b) =>
+      group(a) - group(b) || time(a.createdAt) - time(b.createdAt) || a.id.localeCompare(b.id)
+    );
   });
   let runningTotal = $derived(cockpit.globalRunningTotal);
 
@@ -81,6 +76,10 @@
       .trim();
   }
 
+  function scrollToNewest(node: HTMLElement) {
+    node.scrollTop = node.scrollHeight;
+  }
+
   function autoResize() {
     if (!textareaEl) return;
     textareaEl.style.height = 'auto';
@@ -88,15 +87,15 @@
   }
 
   async function submit() {
-    if (!input.trim() || sending) return;
-    const text = input;
-    input = '';
+    if (!cockpit.chiefDraft.trim() || sending) return;
+    const text = cockpit.chiefDraft;
+    cockpit.chiefDraft = '';
     await tick();
     autoResize();
     sending = true;
     const ok = await cockpit.sendChief(text);
-    if (!ok && !input.trim()) {
-      input = text;
+    if (!ok && !cockpit.chiefDraft.trim()) {
+      cockpit.chiefDraft = text;
       await tick();
       autoResize();
     }
@@ -106,7 +105,7 @@
   async function handleUndo() {
     const restored = cockpit.undoLastChiefMessage();
     if (restored) {
-      input = restored;
+      cockpit.chiefDraft = restored;
       await tick();
       autoResize();
       textareaEl?.focus();
@@ -128,101 +127,25 @@
   <!-- Clean, priority-ordered stage: completely clear unless an issue, decision, or completed review needs you -->
   <div class="flex-1 overflow-y-auto px-4 sm:px-8 py-6">
     <div class="max-w-4xl mx-auto space-y-5">
-      {#if cockpit.latestUnreadChiefReply && !cockpit.chiefStreaming}
-        {@const reply = cockpit.latestUnreadChiefReply}
-        <section
-          aria-label="Chief of Staff report"
-          class="rounded-xl bg-[var(--bg-elev)] border border-[var(--border-strong)] p-5 space-y-3"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-[11px] font-semibold uppercase tracking-wider text-[var(--accent)]">
-              Chief of Staff
+      <div class="space-y-1.5">
+        {#each rows as item (item.id)}
+          <button
+            type="button"
+            onclick={() => cockpit.openAttentionItem(item)}
+            class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--bg-elev)] hover:bg-[var(--bg-hover)] border border-[var(--border)] flex items-center gap-2.5 cursor-pointer"
+          >
+            <AlertCircle class="w-3.5 h-3.5 shrink-0 {item.priority === 'blocking' ? 'text-[var(--err)]' : 'text-[var(--accent)]'}" />
+            <span class="min-w-0">
+              <span class="block text-xs font-medium text-[var(--text-strong)] truncate">{item.title}</span>
             </span>
-            <button
-              type="button"
-              aria-label="Dismiss report"
-              title="Dismiss"
-              onclick={() => cockpit.dismissChiefReply(reply.id)}
-              class="p-1 rounded-md text-[var(--text-dim)] hover:text-[var(--text-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-            >
-              <X class="w-3.5 h-3.5" />
-            </button>
-          </div>
-          <div class="prose-matte text-sm leading-relaxed">
-            {@html renderMd(reply.content)}
-          </div>
-        </section>
-      {/if}
-
-      {#if blockingRunItems.length > 0}
-        <div class="space-y-1.5">
-          {#each blockingRunItems as item (item.id)}
-            <button
-              type="button"
-              onclick={() => cockpit.openAttentionItem(item)}
-              class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--bg-elev)] hover:bg-[var(--bg-hover)] border border-[var(--err-border)]/70 flex items-center justify-between gap-3 transition-colors cursor-pointer group"
-            >
-              <div class="flex items-center gap-2.5 min-w-0">
-                <AlertCircle
-                  class="w-3.5 h-3.5 shrink-0 {item.badgeTone === 'rex'
-                    ? 'text-[var(--rex)]'
-                    : 'text-[var(--err)]'}"
-                />
-                <div class="min-w-0">
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span class="text-xs font-medium text-[var(--text-strong)] truncate">{item.title}</span>
-                    <span class="text-[11px] text-[var(--text-dim)] shrink-0">· {item.project}</span>
-                  </div>
-                  <div class="text-[11px] text-[var(--text-muted)] truncate">{item.subtitle}</div>
-                </div>
-              </div>
-              <span class="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] group-hover:text-[var(--text-strong)] shrink-0">
-                <span>Inspect</span>
-                <ChevronRight class="w-3.5 h-3.5" />
-              </span>
-            </button>
-          {/each}
-        </div>
-      {/if}
-
-      {#each cockpit.globalFailedGoals as goal (goal.goal_id)}
-        <GoalApprovalCard {goal} />
-      {/each}
-
-      {#each sortedCards as card (card.card_id)}
-        <DecisionCard {card} />
-      {/each}
-
-      {#each cockpit.globalNeedsYouGoals as goal (goal.goal_id)}
-        <GoalApprovalCard {goal} />
-      {/each}
-
-      {#if reviewRunItems.length > 0}
-        <div class="space-y-1.5">
-          {#each reviewRunItems as item (item.id)}
-            <button
-              type="button"
-              onclick={() => cockpit.openAttentionItem(item)}
-              class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--bg-elev)] hover:bg-[var(--bg-hover)] border border-[var(--border)] flex items-center justify-between gap-3 transition-colors cursor-pointer group"
-            >
-              <div class="flex items-center gap-2.5 min-w-0">
-                <AlertCircle class="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
-                <div class="min-w-0">
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span class="text-xs font-medium text-[var(--text-strong)] truncate">{item.title}</span>
-                    <span class="text-[11px] text-[var(--text-dim)] shrink-0">· {item.project}</span>
-                  </div>
-                  <div class="text-[11px] text-[var(--text-muted)] truncate">{item.subtitle}</div>
-                </div>
-              </div>
-              <span class="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] group-hover:text-[var(--text-strong)] shrink-0">
-                <span>Review</span>
-                <ChevronRight class="w-3.5 h-3.5" />
-              </span>
-            </button>
-          {/each}
-        </div>
-      {/if}
+            <span class="truncate text-[11px] text-[var(--text-dim)]">· {item.project}</span>
+            <span class="ml-auto text-[11px] text-[var(--text-muted)] shrink-0">
+              {item.source === 'run' ? (item.priority === 'blocking' ? 'Inspect' : 'Review') : item.badge}
+            </span>
+            <ChevronRight class="w-3.5 h-3.5 shrink-0" />
+          </button>
+        {/each}
+      </div>
 
       {#if cockpit.globalPutOffCards.length > 0}
         <section aria-label="Put aside" class="space-y-1.5 pt-2">
@@ -289,28 +212,14 @@
       {#if cockpit.chiefStreaming}
         <div
           aria-live="polite"
-          class="rounded-lg px-3 py-2 text-xs border border-[var(--accent-border)] bg-[var(--bg-elev)]/90 space-y-1.5"
+          class="rounded-lg px-3 py-2 text-xs border border-[var(--accent-border)] bg-[var(--bg-elev)]/90 h-10 whitespace-nowrap"
         >
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0">
               <span class="inline-block w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0"></span>
               <span class="text-[10px] font-semibold uppercase tracking-wider text-[var(--accent)]">
-                Chief working{cockpit.chiefStreamModel ? ` · ${cockpit.chiefStreamModel}` : ''}
+                Chief working
               </span>
-              {#if cockpit.chiefActiveTools.length > 0}
-                <div class="flex items-center gap-1 overflow-hidden">
-                  {#each cockpit.chiefActiveTools as tool (tool.callId)}
-                    <span
-                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border {tool.ok === false
-                        ? 'border-[var(--bad-border)] bg-[var(--bad-soft)] text-[var(--bad)]'
-                        : 'border-[var(--border)] bg-[var(--bg-card)] text-[var(--text-muted)]'}"
-                    >
-                      <Wrench class="w-2.5 h-2.5" />
-                      <span>{tool.name}</span>
-                    </span>
-                  {/each}
-                </div>
-              {/if}
             </div>
             <button
               type="button"
@@ -321,11 +230,6 @@
               <span>Stop</span>
             </button>
           </div>
-          {#if cockpit.chiefStreamText}
-            <div class="text-xs text-[var(--text)] leading-relaxed line-clamp-3 whitespace-pre-wrap">
-              {cockpit.chiefStreamText}
-            </div>
-          {/if}
         </div>
       {/if}
 
@@ -342,11 +246,23 @@
         </div>
       {/if}
 
+      {#if cockpit.latestUnreadChiefReply && !cockpit.chiefStreaming}
+        {@const reply = cockpit.latestUnreadChiefReply}
+        <div class="flex items-center gap-2 px-1 text-xs text-[var(--text-muted)]">
+          Reply ready
+          <button type="button" class="text-[var(--accent)] hover:underline cursor-pointer"
+            onclick={() => {
+              cockpit.fullChatDrawerOpen = true;
+              cockpit.dismissChiefReply(reply.id);
+            }}>Read</button>
+        </div>
+      {/if}
+
       <!-- Adaptive single-line composer (rows=1, expands on newline) + Chief Model Switcher -->
       <div class="relative rounded-xl bg-[var(--bg-elev)] border border-[var(--border-strong)] px-3 py-2 focus-within:border-[var(--accent-border)] transition-colors flex items-end gap-2">
         <textarea
           bind:this={textareaEl}
-          bind:value={input}
+          bind:value={cockpit.chiefDraft}
           oninput={autoResize}
           onkeydown={onKeydown}
           rows="1"
@@ -511,7 +427,7 @@
 
         <button
           type="button"
-          disabled={sending || !input.trim()}
+          disabled={sending || !cockpit.chiefDraft.trim()}
           onclick={submit}
           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--primary-bg)] hover:bg-[var(--primary-hover)] disabled:opacity-40 text-[var(--primary-fg)] border border-[var(--primary-border)] transition-colors cursor-pointer shrink-0"
         >
@@ -554,7 +470,7 @@
         </button>
       </div>
 
-      <div class="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+      <div use:scrollToNewest class="flex-1 overflow-y-auto px-5 py-4 space-y-4">
         {#each cockpit.chiefMessages as msg (msg.id)}
           {@const isUser = msg.role === 'user'}
           <div class="space-y-1">
