@@ -17,7 +17,7 @@ import {
 	type TaskId,
 } from "@earendil-works/pi-durable";
 import { openNodePostgresStorage } from "@gscode1/pi-durable-postgres";
-import { computeElasticSandboxLimits } from "./autoscaler.ts";
+import { computeElasticSandboxLimits, type SandboxLimits } from "./autoscaler.ts";
 import {
 	DEFAULT_CAPILLARIES_SKILLS_DIR,
 	equip,
@@ -78,8 +78,14 @@ export interface TracerWorkflowConfig {
 	vascularCommit?: string;
 	markerFile?: string;
 	checkTimeoutMs?: number;
-	/** Inactivity/stall watchdog threshold in ms (default 15 minutes). Kills hung sandboxes without relying on short wall-clock limits. */
+	/** Inactivity/stall watchdog threshold in ms (default 20 minutes; 0 disables). */
 	stallTimeoutMs?: number;
+	/** Role max_limits read directly from factory.toml so workflow never hardcodes duplicated ceilings. */
+	roleMaxLimits?: Partial<SandboxLimits>;
+	/** When set, skips spawning a builder and re-verifies this existing candidate commit SHA directly. */
+	verifyOnlyCommit?: string;
+	/** When true, drops the ephemeral per-workflow Postgres schema after a clean terminal outcome. */
+	dropSchemaOnComplete?: boolean;
 	/** What the builder may search in Pulse. Unset means nothing. */
 	logAccess?: LogAccess;
 	/** The factory.toml role `logAccess` came from; a steered follow-up run looks its access up again by it. */
@@ -433,7 +439,7 @@ function makeTracerTask(
 					secrets: profileSecrets,
 					env: cfg.builderEnv ?? {},
 					limits: computeElasticSandboxLimits({
-						ceiling: { memory_mb: 8192, cpus: 8.0, pids: 2048, disk_mb: 4096, nofile: 8192, timeout_s: 3600 },
+						ceiling: cfg.roleMaxLimits,
 					}),
 					readonly_paths: PROTECTED_READONLY_PATHS,
 				};
@@ -766,10 +772,85 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 
 	const pool = new pg.Pool(buildPoolConfig(cfg.pgConfig));
 	const pulse = new PulseClient({ pool, schema: pulseSchema, home: cfg.home });
-	await pool.query(`CREATE SCHEMA IF NOT EXISTS "${plexusSchema}"`);
 	await pulse.ensureSchema();
 
 	const heartd = new HeartdClient(cfg.heartdSocket);
+
+	// Fast verify-only path: when a prior attempt already produced a valid commit and ONLY verification
+	// was interrupted (e.g. superseded by a Plexus hot-reload), re-verify that exact commit without
+	// spawning a duplicate builder that would hit "builder produced empty diff".
+	if (cfg.verifyOnlyCommit && /^[0-9a-f]{40}$/i.test(cfg.verifyOnlyCommit)) {
+		const briefDir = mkdtempSync(join(tmpdir(), "vascular-reverify-brief-"));
+		try {
+			const candidateCommit = cfg.verifyOnlyCommit;
+			const baseRef = cfg.baseRef ?? "main";
+			const vascularCommit = gitOut(cfg.repoDir, ["rev-parse", "HEAD"]);
+			let changedFiles: string[] = [];
+			try {
+				changedFiles = execFileSync(
+					"git",
+					["-C", cfg.repoDir, "diff", "--name-only", `${baseRef}..${candidateCommit}`],
+					{ encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+				)
+					.split(/\r?\n/)
+					.map((s) => s.trim())
+					.filter(Boolean);
+			} catch {
+				changedFiles = [];
+			}
+			const checks = filterChecksByPaths(
+				filterChecksByPhase(loadChecksFromMain(cfg.repoDir, baseRef), "pre_land"),
+				changedFiles,
+			);
+			if (cfg.verifyCmd?.trim()) {
+				checks.push({
+					name: "oracle",
+					command: ["sh", "-lc", cfg.verifyCmd.trim()],
+					parser: "exit_code",
+					blocking: true,
+				});
+			}
+			const lymph = await runVerificationPipeline({
+				project: cfg.project,
+				parentRunId: cfg.workflowId,
+				baseCommit: candidateCommit,
+				vascularCommit,
+				briefDir,
+				image: cfg.image,
+				checks,
+				heartd,
+				pulse,
+				repoDir: cfg.repoDir,
+				timeoutMs: cfg.checkTimeoutMs ?? 300_000,
+			});
+			const branchName = taskBranchName(cfg.workflowId);
+			const failingChecks = lymph.verdicts.filter((v) => v.blocking && v.status !== "pass");
+			const hasInfra = failingChecks.some((v) => v.infra_error);
+			return {
+				ok: lymph.passed,
+				workflowId: cfg.workflowId,
+				builderRunId: `reverify-${cfg.workflowId}`,
+				seatId: "reverify",
+				kitLock: "reverify",
+				candidateCommit,
+				pushedBranch: branchName,
+				builderStatus: "completed",
+				verdicts: lymph.verdicts,
+				...(lymph.passed
+					? {}
+					: {
+							reason: hasInfra
+								? `sandbox infra failure during re-verification (${failingChecks.map((v) => `${v.name}:exit=${v.exit_code}`).join(", ")})`
+								: `lymph blocking check failed (${failingChecks.map((v) => `${v.name}:exit=${v.exit_code}`).join(", ")})`,
+						}),
+			};
+		} finally {
+			rmSync(briefDir, { recursive: true, force: true, maxRetries: 3 });
+			await pulse.close().catch(() => {});
+		}
+	}
+
+	await pool.query(`CREATE SCHEMA IF NOT EXISTS "${plexusSchema}"`);
 	const builderRunId = builderRunIdFor(cfg.workflowId);
 	// Opened before the task so a restarted Plexus serves a sandbox that outlived it.
 	const noLog = { close: async () => {} };
@@ -801,6 +882,7 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 	let harness: Awaited<ReturnType<typeof Harness.open>> | null = null;
 	let listener: pg.Client | null = null;
 	let timer: ReturnType<typeof setInterval> | null = null;
+	let completedCleanly = false;
 
 	try {
 		harness = await Harness.open(storage, { models: createModels(), registry }, BACKGROUND_CONTEXT);
@@ -828,7 +910,7 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 		let reconciling = false;
 		let stallCancelSent = false;
 		let lastStallCheckMs = 0;
-		const stallTimeoutMs = cfg.stallTimeoutMs ?? 15 * 60 * 1000;
+		const stallTimeoutMs = cfg.stallTimeoutMs ?? 20 * 60 * 1000;
 		async function reconcileBuilderDone() {
 			if (delivered || reconciling || !harness) return;
 			reconciling = true;
@@ -836,7 +918,7 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 				const row = await pulse.getRunByKey(builderKey);
 				if (!row) return;
 				if (!TERMINAL_RUN_STATES.has(row.status)) {
-					// Activity/stall watchdog: check every 30s and cancel hung sandbox only when idle beyond stallTimeoutMs.
+					// Activity/stall watchdog: check every 30s and confirm live heartd status before cancelling.
 					const now = Date.now();
 					if (!stallCancelSent && row.status === "running" && stallTimeoutMs > 0 && now - lastStallCheckMs >= 30_000) {
 						lastStallCheckMs = now;
@@ -845,17 +927,21 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 						const lastActivityMs = lastTs ? Date.parse(lastTs) : NaN;
 						const idleMs = Number.isFinite(lastActivityMs) ? now - lastActivityMs : 0;
 						if (idleMs >= stallTimeoutMs) {
-							stallCancelSent = true;
-							const idleMin = Math.round(idleMs / 60_000);
-							await pulse.emit({
-								ts: new Date().toISOString(),
-								source: "plexus",
-								kind: "builder.stall_killed",
-								project: cfg.project,
-								run_id: row.run_id,
-								payload: { workflow_id: cfg.workflowId, idle_ms: idleMs, reason: `no activity for ${idleMin}m` },
-							}).catch(() => {});
-							await heartd.call({ v: 1, op: "cancel_run", run_id: row.run_id }).catch(() => {});
+							const live = await heartd.call({ v: 1, op: "get_status", idempotency_key: builderKey }).catch(() => null);
+							const stillRunning = live !== null && live.op === "ok" && live.status === "running";
+							if (stillRunning) {
+								stallCancelSent = true;
+								const idleMin = Math.round(idleMs / 60_000);
+								await pulse.emit({
+									ts: new Date().toISOString(),
+									source: "plexus",
+									kind: "builder.stall_killed",
+									project: cfg.project,
+									run_id: row.run_id,
+									payload: { workflow_id: cfg.workflowId, idle_ms: idleMs, reason: `no activity for ${idleMin}m` },
+								}).catch(() => {});
+								await heartd.call({ v: 1, op: "cancel_run", run_id: row.run_id }).catch(() => {});
+							}
 						}
 					}
 					return;
@@ -897,6 +983,7 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 		}, 200);
 
 		const done = await harness.waitForTask(taskId, BACKGROUND_CONTEXT);
+		completedCleanly = true;
 		if (done.state.outcome?.status === "completed") {
 			return done.state.outcome.result;
 		}
@@ -907,6 +994,9 @@ export async function runTracerWorkflow(cfg: TracerWorkflowConfig): Promise<Trac
 		if (listener) await listener.end().catch(() => {});
 		if (harness) await harness.close(BACKGROUND_CONTEXT).catch(() => {});
 		await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+		if (cfg.dropSchemaOnComplete && completedCleanly) {
+			await pool.query(`DROP SCHEMA IF EXISTS "${plexusSchema}" CASCADE`).catch(() => {});
+		}
 		await pulse.close().catch(() => {});
 	}
 }

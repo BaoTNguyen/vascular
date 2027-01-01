@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { computeElasticSandboxLimits, HostAutoscaler, readHostResources } from "../src/index.ts";
+import { fileURLToPath } from "node:url";
+import { classifyFailure } from "../src/convergence.ts";
+import { computeElasticSandboxLimits, HostAutoscaler, parseFactoryRoutingConfig, readHostResources } from "../src/index.ts";
 
 test("computeElasticSandboxLimits derives burstable limits from host hardware and respects role ceilings", () => {
 	const bigHost = { totalMemMb: 65_536, availableMemMb: 48_000, cpuCount: 16, load1m: 1.0 };
@@ -69,4 +72,13 @@ test("HostAutoscaler scales up under headroom, applies memory/CPU backpressure, 
 	});
 	assert.equal(backpressureCalls, 1);
 	assert.equal(waited.allowDispatch, true);
+});
+
+test("parseFactoryRoutingConfig reads [roles.*.max_limits] from real factory.toml and classifyFailure treats superseded as infra", () => {
+	const raw = readFileSync(fileURLToPath(new URL("../../factory.toml", import.meta.url)), "utf8");
+	const cfg = parseFactoryRoutingConfig(raw);
+	assert.equal(cfg.roles["builder-high"]?.maxLimits?.memory_mb, 8192);
+	assert.equal(cfg.roles["builder-high"]?.maxLimits?.cpus, 8);
+	assert.equal(cfg.roles["builder-high"]?.maxLimits?.timeout_s, 3600);
+	assert.equal(classifyFailure("lymph check status=superseded"), "infra");
 });

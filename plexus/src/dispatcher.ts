@@ -6,8 +6,10 @@ import { promisify } from "node:util";
 import type pg from "pg";
 import type { EquipRunner } from "./capillaries.ts";
 import type { GoalDispatchOutcome, GoalDispatcher, GoalRow } from "./control-plane.ts";
-import { HostAutoscaler } from "./autoscaler.ts";
+import { HostAutoscaler, type SandboxLimits } from "./autoscaler.ts";
 import { classifyChange, countChange, type DecisionModel } from "./blast-radius.ts";
+import { MergeQueueService } from "./merge-queue.ts";
+import { reconcileCandidate } from "./reconciler.ts";
 import { CardService, PreferencesService } from "./cards.ts";
 import {
 	buildIterationPrompt,
@@ -31,6 +33,7 @@ import {
 } from "./planner.ts";
 import type { PulseClient } from "./pulse.ts";
 import { SANDBOX_LOG_HINT, type LogAccess } from "./pulse-search.ts";
+import type { RexLauncher } from "./rex.ts";
 import { selectSeat } from "./seats.ts";
 import { TraceTimer } from "./tracer.ts";
 import { runTracerWorkflow } from "./workflow.ts";
@@ -50,6 +53,8 @@ export interface FactoryRoleConfig {
 	fallbackChain: string[];
 	/** Unset means no log access. */
 	logAccess?: LogAccess;
+	/** Role max_limits parsed directly from `[roles.<name>.max_limits]` in `factory.toml`. */
+	maxLimits?: Partial<SandboxLimits>;
 }
 
 export interface FactoryRoutingConfig {
@@ -91,7 +96,7 @@ export function parseFactoryRoutingConfig(tomlText: string): FactoryRoutingConfi
 	const alwaysReview: Record<string, string[]> = {};
 	const autoMerge: string[] = [];
 
-	let sectionKind: "none" | "runtime" | "seat" | "role" | "project" = "none";
+	let sectionKind: "none" | "runtime" | "seat" | "role" | "role_limits" | "project" = "none";
 	let sectionId = "";
 
 	for (const rawLine of tomlText.split(/\r?\n/)) {
@@ -116,6 +121,11 @@ export function parseFactoryRoutingConfig(tomlText: string): FactoryRoutingConfi
 				sectionKind = "role";
 				sectionId = name.slice("roles.".length);
 				roles[sectionId] = roles[sectionId] ?? { role: sectionId, fallbackChain: [] };
+			} else if (name.startsWith("roles.") && name.endsWith(".max_limits") && name.split(".").length === 3) {
+				sectionKind = "role_limits";
+				sectionId = name.split(".")[1]!;
+				roles[sectionId] = roles[sectionId] ?? { role: sectionId, fallbackChain: [] };
+				roles[sectionId]!.maxLimits = roles[sectionId]!.maxLimits ?? {};
 			} else if (/^projects\b/.test(name)) {
 				// A privacy setting this reader cannot parse must stop startup, not be skipped.
 				const project = /^projects\s*\.\s*(?:"([^"\\]+)"|'([^']+)'|([\w-]+))$/.exec(name);
@@ -163,6 +173,17 @@ export function parseFactoryRoutingConfig(tomlText: string): FactoryRoutingConfi
 			const access = (roles[sectionId]!.logAccess ??= { reach: "none", detail: "facts" });
 			if (key === "log_reach") access.reach = v === "project" || v === "factory" ? v : "none";
 			else access.detail = v === "full" ? "full" : "facts";
+		} else if (sectionKind === "role_limits" && sectionId) {
+			const n = Number(val);
+			if (Number.isFinite(n) && n > 0) {
+				const lim = (roles[sectionId]!.maxLimits ??= {});
+				if (key === "memory_mb") lim.memory_mb = n;
+				else if (key === "cpus") lim.cpus = n;
+				else if (key === "pids") lim.pids = n;
+				else if (key === "disk_mb") lim.disk_mb = n;
+				else if (key === "nofile") lim.nofile = n;
+				else if (key === "timeout_s") lim.timeout_s = n;
+			}
 		} else if (sectionKind === "project" && key.replace(/["']/g, "") === "private" && val !== "false") {
 			privateProjects.push(sectionId);
 		} else if (sectionKind === "project" && key.replace(/["']/g, "") === "auto_merge" && val === "true") {
@@ -261,6 +282,10 @@ export interface FactoryGoalDispatcherOptions {
 	image?: string;
 	builderCommand?: [string, ...string[]];
 	networkMode?: "none" | "proxy";
+	/** Execution host for builders: defaults to `"rex-host"` for live goals (override via `VASCULAR_EXECUTION_MODE=sandbox`). */
+	executionMode?: "sandbox" | "rex-host";
+	rexBin?: string;
+	rexLauncher?: RexLauncher;
 	maxParallel?: number;
 	/** Rates how far a finished change reaches. Without one, only changes that look small by the counted facts merge alone. */
 	decisionModel?: DecisionModel;
@@ -531,6 +556,22 @@ export async function mergeOrAsk(
 	const effectivePublish: PublishMode =
 		publishOverride ?? (!remote || remote === "local" ? "local" : configuredPublish === "local" ? "push" : configuredPublish);
 	const baseBranch = baseRef.startsWith("refs/vascular/") ? baseRef.slice("refs/vascular/".length) : baseRef;
+	const mq = new MergeQueueService(opts.pool, pulse);
+	let mqEntryId: string | null = null;
+	try {
+		const row = await mq.enqueue({
+			project: offer.project,
+			goalId: offer.goalId,
+			runId: offer.runId,
+			branch: offer.branch,
+			candidateSha: offer.sha,
+			repoDir: opts.workdir,
+			baseBranch,
+		});
+		mqEntryId = row.entry_id;
+	} catch {
+		// Best-effort tracking in merge_queue if repoDir is a minimal bare test setup.
+	}
 	const blockedBaseId = `merge-blocked-${offer.runId}-${offer.sha.slice(0, 8)}`;
 	const blockedCardIdFor = (attempt: number) => (attempt === 1 ? blockedBaseId : `${blockedBaseId}-${attempt}`);
 	const escHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -607,7 +648,10 @@ export async function mergeOrAsk(
 			await new Promise((r) => setTimeout(r, opts.cardPollMs ?? 2_000));
 		}
 
-		const res = await landBranch(opts.pool, pulse, {
+		if (mqEntryId) {
+			await pulse.updateMergeQueueEntry(mqEntryId, { status: "verifying_gate0" }).catch(() => {});
+		}
+		let res = await landBranch(opts.pool, pulse, {
 			project: offer.project,
 			runId: offer.runId,
 			...(useLocalWorktree ? { repoDir: opts.workdir } : {}),
@@ -620,7 +664,58 @@ export async function mergeOrAsk(
 			prBody: offer.spec,
 			preLandCheck: defaultPreLandCiCheck,
 		});
+		// Layer 2: On local text conflict, attempt deterministic structural merge before failing.
+		if (res.status === "conflict" && useLocalWorktree) {
+			try {
+				const liveTip = execFileSync("git", ["-C", opts.workdir, "rev-parse", `refs/heads/${baseBranch}`], {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+				}).trim();
+				const mb = execFileSync("git", ["-C", opts.workdir, "merge-base", liveTip, offer.sha], {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+				}).trim();
+				if (mqEntryId) {
+					await pulse.updateMergeQueueEntry(mqEntryId, { status: "reconciling" }).catch(() => {});
+				}
+				const rec = await reconcileCandidate({
+					repoDir: opts.workdir,
+					project: offer.project,
+					runId: offer.runId,
+					baseSha: mb,
+					oursSha: liveTip,
+					theirsSha: offer.sha,
+					isPrivate: (opts.routing.privateProjects ?? []).includes(offer.project),
+					alwaysReview: opts.routing.alwaysReview?.[offer.project],
+				});
+				if (rec.status === "reconciled") {
+					execFileSync("git", ["-C", opts.workdir, "update-ref", `refs/heads/${offer.branch}`, rec.reconciledSha], {
+						stdio: ["ignore", "pipe", "pipe"],
+					});
+					res = await landBranch(opts.pool, pulse, {
+						project: offer.project,
+						runId: offer.runId,
+						repoDir: opts.workdir,
+						...(remote && remote !== "local" ? { remoteUrl: remote } : {}),
+						baseBranch,
+						branch: offer.branch,
+						publish: effectivePublish,
+						expectedSha: rec.reconciledSha,
+						prTitle: offer.title,
+						prBody: offer.spec,
+						preLandCheck: defaultPreLandCiCheck,
+					});
+				}
+			} catch {
+				// Fall through to normal conflict handling if structural reconciliation cannot resolve it.
+			}
+		}
 		if (res.status === "landed" || res.status === "already_landed") {
+			if (mqEntryId) {
+				await pulse
+					.updateMergeQueueEntry(mqEntryId, { status: "landed", reconciledSha: res.commitSha, reason: null })
+					.catch(() => {});
+			}
 			const prSuffix = res.status === "landed" && res.prUrl ? ` · PR ${res.prUrl}` : "";
 			return {
 				landed: res.commitSha,
@@ -628,6 +723,9 @@ export async function mergeOrAsk(
 			};
 		}
 		if (res.status === "workdir_dirty") {
+			if (mqEntryId) {
+				await pulse.updateMergeQueueEntry(mqEntryId, { status: "paused", reason: res.reason }).catch(() => {});
+			}
 			const currentCardId = blockedCardIdFor(blockedAttempt);
 			const filesHtml = res.dirtyFiles
 				.slice(0, 20)
@@ -662,17 +760,21 @@ export async function mergeOrAsk(
 					: {}),
 			});
 			const decision = await waitForBlockedCard(currentCardId);
-			if (decision !== "retry") return decision;
+			if (decision !== "retry") {
+				if (mqEntryId) await mq.evict(mqEntryId, decision.declined).catch(() => {});
+				return decision;
+			}
 			blockedAttempt += 1;
 			continue;
 		}
-		throw new Error(
+		const errReason =
 			res.status === "conflict"
 				? `merge conflict in ${res.conflictingFiles.join(", ")}`
 				: res.status === "held_by_lease"
 					? `landing held by human lease (${res.holderOwner} on ${res.heldFiles.join(", ")})`
-					: res.reason,
-		);
+					: res.reason;
+		if (mqEntryId) await mq.evict(mqEntryId, errReason).catch(() => {});
+		throw new Error(errReason);
 	}
 }
 
@@ -775,6 +877,7 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 					const convergenceHistory: ConvergenceAttemptRecord[] = [];
 					const excludedSeats = new Set<string>();
 					let lastCandidateCommit: string | null = null;
+					let pendingVerifyOnlyCommit: string | undefined;
 
 					try {
 					for (;;) {
@@ -986,6 +1089,17 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 										}).catch(() => {});
 									},
 								});
+								const effectiveExecutionMode: "sandbox" | "rex-host" =
+									opts.executionMode ??
+									(process.env.VASCULAR_EXECUTION_MODE === "sandbox"
+										? "sandbox"
+										: process.env.VASCULAR_EXECUTION_MODE === "rex-host"
+											? "rex-host"
+											: opts.builderCommand
+												? "sandbox"
+												: "rex-host");
+								const verifyOnlyCommit = pendingVerifyOnlyCommit;
+								pendingVerifyOnlyCommit = undefined;
 								activeSandboxes += 1;
 								let outcome: Awaited<ReturnType<typeof runTracerWorkflow>>;
 								try {
@@ -1002,8 +1116,14 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 										maxConcurrencyBySeat: opts.routing.maxConcurrencyBySeat,
 										builderCommand:
 											opts.builderCommand ?? defaultBuilderCommandForSeat(seatCfg, prompt),
+										executionMode: effectiveExecutionMode,
+										rexBin: opts.rexBin,
+										rexLauncher: opts.rexLauncher,
 										logRole: role,
 										logAccess,
+										roleMaxLimits: opts.routing.roles[role]?.maxLimits,
+										verifyOnlyCommit,
+										dropSchemaOnComplete: true,
 										privateProjects: opts.routing.privateProjects,
 										readOnly: Boolean(goal.plan_card?.readOnly),
 										verifyCmd: goal.plan_card?.verifyCmd,
@@ -1106,6 +1226,15 @@ export function createFactoryGoalDispatcher(opts: FactoryGoalDispatcherOptions):
 								errorSummary: errText,
 								candidateCommit: execRes.commitSha || null,
 							};
+							// If a valid commit was already built and ONLY verification was interrupted (superseded/infra),
+							// re-verify that exact commit on the next attempt instead of re-running a builder into an empty diff.
+							if (
+								latest.candidateCommit &&
+								/^[0-9a-f]{40}$/i.test(latest.candidateCommit) &&
+								(latest.failureClass === "infra" || latest.failureClass === "sandbox_infra")
+							) {
+								pendingVerifyOnlyCommit = latest.candidateCommit;
+							}
 							const hasAlternateSeatInTier = chain.some((id) => id !== seatId && !excludedSeats.has(id));
 							const decision = decideNextAction({
 								history: convergenceHistory,

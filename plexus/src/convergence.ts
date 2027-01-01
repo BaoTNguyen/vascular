@@ -51,6 +51,8 @@ const INFRA_PATTERNS: RegExp[] = [
 	/permission denied/i,
 	/sandbox.*faulted/i,
 	/status=crashed/i,
+	/status=superseded/i,
+	/\bsuperseded\b/i,
 	/401 unauthorized/i,
 	/403 forbidden/i,
 ];
