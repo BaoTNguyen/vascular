@@ -559,12 +559,18 @@ export async function runVerificationPipeline(opts: LymphRunOptions): Promise<Ly
 
 	if (tiaCache && opts.repoDir) {
 		for (const check of opts.checks) {
+			// Never cache advisory quality_json snapshots (they emit quality.snapshot telemetry).
+			if (check.parser === "quality_json") {
+				uncachedChecks.push(check);
+				continue;
+			}
 			try {
 				const hit = await tiaCache.lookup({
 					project: opts.project,
 					repoDir: opts.repoDir,
 					commitSha: opts.baseCommit,
 					check,
+					toolchainHash: opts.image,
 				});
 				if (hit.hit) {
 					const cacheRunId = `cache-${opts.parentRunId}-${check.name}`.replace(/[^a-z0-9_-]/g, "-").slice(0, 64);

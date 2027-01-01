@@ -83,10 +83,17 @@ step "rust: format";    cargo fmt --all --check
 if [ "$FAST" = "0" ]; then
   step "rust: lint";    cargo clippy --workspace --all-targets "${CARGO_FLAGS[@]}" -- -D warnings
 fi
+CARGO_TEST_SCOPE=(--workspace)
+if [ -n "${VASCULAR_RUST_PACKAGES:-}" ]; then
+  CARGO_TEST_SCOPE=()
+  for pkg in $VASCULAR_RUST_PACKAGES; do
+    CARGO_TEST_SCOPE+=(-p "$pkg")
+  done
+fi
 if command -v cargo-nextest >/dev/null 2>&1; then
-  step "rust: test (nextest)"; cargo nextest run --workspace "${CARGO_FLAGS[@]}"
+  step "rust: test (nextest)"; cargo nextest run "${CARGO_TEST_SCOPE[@]}" "${CARGO_FLAGS[@]}"
 else
-  step "rust: test";           cargo test --workspace "${CARGO_FLAGS[@]}"
+  step "rust: test";           cargo test "${CARGO_TEST_SCOPE[@]}" "${CARGO_FLAGS[@]}"
 fi
 step "rust: build heartd"; cargo build --quiet "${CARGO_FLAGS[@]}" -p heartd --bin heartd
 step "structure: crate & module DAG"; cargo run --quiet "${CARGO_FLAGS[@]}" -p vascular -- structure check

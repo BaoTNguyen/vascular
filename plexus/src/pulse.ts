@@ -127,6 +127,16 @@ export interface CheckCacheRow {
 	expires_at: string;
 }
 
+export interface TestFlakeRow {
+	project: string;
+	test_name: string;
+	flake_count: number;
+	quarantined: boolean;
+	last_seen_commit: string | null;
+	last_reason: string | null;
+	updated_at: string;
+}
+
 export interface KnowledgeSearchHit {
 	chunk_id: string;
 	project: string;
@@ -528,6 +538,16 @@ CREATE TABLE IF NOT EXISTS "${s}".check_cache (
 	expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '7 days')
 );
 CREATE INDEX IF NOT EXISTS check_cache_proj_check_idx ON "${s}".check_cache (project, check_name, commit_sha);
+CREATE TABLE IF NOT EXISTS "${s}".test_flakes (
+	project TEXT NOT NULL,
+	test_name TEXT NOT NULL,
+	flake_count INTEGER NOT NULL DEFAULT 1,
+	quarantined BOOLEAN NOT NULL DEFAULT TRUE,
+	last_seen_commit TEXT,
+	last_reason TEXT,
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	PRIMARY KEY (project, test_name)
+);
 `;
 }
 
@@ -1654,6 +1674,7 @@ export class PulseClient {
 		await this.#pool.query(`DELETE FROM "${this.#schema}".merge_queue WHERE project = $1`, [name]);
 		await this.#pool.query(`DELETE FROM "${this.#schema}".merge_queue_state WHERE project = $1`, [name]);
 		await this.#pool.query(`DELETE FROM "${this.#schema}".check_cache WHERE project = $1`, [name]);
+		await this.#pool.query(`DELETE FROM "${this.#schema}".test_flakes WHERE project = $1`, [name]);
 		const res = await this.#pool.query(
 			`DELETE FROM "${this.#schema}".projects WHERE name = $1 RETURNING name`,
 			[name],
@@ -1908,6 +1929,71 @@ export class PulseClient {
 			[project, commitSha],
 		);
 		return res.rows;
+	}
+
+	async recordTestFlake(input: {
+		project: string;
+		testName: string;
+		commitSha?: string | null;
+		reason?: string | null;
+		quarantine?: boolean;
+	}): Promise<TestFlakeRow> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<TestFlakeRow>(
+			`INSERT INTO "${this.#schema}".test_flakes
+				(project, test_name, flake_count, quarantined, last_seen_commit, last_reason, updated_at)
+			 VALUES ($1, $2, 1, $3, $4, $5, NOW())
+			 ON CONFLICT (project, test_name) DO UPDATE SET
+				flake_count = "${this.#schema}".test_flakes.flake_count + 1,
+				quarantined = EXCLUDED.quarantined,
+				last_seen_commit = COALESCE(EXCLUDED.last_seen_commit, "${this.#schema}".test_flakes.last_seen_commit),
+				last_reason = COALESCE(EXCLUDED.last_reason, "${this.#schema}".test_flakes.last_reason),
+				updated_at = NOW()
+			 RETURNING project, test_name, flake_count, quarantined, last_seen_commit, last_reason, updated_at::text`,
+			[
+				input.project,
+				input.testName,
+				input.quarantine ?? true,
+				input.commitSha ?? null,
+				input.reason ?? null,
+			],
+		);
+		return res.rows[0]!;
+	}
+
+	async listQuarantinedTests(project: string): Promise<TestFlakeRow[]> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query<TestFlakeRow>(
+			`SELECT project, test_name, flake_count, quarantined, last_seen_commit, last_reason, updated_at::text
+			 FROM "${this.#schema}".test_flakes
+			 WHERE project = $1 AND quarantined = TRUE
+			 ORDER BY flake_count DESC, test_name ASC`,
+			[project],
+		);
+		return res.rows;
+	}
+
+	async unquarantineTest(project: string, testName: string): Promise<boolean> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const res = await this.#pool.query(
+			`UPDATE "${this.#schema}".test_flakes
+			 SET quarantined = FALSE, updated_at = NOW()
+			 WHERE project = $1 AND test_name = $2`,
+			[project, testName],
+		);
+		return (res.rowCount ?? 0) > 0;
+	}
+
+	async countRecentEventsByKind(project: string, kind: string, windowMs: number): Promise<number> {
+		if (!this.#pool) throw new Error("postgres unavailable");
+		const seconds = Math.max(1, Math.floor(windowMs / 1000));
+		const res = await this.#pool.query<{ cnt: string }>(
+			`SELECT COUNT(*)::text AS cnt
+			 FROM "${this.#schema}".events
+			 WHERE project = $1 AND kind = $2 AND ts >= NOW() - ($3::text || ' seconds')::interval`,
+			[project, kind, String(seconds)],
+		);
+		return Number(res.rows[0]?.cnt ?? "0");
 	}
 
 	async upsertKnowledgeChunks(

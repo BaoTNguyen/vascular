@@ -107,9 +107,11 @@ test("Phase 3: content-addressed TIA cache hits across unrelated commits, busts 
 		git(repo, ["commit", "-qm", "c2-crates-only"]);
 		const sha2 = git(repo, ["rev-parse", "HEAD"]);
 
-		const k1 = computeCheckCacheKey({ project: "demo", repoDir: repo, commitSha: sha1, check: webCheck });
-		const k2 = computeCheckCacheKey({ project: "demo", repoDir: repo, commitSha: sha2, check: webCheck });
+		const k1 = computeCheckCacheKey({ project: "demo", repoDir: repo, commitSha: sha1, check: webCheck, toolchainHash: "vascular-dev:0" });
+		const k2 = computeCheckCacheKey({ project: "demo", repoDir: repo, commitSha: sha2, check: webCheck, toolchainHash: "vascular-dev:0" });
 		assert.equal(k1.cacheKey, k2.cacheKey, "unrelated crates/ commit must hit web check cache");
+		const kNewImg = computeCheckCacheKey({ project: "demo", repoDir: repo, commitSha: sha1, check: webCheck, toolchainHash: "vascular-dev:1" });
+		assert.notEqual(k1.cacheKey, kNewImg.cacheKey, "different sandbox image must bust cache");
 
 		// PM-9 Project isolation: same repo & commit under a different project name MUST have a different key.
 		const kOtherProj = computeCheckCacheKey({ project: "other-proj", repoDir: repo, commitSha: sha1, check: webCheck });
